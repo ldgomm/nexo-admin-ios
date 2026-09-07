@@ -1,3 +1,10 @@
+//
+//  PhaseXMMinimumAdminRuntime.swift
+//  Nexo Admin
+//
+//  Created by José Ruiz on 6/9/26.
+//
+
 import Foundation
 
 #if canImport(SwiftUI)

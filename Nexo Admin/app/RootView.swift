@@ -59,6 +59,7 @@ struct RootView: View {
                     adminBusinessPackagesRepository: container.adminBusinessPackagesRepository,
                     adminVerticalsRepository: container.adminVerticalsRepository,
                     adminFinanceControlRepository: container.adminFinanceControlRepository,
+                    adminAccountingControlRepository: container.adminAccountingControlRepository,
                     onChangeOrganization: {
                         Task { await container.authCoordinator.requestOrganizationSelection() }
                     },

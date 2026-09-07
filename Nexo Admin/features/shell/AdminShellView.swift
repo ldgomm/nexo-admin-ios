@@ -56,6 +56,7 @@ struct AdminShellView: View {
     let adminBusinessPackagesRepository: any AdminBusinessPackagesRepository
     let adminVerticalsRepository: any AdminVerticalsRepository
     let adminFinanceControlRepository: any AdminFinanceControlRepository
+    let adminAccountingControlRepository: any AdminAccountingControlRepository
     let onChangeOrganization: () -> Void
     let onLogout: () -> Void
 
@@ -80,7 +81,8 @@ struct AdminShellView: View {
                 inventoryRepository: adminInventoryRepository,
                 procurementRepository: adminProcurementRepository,
                 foundationRepository: adminFoundationRepository,
-                financeControlRepository: adminFinanceControlRepository
+                financeControlRepository: adminFinanceControlRepository,
+                accountingControlRepository: adminAccountingControlRepository
             )
             .tabItem {
                 Label(AdminShellTab.business.title, systemImage: AdminShellTab.business.systemImage)

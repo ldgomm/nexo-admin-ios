@@ -15,6 +15,7 @@ struct AdminBusinessHomeView: View {
     let procurementRepository: any AdminProcurementRepository
     let foundationRepository: any AdminFoundationRepository
     let financeControlRepository: any AdminFinanceControlRepository
+    let accountingControlRepository: any AdminAccountingControlRepository
 
     @State private var selectedFocus: AdminBusinessHomeFocus = .setup
 
@@ -39,7 +40,8 @@ struct AdminBusinessHomeView: View {
         inventoryRepository: any AdminInventoryRepository,
         procurementRepository: any AdminProcurementRepository,
         foundationRepository: any AdminFoundationRepository,
-        financeControlRepository: any AdminFinanceControlRepository
+        financeControlRepository: any AdminFinanceControlRepository,
+        accountingControlRepository: any AdminAccountingControlRepository
     ) {
         self.sessionStore = sessionStore
         _viewModel = StateObject(wrappedValue: AdminBusinessViewModel(repository: repository))
@@ -48,6 +50,7 @@ struct AdminBusinessHomeView: View {
         self.procurementRepository = procurementRepository
         self.foundationRepository = foundationRepository
         self.financeControlRepository = financeControlRepository
+        self.accountingControlRepository = accountingControlRepository
     }
 
     var body: some View {
@@ -304,6 +307,22 @@ struct AdminBusinessHomeView: View {
                     }
                 }
 
+                if canViewAccountingControl {
+                    NexoAdminUXNavigationTile(
+                        title: "Control contable",
+                        subtitle: "Políticas, ledger, auditoría, conciliaciones, cierres, contador, snapshots y multicaja.",
+                        systemImage: "books.vertical.fill"
+                    ) {
+                        AdminAccountingControlSurfaceView(
+                            expectedOrganizationId: sessionStore.activeOrganization?.id
+                                ?? sessionStore.selectedOrganizationId,
+                            effectivePermissions: sessionStore.effectivePermissions,
+                            repository: accountingControlRepository
+                        )
+                    }
+                }
+
+
                 NexoAdminUXNavigationTile(
                     title: "Readiness operativo",
                     subtitle: "Checklist humano antes de vender, cobrar y emitir documentos.",
@@ -361,6 +380,13 @@ struct AdminBusinessHomeView: View {
 
     private var canViewFinanceControl: Bool {
         AdminFinanceControlAccessPolicy(
+            effectivePermissions: sessionStore.effectivePermissions
+        ).canViewSurface
+    }
+
+
+    private var canViewAccountingControl: Bool {
+        AdminAccountingControlAccessPolicy(
             effectivePermissions: sessionStore.effectivePermissions
         ).canViewSurface
     }

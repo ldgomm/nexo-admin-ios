@@ -31,6 +31,7 @@ class AppContainer: ObservableObject {
     let adminBusinessPackagesRepository: any AdminBusinessPackagesRepository
     let adminVerticalsRepository: any AdminVerticalsRepository
     let adminFinanceControlRepository: any AdminFinanceControlRepository
+    let adminAccountingControlRepository: any AdminAccountingControlRepository
 
     @Published var sessionStore: AuthSessionStore
     let authCoordinator: AuthSessionCoordinator
@@ -57,6 +58,7 @@ class AppContainer: ObservableObject {
         adminBusinessPackagesRepository: any AdminBusinessPackagesRepository,
         adminVerticalsRepository: any AdminVerticalsRepository,
         adminFinanceControlRepository: any AdminFinanceControlRepository,
+        adminAccountingControlRepository: any AdminAccountingControlRepository,
         sessionStore: AuthSessionStore,
         authCoordinator: AuthSessionCoordinator
     ) {
@@ -81,6 +83,7 @@ class AppContainer: ObservableObject {
         self.adminBusinessPackagesRepository = adminBusinessPackagesRepository
         self.adminVerticalsRepository = adminVerticalsRepository
         self.adminFinanceControlRepository = adminFinanceControlRepository
+        self.adminAccountingControlRepository = adminAccountingControlRepository
         self.sessionStore = sessionStore
         self.authCoordinator = authCoordinator
     }
@@ -153,6 +156,7 @@ class AppContainer: ObservableObject {
         let verticalsAPI = RemoteAdminVerticalsAPI(apiClient: client)
         let verticalsRepository = RemoteAdminVerticalsRepository(api: verticalsAPI)
         let financeControlRepository = AdminFinanceControlAPIRepository(apiClient: client)
+        let accountingControlRepository = AdminAccountingControlAPIRepository(apiClient: client)
 
         let sessionStore = AuthSessionStore(
             tokenStore: tokenStore,
@@ -187,6 +191,7 @@ class AppContainer: ObservableObject {
             adminBusinessPackagesRepository: businessPackagesRepository,
             adminVerticalsRepository: verticalsRepository,
             adminFinanceControlRepository: financeControlRepository,
+            adminAccountingControlRepository: accountingControlRepository,
             sessionStore: sessionStore,
             authCoordinator: coordinator
         )
