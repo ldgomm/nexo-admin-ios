@@ -530,3 +530,99 @@ final class AdminFoundationRecoveryTests:XCTestCase {
         }
     }
 }
+
+private let workflowKinds:[AdminConfigurationKind]=[.workflowApprover,.workflowApproverRevoke,.workflowDelegate,.workflowDelegateRevoke,.workflowEscalate]
+private func workflowProposal(_ kind:AdminConfigurationKind = .workflowApprover)->AdminConfigurationProposal {
+    var p=configurationProposal();p.kind=kind;p.code="12345678-1234-4234-8234-123456789012";p.values=kind.defaults
+    if kind.workflowImmediate { p.validUntil="" }
+    if p.values["actorId"] != nil { p.values["actorId"]="12345678-1234-4234-8234-123456789013" }
+    return p
+}
+private func workflowPreview(_ p:AdminConfigurationProposal,organization:String="org")->AdminConfigurationPreview {
+    var candidate=configurationPreview(p,organization:organization).candidate
+    let states:[AdminConfigurationKind:[String]]=[.workflowApprover:["UNASSIGNED","ASSIGNED"],.workflowApproverRevoke:["ASSIGNED","REVOKED"],.workflowDelegate:["UNASSIGNED","DELEGATED"],.workflowDelegateRevoke:["DELEGATED","REVOKED"],.workflowEscalate:["PENDING","ESCALATED"]]
+    candidate.workflow=AdminWorkflowCandidateControl(resourceId:UUID(uuidString:p.code)!,actorId:UUID(uuidString:p.values["actorId"] ?? "12345678-1234-4234-8234-123456789013")!,scope:"purchase.approve",currentStatus:states[p.kind]![0],resultingStatus:states[p.kind]![1],sourceHash:String(repeating:"b",count:64))
+    return AdminConfigurationPreview(schemaVersion:1,organizationId:organization,previewId:UUID(),previewHash:String(repeating:"a",count:64),expiresAt:ISO8601DateFormatter().string(from:Date().addingTimeInterval(300)),candidate:candidate,configurationApplied:false)
+}
+private func workflowReceipt(_ p:AdminConfigurationPreview,key:UUID)->AdminConfigurationReceipt {
+    let base=configurationReceipt(p,key:key);let target=p.candidate.kind.workflowImmediate ? p.candidate.workflow!.resourceId : base.targetId!
+    var r=AdminConfigurationReceipt(schemaVersion:base.schemaVersion,organizationId:base.organizationId,previewId:base.previewId,previewHash:base.previewHash,commandId:base.commandId,requestKey:key,auditId:base.auditId,snapshotId:base.snapshotId,targetId:target,targetReference:target.uuidString.lowercased(),kind:base.kind,code:base.code,version:base.version,configurationApplied:true)
+    r.workflowResourceId=p.candidate.workflow?.resourceId;r.workflowActorId=p.candidate.workflow?.actorId;r.workflowStatus=p.candidate.workflow?.resultingStatus
+    return r
+}
+@MainActor
+private final class WorkflowTestRepository:AdminFoundationConfigurationRepository {
+    var current="org|actor|session";var keys:[UUID]=[];var failure=false;var afterPreview:(()->Void)?
+    func context(organizationId:String)throws->String { current }
+    func preview(organizationId:String,proposal:AdminConfigurationProposal)async throws->AdminConfigurationPreview { afterPreview?();return workflowPreview(proposal,organization:organizationId) }
+    func confirm(organizationId:String,preview:AdminConfigurationPreview,key:UUID)async throws->AdminConfigurationReceipt {
+        keys.append(key);if failure { throw AdminFoundationControlError.unavailable };return workflowReceipt(preview,key:key)
+    }
+}
+@MainActor
+final class AdminFoundationWorkflowTests:XCTestCase {
+    private func storage()->URL { FileManager.default.temporaryDirectory.appendingPathComponent("NexoD326Tests-"+UUID().uuidString,isDirectory:true) }
+    func testFiveKindsRoundTripBindResourceActorAndReceipt() throws {
+        for kind in workflowKinds {
+            let p=workflowProposal(kind);try p.validate();let preview=workflowPreview(p)
+            let decoded=try JSONDecoder().decode(AdminConfigurationPreview.self,from:JSONEncoder().encode(preview));try decoded.validate(organization:"org",proposal:p)
+            let key=UUID();try workflowReceipt(decoded,key:key).validate(organization:"org",preview:decoded,key:key)
+        }
+    }
+    func testInvalidActorAndUnboundedGrantAreRejected() {
+        var p=workflowProposal();p.values["actorId"]="unknown";XCTAssertThrowsError(try p.validate())
+        p=workflowProposal();p.validUntil="";XCTAssertThrowsError(try p.validate())
+        p=workflowProposal(.workflowDelegate);p.validUntil=ISO8601DateFormatter().string(from:Date().addingTimeInterval(91*86400));XCTAssertThrowsError(try p.validate())
+        p=workflowProposal(.workflowEscalate);p.validUntil=p.validFrom;XCTAssertThrowsError(try p.validate())
+        p=workflowProposal();p.values["script"]="hidden";XCTAssertThrowsError(try p.validate())
+    }
+    func testMissingAndMismatchedWorkflowControlAreRejected() {
+        let p=workflowProposal();XCTAssertThrowsError(try configurationPreview(p).validate(organization:"org",proposal:p))
+        var c=workflowPreview(p).candidate;c.workflow=AdminWorkflowCandidateControl(resourceId:UUID(uuidString:p.code)!,actorId:UUID(),scope:"purchase.approve",currentStatus:"UNASSIGNED",resultingStatus:"ASSIGNED",sourceHash:String(repeating:"b",count:64))
+        XCTAssertThrowsError(try c.validate(proposal:p))
+        c=workflowPreview(p).candidate;c.workflow=AdminWorkflowCandidateControl(resourceId:UUID(),actorId:UUID(uuidString:p.values["actorId"]!)!,scope:"purchase.approve",currentStatus:"UNASSIGNED",resultingStatus:"ASSIGNED",sourceHash:String(repeating:"b",count:64))
+        XCTAssertThrowsError(try c.validate(proposal:p))
+    }
+    func testReceiptCannotClaimAnotherActorResourceOrApproval() {
+        let preview=workflowPreview(workflowProposal(.workflowEscalate));let key=UUID()
+        var r=workflowReceipt(preview,key:key);r.workflowResourceId=UUID();XCTAssertThrowsError(try r.validate(organization:"org",preview:preview,key:key))
+        r=workflowReceipt(preview,key:key);r.workflowActorId=UUID();XCTAssertThrowsError(try r.validate(organization:"org",preview:preview,key:key))
+        r=workflowReceipt(preview,key:key);r.workflowStatus="APPROVED";XCTAssertThrowsError(try r.validate(organization:"org",preview:preview,key:key))
+        r=workflowReceipt(preview,key:key);r.affectedItems=1;XCTAssertThrowsError(try r.validate(organization:"org",preview:preview,key:key))
+    }
+    func testCancelSendsNoWorkflowCommand() async {
+        let repository=WorkflowTestRepository();let model=AdminFoundationConfigurationViewModel(repository:repository,journalDirectory:storage())
+        await model.prepare(organization:"org",proposal:workflowProposal());XCTAssertNotNil(model.preview)
+        model.cancelPreview();XCTAssertNil(model.preview);XCTAssertTrue(repository.keys.isEmpty)
+    }
+    func testUncertainWorkflowRetainsFrozenKey() async throws {
+        let repository=WorkflowTestRepository();let directory=storage();let model=AdminFoundationConfigurationViewModel(repository:repository,journalDirectory:directory)
+        await model.prepare(organization:"org",proposal:workflowProposal());repository.failure=true;await model.confirm(organization:"org")
+        let key=try XCTUnwrap(repository.keys.first);let restored=AdminFoundationConfigurationViewModel(repository:repository,journalDirectory:directory)
+        restored.restore(organization:"org");repository.failure=false;await restored.confirm(organization:"org")
+        XCTAssertEqual(repository.keys,[key,key]);XCTAssertNotNil(restored.receipt)
+    }
+    func testChangedContextCannotPublishWorkflowPreview() async {
+        let repository=WorkflowTestRepository();let model=AdminFoundationConfigurationViewModel(repository:repository,journalDirectory:storage())
+        repository.afterPreview={repository.current="changed"};await model.prepare(organization:"org",proposal:workflowProposal());XCTAssertNil(model.preview)
+    }
+    func testWorkflowRoutesPreserveExplicitConfirmationKey() async throws {
+        let expiry=ISO8601DateFormatter().string(from:Date().addingTimeInterval(3600))
+        let tokens=SessionTokens(accessToken:"token",accessTokenExpiresAt:expiry,refreshToken:"refresh",refreshTokenExpiresAt:expiry,sessionId:"session",userId:"actor",mustChangePassword:false)
+        let repository=RemoteAdminFoundationConfigurationRepository(baseURL:URL(string:"https://nexo.example.invalid")!,tokenStore:InMemoryAuthTokenStore(tokens:tokens),organizationStore:InMemoryOrganizationSelectionStore(selectedOrganizationId:"org"),protocolClasses:[FoundationControlURLProtocol.self])
+        defer { FoundationControlURLProtocol.handler=nil }
+        for kind in workflowKinds {
+            let proposal=workflowProposal(kind);let expected=workflowPreview(proposal);let key=UUID()
+            FoundationControlURLProtocol.handler={ request in
+                XCTAssertEqual(request.httpMethod,"POST");XCTAssertNil(request.url?.query)
+                if request.url?.path=="/api/v1/admin/foundations/workflows/previews" {
+                    XCTAssertNil(request.value(forHTTPHeaderField:"Idempotency-Key"));return (200,try JSONEncoder().encode(expected),["Content-Type":"application/json","Cache-Control":"no-store"])
+                }
+                XCTAssertEqual(request.url?.path,"/api/v1/admin/foundations/workflows/confirmations");XCTAssertEqual(request.value(forHTTPHeaderField:"Idempotency-Key"),key.uuidString.lowercased())
+                return (200,try JSONEncoder().encode(workflowReceipt(expected,key:key)),["Content-Type":"application/json","Cache-Control":"no-store"])
+            }
+            let preview=try await repository.preview(organizationId:"org",proposal:proposal)
+            let receipt=try await repository.confirm(organizationId:"org",preview:preview,key:key);XCTAssertEqual(receipt.kind,kind)
+        }
+    }
+}

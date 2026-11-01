@@ -302,13 +302,20 @@ enum AdminConfigurationKind: String, Codable, CaseIterable, Identifiable, Sendab
     case workflow = "WORKFLOW_POLICY", lifecycle = "LIFECYCLE_POLICY", calendar = "BUSINESS_CALENDAR", retention = "RETENTION_POLICY"
     case capabilityState = "CAPABILITY_STATE", capabilityDependency = "CAPABILITY_DEPENDENCY"
     case jobRetry = "JOB_RETRY", eventReplay = "EVENT_REPLAY"
+    case workflowApprover = "WORKFLOW_APPROVER", workflowApproverRevoke = "WORKFLOW_APPROVER_REVOKE"
+    case workflowDelegate = "WORKFLOW_DELEGATE", workflowDelegateRevoke = "WORKFLOW_DELEGATE_REVOKE", workflowEscalate = "WORKFLOW_ESCALATE"
+    var isWorkflowControl:Bool { [.workflowApprover,.workflowApproverRevoke,.workflowDelegate,.workflowDelegateRevoke,.workflowEscalate].contains(self) }
+    var workflowImmediate:Bool { [.workflowApproverRevoke,.workflowDelegateRevoke,.workflowEscalate].contains(self) }
+    var workflowCodeLabel:String { switch self { case .workflowApprover:return "Identificador de la política de aprobación";case .workflowDelegateRevoke:return "Identificador de la delegación";case .workflowEscalate:return "Identificador de la escalación pendiente";default:return "Identificador de la concesión de aprobación" } }
     var isRecovery:Bool { self == .jobRetry || self == .eventReplay }
     var isCapability:Bool { self == .capabilityState || self == .capabilityDependency }
-    var routeGroup:String { switch self { case .jobRetry,.eventReplay:return "recoveries"; case .capabilityState,.capabilityDependency:return "capabilities";case .workflow,.lifecycle,.calendar,.retention: return "policies";default:return "configuration" } }
+    var routeGroup:String { switch self { case .workflowApprover,.workflowApproverRevoke,.workflowDelegate,.workflowDelegateRevoke,.workflowEscalate:return "workflows"; case .jobRetry,.eventReplay:return "recoveries"; case .capabilityState,.capabilityDependency:return "capabilities";case .workflow,.lifecycle,.calendar,.retention: return "policies";default:return "configuration" } }
     var id: String { rawValue }
-    var title: String { switch self { case .jobRetry:return "Reintentar una tarea";case .eventReplay:return "Preparar replay de eventos"; case .unit: return "Unidad"; case .conversion: return "Conversión"; case .sequence: return "Numeración operativa"; case .field: return "Campo personalizado";case .workflow:return "Política de aprobación";case .lifecycle:return "Política de estados";case .calendar:return "Calendario laboral";case .retention:return "Política de conservación";case .capabilityState:return "Estado de una capacidad";case .capabilityDependency:return "Dependencia de una capacidad" } }
-    var owner: String { switch self { case .jobRetry:return "foundation.scheduler";case .eventReplay:return "integration"; case .unit, .conversion: return "foundation.quantity"; case .sequence: return "integration"; case .field: return "foundation.custom_fields";case .workflow:return "foundation.workflow";case .lifecycle:return "foundation.lifecycle";case .calendar:return "foundation.scheduler";case .retention:return "foundation.retention";case .capabilityState,.capabilityDependency:return "platform.capability_graph" } }
+    var title: String { switch self { case .workflowApprover:return "Asignar aprobador";case .workflowApproverRevoke:return "Revocar aprobador";case .workflowDelegate:return "Delegar aprobación";case .workflowDelegateRevoke:return "Revocar delegación";case .workflowEscalate:return "Escalar aprobación pendiente"; case .jobRetry:return "Reintentar una tarea";case .eventReplay:return "Preparar replay de eventos"; case .unit: return "Unidad"; case .conversion: return "Conversión"; case .sequence: return "Numeración operativa"; case .field: return "Campo personalizado";case .workflow:return "Política de aprobación";case .lifecycle:return "Política de estados";case .calendar:return "Calendario laboral";case .retention:return "Política de conservación";case .capabilityState:return "Estado de una capacidad";case .capabilityDependency:return "Dependencia de una capacidad" } }
+    var owner: String { switch self { case .workflowApprover,.workflowApproverRevoke,.workflowDelegate,.workflowDelegateRevoke,.workflowEscalate:return "foundation.workflow"; case .jobRetry:return "foundation.scheduler";case .eventReplay:return "integration"; case .unit, .conversion: return "foundation.quantity"; case .sequence: return "integration"; case .field: return "foundation.custom_fields";case .workflow:return "foundation.workflow";case .lifecycle:return "foundation.lifecycle";case .calendar:return "foundation.scheduler";case .retention:return "foundation.retention";case .capabilityState,.capabilityDependency:return "platform.capability_graph" } }
     var defaults: [String:String] { switch self {
+        case .workflowApprover,.workflowDelegate,.workflowEscalate:return ["actorId":""]
+        case .workflowApproverRevoke,.workflowDelegateRevoke:return [:]
         case .jobRetry:return ["jobVersion":"1"]
         case .eventReplay:return ["fromSequence":"1","toSequence":"1"]
         case .unit: return ["category":"COUNT","decimalScale":"0","rounding":"HALF_UP","symbol":"u"]
@@ -332,11 +339,11 @@ struct AdminConfigurationProposal: Codable, Equatable, Sendable {
     var validUntil: String
     var values: [String:String]
     func validate() throws {
-        guard code.range(of:kind == .jobRetry ? "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" : kind == .eventReplay ? "^[a-z][a-z0-9_.:-]{2,191}$" : kind.isCapability ? "^[A-Za-z][A-Za-z0-9_.-]{0,79}$" : "^[A-Z][A-Z0-9_]{0,31}$", options:.regularExpression) != nil,
+        guard code.range(of:(kind == .jobRetry || kind.isWorkflowControl) ? "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" : kind == .eventReplay ? "^[a-z][a-z0-9_.:-]{2,191}$" : kind.isCapability ? "^[A-Za-z][A-Za-z0-9_.-]{0,79}$" : "^[A-Z][A-Z0-9_]{0,31}$", options:.regularExpression) != nil,
               (0...999999999).contains(expectedVersion), (8...500).contains(reason.trimmingCharacters(in:.whitespacesAndNewlines).count),
               Set(values.keys) == Set(kind.defaults.keys), values.values.allSatisfy({ !$0.isEmpty && $0.count <= 160 }),
               Self.date(validFrom) != nil,
-              ((kind == .sequence || kind.isCapability || kind.isRecovery) ? validUntil.isEmpty : (Self.date(validUntil).map { $0 > Self.date(validFrom)! } ?? false))
+              ((kind == .sequence || kind.isCapability || kind.isRecovery || kind.workflowImmediate) ? validUntil.isEmpty : (Self.date(validUntil).map { $0 > Self.date(validFrom)! } ?? false))
         else { throw AdminFoundationControlError.invalidResponse }
         if kind == .conversion { guard code == (values["fromCode"] ?? "") + "_TO_" + (values["toCode"] ?? "") else { throw AdminFoundationControlError.invalidResponse } }
         try validatePolicyValues()
@@ -344,6 +351,11 @@ struct AdminConfigurationProposal: Codable, Equatable, Sendable {
     private func validatePolicyValues() throws {
         let domains=["commerce","procurement","inventory","finance","hr","production","logistics"]
         switch kind {
+        case .workflowApprover,.workflowDelegate,.workflowEscalate:
+            guard let actor=values["actorId"],actor.range(of:"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",options:.regularExpression) != nil else { throw AdminFoundationControlError.invalidResponse }
+            if !kind.workflowImmediate {
+                guard let start=Self.date(validFrom),let end=Self.date(validUntil),end.timeIntervalSince(start)<=90*86400 else { throw AdminFoundationControlError.invalidResponse }
+            }
         case .jobRetry:
             guard let version=Int(values["jobVersion"] ?? ""),(1...999999999).contains(version),String(version)==values["jobVersion"] else { throw AdminFoundationControlError.invalidResponse }
         case .eventReplay:
@@ -417,6 +429,21 @@ struct AdminRecoveryCandidateControl:Codable,Equatable,Sendable {
         }
     }
 }
+struct AdminWorkflowCandidateControl:Codable,Equatable,Sendable {
+    let resourceId:UUID
+    let actorId:UUID
+    let scope:String
+    let currentStatus:String
+    let resultingStatus:String
+    let sourceHash:String
+    func validate(proposal:AdminConfigurationProposal) throws {
+        let states:[AdminConfigurationKind:[String]]=[.workflowApprover:["UNASSIGNED","ASSIGNED"],.workflowApproverRevoke:["ASSIGNED","REVOKED"],.workflowDelegate:["UNASSIGNED","DELEGATED"],.workflowDelegateRevoke:["DELEGATED","REVOKED"],.workflowEscalate:["PENDING","ESCALATED"]]
+        guard resourceId==UUID(uuidString:proposal.code),!scope.isEmpty,scope.count<=160,
+            sourceHash.range(of:"^[0-9a-f]{64}$",options:.regularExpression) != nil,
+            states[proposal.kind]==[currentStatus,resultingStatus],
+            proposal.values["actorId"]==nil || actorId==UUID(uuidString:proposal.values["actorId"]!) else { throw AdminFoundationControlError.invalidResponse }
+    }
+}
 struct AdminConfigurationCandidate: Codable, Equatable, Sendable {
     let kind: AdminConfigurationKind
     let code: String
@@ -428,8 +455,12 @@ struct AdminConfigurationCandidate: Codable, Equatable, Sendable {
     let values: [String:String]
     var control:AdminCapabilityCandidateControl? = nil
     var recovery:AdminRecoveryCandidateControl? = nil
+    var workflow:AdminWorkflowCandidateControl? = nil
     func validate(proposal: AdminConfigurationProposal) throws {
         try proposal.validate()
+        if kind.isWorkflowControl {
+            guard let workflow else { throw AdminFoundationControlError.invalidResponse };try workflow.validate(proposal:proposal)
+        } else if workflow != nil { throw AdminFoundationControlError.invalidResponse }
         if kind.isRecovery {
             guard let recovery else { throw AdminFoundationControlError.invalidResponse };try recovery.validate(proposal:proposal)
         } else if recovery != nil { throw AdminFoundationControlError.invalidResponse }
@@ -479,6 +510,9 @@ struct AdminConfigurationReceipt: Codable, Equatable, Sendable {
     var resultingStatus:String? = nil
     var recoveredResourceId:UUID? = nil
     var affectedItems:Int? = nil
+    var workflowResourceId:UUID? = nil
+    var workflowActorId:UUID? = nil
+    var workflowStatus:String? = nil
     func validate(organization: String, preview: AdminConfigurationPreview, key: UUID) throws {
         if kind.isCapability {
             guard let control=preview.candidate.control,capabilityId==control.capabilityId,
@@ -489,6 +523,11 @@ struct AdminConfigurationReceipt: Codable, Equatable, Sendable {
                 (kind != .jobRetry || targetId==recovery.resourceId) else { throw AdminFoundationControlError.invalidResponse }
         } else if capabilityId != nil || resultingStatus != nil { throw AdminFoundationControlError.invalidResponse }
         if !kind.isRecovery && (recoveredResourceId != nil || affectedItems != nil) { throw AdminFoundationControlError.invalidResponse }
+        if kind.isWorkflowControl {
+            guard let workflow=preview.candidate.workflow,workflowResourceId==workflow.resourceId,
+                workflowActorId==workflow.actorId,workflowStatus==workflow.resultingStatus,
+                (!kind.workflowImmediate || targetId==workflow.resourceId) else { throw AdminFoundationControlError.invalidResponse }
+        } else if workflowResourceId != nil || workflowActorId != nil || workflowStatus != nil { throw AdminFoundationControlError.invalidResponse }
         guard schemaVersion == 1, organizationId == organization, configurationApplied, previewId == preview.previewId,
               previewHash == preview.previewHash, requestKey == key, commandId != key,
               kind == preview.candidate.kind, code == preview.candidate.code, version == preview.candidate.version,
