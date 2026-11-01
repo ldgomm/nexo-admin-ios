@@ -444,6 +444,15 @@ struct AdminWorkflowCandidateControl:Codable,Equatable,Sendable {
             proposal.values["actorId"]==nil || actorId==UUID(uuidString:proposal.values["actorId"]!) else { throw AdminFoundationControlError.invalidResponse }
     }
 }
+struct AdminConfigurationResolved:Codable,Equatable,Sendable {
+    let fromStatus:String?
+    let toStatus:String?
+    func validateLifecycle(values:[String:String]) throws {
+        let expectedFrom=values["aggregateType"]=="RESERVATION" ? "HELD" : "ACTIVE"
+        let expectedTo=["RELEASE":"RELEASED","EXPIRE":"EXPIRED","CANCEL":"CANCELLED"][values["transition"] ?? ""]
+        guard fromStatus==expectedFrom,let expectedTo,toStatus==expectedTo else { throw AdminFoundationControlError.invalidResponse }
+    }
+}
 struct AdminConfigurationCandidate: Codable, Equatable, Sendable {
     let kind: AdminConfigurationKind
     let code: String
@@ -456,8 +465,18 @@ struct AdminConfigurationCandidate: Codable, Equatable, Sendable {
     var control:AdminCapabilityCandidateControl? = nil
     var recovery:AdminRecoveryCandidateControl? = nil
     var workflow:AdminWorkflowCandidateControl? = nil
-    func validate(proposal: AdminConfigurationProposal) throws {
+    var resolved:AdminConfigurationResolved? = nil
+    func validate(proposal: AdminConfigurationProposal,allowHistoricalLifecycle:Bool=false) throws {
         try proposal.validate()
+        if kind == .lifecycle {
+            if let resolved {
+                if !(allowHistoricalLifecycle && proposal.values["aggregateType"]=="COMMITMENT" && resolved.fromStatus=="OPEN") {
+                    try resolved.validateLifecycle(values:proposal.values)
+                } else {
+                    guard resolved.toStatus==["RELEASE":"RELEASED","CANCEL":"CANCELLED"][proposal.values["transition"] ?? ""] else { throw AdminFoundationControlError.invalidResponse }
+                }
+            } else if !allowHistoricalLifecycle { throw AdminFoundationControlError.invalidResponse }
+        }
         if kind.isWorkflowControl {
             guard let workflow else { throw AdminFoundationControlError.invalidResponse };try workflow.validate(proposal:proposal)
         } else if workflow != nil { throw AdminFoundationControlError.invalidResponse }
@@ -483,12 +502,12 @@ struct AdminConfigurationPreview: Codable, Equatable, Sendable {
     let expiresAt: String
     let candidate: AdminConfigurationCandidate
     let configurationApplied: Bool
-    func validate(organization: String, proposal: AdminConfigurationProposal, requireCurrent: Bool = true) throws {
+    func validate(organization: String, proposal: AdminConfigurationProposal, requireCurrent: Bool = true,allowHistoricalLifecycle:Bool=false) throws {
         guard schemaVersion == 1, organizationId == organization, !configurationApplied,
               previewHash.range(of:"^[0-9a-f]{64}$",options:.regularExpression) != nil,
               let expiry = AdminConfigurationProposal.date(expiresAt), !requireCurrent || expiry > Date()
         else { throw AdminFoundationControlError.invalidResponse }
-        try candidate.validate(proposal: proposal)
+        try candidate.validate(proposal: proposal,allowHistoricalLifecycle:allowHistoricalLifecycle)
     }
 }
 struct AdminConfigurationReceipt: Codable, Equatable, Sendable {

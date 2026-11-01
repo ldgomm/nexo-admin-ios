@@ -165,7 +165,10 @@ private func configurationProposal() -> AdminConfigurationProposal {
 }
 private func configurationPreview(_ proposal:AdminConfigurationProposal,organization:String="org") -> AdminConfigurationPreview {
     AdminConfigurationPreview(schemaVersion:1,organizationId:organization,previewId:UUID(),previewHash:String(repeating:"a",count:64),expiresAt:ISO8601DateFormatter().string(from:Date().addingTimeInterval(300)),
-        candidate:AdminConfigurationCandidate(kind:proposal.kind,code:proposal.code,reference:proposal.kind.rawValue+":"+proposal.code,owner:proposal.kind.owner,version:proposal.expectedVersion+1,effectiveFrom:proposal.validFrom,effectiveUntil:proposal.validUntil,values:proposal.values),configurationApplied:false)
+        candidate:AdminConfigurationCandidate(kind:proposal.kind,code:proposal.code,reference:proposal.kind.rawValue+":"+proposal.code,owner:proposal.kind.owner,version:proposal.expectedVersion+1,effectiveFrom:proposal.validFrom,effectiveUntil:proposal.validUntil,values:proposal.values,
+            resolved:proposal.kind == .lifecycle ? AdminConfigurationResolved(
+                fromStatus:proposal.values["aggregateType"]=="RESERVATION" ? "HELD" : "ACTIVE",
+                toStatus:["RELEASE":"RELEASED","EXPIRE":"EXPIRED","CANCEL":"CANCELLED"][proposal.values["transition"] ?? ""]) : nil),configurationApplied:false)
 }
 private func configurationReceipt(_ preview:AdminConfigurationPreview,key:UUID) -> AdminConfigurationReceipt {
     let target=UUID()
@@ -625,4 +628,78 @@ final class AdminFoundationWorkflowTests:XCTestCase {
             let receipt=try await repository.confirm(organizationId:"org",preview:preview,key:key);XCTAssertEqual(receipt.kind,kind)
         }
     }
+}
+
+@MainActor
+final class AdminFoundationLifecycleCanonicalTests:XCTestCase {
+    private func proposal(_ aggregate:String="COMMITMENT",_ transition:String="RELEASE")->AdminConfigurationProposal {
+        var p=policyProposal(.lifecycle);p.values["aggregateType"]=aggregate;p.values["transition"]=transition
+        return p
+    }
+    private func changed(_ preview:AdminConfigurationPreview,_ states:AdminConfigurationResolved?)->AdminConfigurationPreview {
+        var candidate=preview.candidate;candidate.resolved=states
+        return AdminConfigurationPreview(schemaVersion:preview.schemaVersion,organizationId:preview.organizationId,
+            previewId:preview.previewId,previewHash:preview.previewHash,expiresAt:preview.expiresAt,candidate:candidate,configurationApplied:false)
+    }
+    func testAllFourCanonicalPolicyEdgesRoundTrip() throws {
+        for (aggregate,transition,from,to) in [("RESERVATION","RELEASE","HELD","RELEASED"),("RESERVATION","EXPIRE","HELD","EXPIRED"),("COMMITMENT","RELEASE","ACTIVE","RELEASED"),("COMMITMENT","CANCEL","ACTIVE","CANCELLED")] {
+            let p=proposal(aggregate,transition);let preview=configurationPreview(p)
+            let decoded=try JSONDecoder().decode(AdminConfigurationPreview.self,from:JSONEncoder().encode(preview))
+            try decoded.validate(organization:"org",proposal:p)
+            XCTAssertEqual(decoded.candidate.resolved?.fromStatus,from);XCTAssertEqual(decoded.candidate.resolved?.toStatus,to)
+            let key=UUID();try configurationReceipt(decoded,key:key).validate(organization:"org",preview:decoded,key:key)
+        }
+    }
+    func testLegacyOpenCommitmentPreviewIsRejected() {
+        let p=proposal();let preview=changed(configurationPreview(p),AdminConfigurationResolved(fromStatus:"OPEN",toStatus:"RELEASED"))
+        XCTAssertThrowsError(try preview.validate(organization:"org",proposal:p))
+    }
+    func testMissingAndWrongCanonicalStatesAreRejected() {
+        let p=proposal()
+        for states in [nil,AdminConfigurationResolved(fromStatus:nil,toStatus:"RELEASED"),AdminConfigurationResolved(fromStatus:"ACTIVE",toStatus:nil),AdminConfigurationResolved(fromStatus:"HELD",toStatus:"RELEASED"),AdminConfigurationResolved(fromStatus:"ACTIVE",toStatus:"CANCELLED")] {
+            XCTAssertThrowsError(try changed(configurationPreview(p),states).validate(organization:"org",proposal:p))
+        }
+    }
+    func testCanonicalStatesCannotCrossAggregateTypes() {
+        let p=proposal("RESERVATION","EXPIRE")
+        XCTAssertThrowsError(try changed(configurationPreview(p),AdminConfigurationResolved(fromStatus:"ACTIVE",toStatus:"EXPIRED")).validate(organization:"org",proposal:p))
+        var invalid=proposal();invalid.values["transition"]="EXPIRE";XCTAssertThrowsError(try invalid.validate())
+    }
+    func testDecodedServerCommitmentResolutionIsValidated() throws {
+        let p=proposal();let preview=configurationPreview(p)
+        var json=try XCTUnwrap(JSONSerialization.jsonObject(with:JSONEncoder().encode(preview)) as? [String:Any])
+        var candidate=try XCTUnwrap(json["candidate"] as? [String:Any]);candidate["resolved"]=["fromStatus":"OPEN","toStatus":"RELEASED"];json["candidate"]=candidate
+        let decoded=try JSONDecoder().decode(AdminConfigurationPreview.self,from:JSONSerialization.data(withJSONObject:json))
+        XCTAssertThrowsError(try decoded.validate(organization:"org",proposal:p))
+    }
+    func testValidCommitmentPolicyCanCancelWithoutSendingCommand() async {
+        let repository=ConfigurationTestRepository()
+        let folder=FileManager.default.temporaryDirectory.appendingPathComponent("NexoD327-"+UUID().uuidString,isDirectory:true)
+        let model=AdminFoundationConfigurationViewModel(repository:repository,journalDirectory:folder)
+        await model.prepare(organization:"org",proposal:proposal());XCTAssertNotNil(model.preview)
+        model.cancelPreview();XCTAssertNil(model.preview);XCTAssertTrue(repository.keys.isEmpty)
+    }
+    func testUncertainCommitmentConfirmationRetainsFrozenKey() async throws {
+        let repository=ConfigurationTestRepository()
+        let folder=FileManager.default.temporaryDirectory.appendingPathComponent("NexoD327-"+UUID().uuidString,isDirectory:true)
+        let model=AdminFoundationConfigurationViewModel(repository:repository,journalDirectory:folder)
+        await model.prepare(organization:"org",proposal:proposal());repository.failure=true;await model.confirm(organization:"org")
+        let key=try XCTUnwrap(repository.keys.first)
+        let restored=AdminFoundationConfigurationViewModel(repository:repository,journalDirectory:folder)
+        restored.restore(organization:"org");repository.failure=false;await restored.confirm(organization:"org")
+        XCTAssertEqual(repository.keys,[key,key]);XCTAssertNotNil(restored.receipt)
+    }
+    func testHistoricalPendingCommitmentRecoversOnlyItsFrozenReceipt() async throws {
+        let repository=ConfigurationTestRepository()
+        let folder=FileManager.default.temporaryDirectory.appendingPathComponent("NexoD327Legacy-"+UUID().uuidString,isDirectory:true)
+        let p=proposal();let preview=changed(configurationPreview(p),nil);let key=UUID()
+        XCTAssertThrowsError(try preview.validate(organization:"org",proposal:p))
+        let intent=AdminConfigurationPending(context:repository.current,organizationId:"org",proposal:p,preview:preview,key:key)
+        try AdminFoundationConfigurationJournal(root:folder).save(intent)
+        let model=AdminFoundationConfigurationViewModel(repository:repository,journalDirectory:folder)
+        model.restore(organization:"org");XCTAssertFalse(model.blocked);XCTAssertEqual(model.pending?.key,key)
+        await model.confirm(organization:"org")
+        XCTAssertEqual(repository.keys,[key]);XCTAssertNotNil(model.receipt);XCTAssertNil(model.pending)
+    }
+
 }
