@@ -442,3 +442,91 @@ final class AdminFoundationCapabilityTests:XCTestCase {
         }
     }
 }
+
+private func recoveryProposal(_ kind:AdminConfigurationKind = .jobRetry)->AdminConfigurationProposal {
+    var p=configurationProposal();p.kind=kind;p.code=kind == .jobRetry ? "12345678-1234-4234-8234-123456789012" : "test.consumer";p.validUntil="";p.values=kind.defaults
+    return p
+}
+private func recoveryPreview(_ p:AdminConfigurationProposal,organization:String="org")->AdminConfigurationPreview {
+    var candidate=configurationPreview(p,organization:organization).candidate
+    candidate.recovery=AdminRecoveryCandidateControl(resourceId:p.kind == .jobRetry ? UUID(uuidString:p.code)! : UUID(),resourceVersion:p.kind == .jobRetry ? Int(p.values["jobVersion"]!)! : 0,currentStatus:p.kind == .jobRetry ? "RETRY" : "ACTIVE",resultingStatus:p.kind == .jobRetry ? "READY" : "MATERIALIZED",itemCount:1,sourceHash:String(repeating:"b",count:64))
+    return AdminConfigurationPreview(schemaVersion:1,organizationId:organization,previewId:UUID(),previewHash:String(repeating:"a",count:64),expiresAt:ISO8601DateFormatter().string(from:Date().addingTimeInterval(300)),candidate:candidate,configurationApplied:false)
+}
+private func recoveryReceipt(_ p:AdminConfigurationPreview,key:UUID)->AdminConfigurationReceipt {
+    let base=configurationReceipt(p,key:key);let target=p.candidate.kind == .jobRetry ? p.candidate.recovery!.resourceId : base.targetId!
+    var r=AdminConfigurationReceipt(schemaVersion:base.schemaVersion,organizationId:base.organizationId,previewId:base.previewId,previewHash:base.previewHash,commandId:base.commandId,requestKey:base.requestKey,auditId:base.auditId,snapshotId:base.snapshotId,targetId:target,targetReference:target.uuidString.lowercased(),kind:base.kind,code:base.code,version:base.version,configurationApplied:true)
+    r.recoveredResourceId=p.candidate.recovery?.resourceId;r.resultingStatus=p.candidate.recovery?.resultingStatus;r.affectedItems=p.candidate.recovery?.itemCount
+    return r
+}
+@MainActor
+private final class RecoveryTestRepository:AdminFoundationConfigurationRepository {
+    var current="org|actor|session";var keys:[UUID]=[];var failure=false;var afterPreview:(()->Void)?
+    func context(organizationId:String)throws->String { current }
+    func preview(organizationId:String,proposal:AdminConfigurationProposal)async throws->AdminConfigurationPreview { afterPreview?();return recoveryPreview(proposal,organization:organizationId) }
+    func confirm(organizationId:String,preview:AdminConfigurationPreview,key:UUID)async throws->AdminConfigurationReceipt {
+        keys.append(key);if failure { throw AdminFoundationControlError.unavailable };return recoveryReceipt(preview,key:key)
+    }
+}
+@MainActor
+final class AdminFoundationRecoveryTests:XCTestCase {
+    private func storage()->URL { FileManager.default.temporaryDirectory.appendingPathComponent("NexoD325Tests-"+UUID().uuidString,isDirectory:true) }
+    func testBothKindsRoundTripBindResourceAndReceipt() throws {
+        for kind in [AdminConfigurationKind.jobRetry,.eventReplay] {
+            let p=recoveryProposal(kind);try p.validate();let preview=recoveryPreview(p)
+            let decoded=try JSONDecoder().decode(AdminConfigurationPreview.self,from:JSONEncoder().encode(preview));try decoded.validate(organization:"org",proposal:p)
+            let key=UUID();try recoveryReceipt(decoded,key:key).validate(organization:"org",preview:decoded,key:key)
+        }
+    }
+    func testInvalidJobVersionAndUnboundedReplayAreRejected() {
+        var p=recoveryProposal();p.values["jobVersion"]="0";XCTAssertThrowsError(try p.validate())
+        p=recoveryProposal(.eventReplay);p.values["toSequence"]="1001";XCTAssertThrowsError(try p.validate())
+        p=recoveryProposal(.eventReplay);p.values["fromSequence"]="2";XCTAssertThrowsError(try p.validate())
+        p=recoveryProposal();p.validUntil=p.validFrom;XCTAssertThrowsError(try p.validate())
+    }
+    func testMissingAndMalformedRecoveryControlAreRejected() {
+        let p=recoveryProposal();XCTAssertThrowsError(try configurationPreview(p).validate(organization:"org",proposal:p))
+        var c=recoveryPreview(p).candidate;c.recovery=AdminRecoveryCandidateControl(resourceId:UUID(),resourceVersion:1,currentStatus:"RETRY",resultingStatus:"READY",itemCount:1,sourceHash:"invalid")
+        XCTAssertThrowsError(try c.validate(proposal:p))
+    }
+    func testReceiptCannotClaimDifferentResourceCountOrExecution() {
+        let preview=recoveryPreview(recoveryProposal(.eventReplay));let key=UUID()
+        var r=recoveryReceipt(preview,key:key);r.recoveredResourceId=UUID();XCTAssertThrowsError(try r.validate(organization:"org",preview:preview,key:key))
+        r=recoveryReceipt(preview,key:key);r.resultingStatus="COMPLETED";XCTAssertThrowsError(try r.validate(organization:"org",preview:preview,key:key))
+        r=recoveryReceipt(preview,key:key);r.affectedItems=999;XCTAssertThrowsError(try r.validate(organization:"org",preview:preview,key:key))
+    }
+    func testCancelSendsNoRecoveryCommand() async {
+        let repository=RecoveryTestRepository();let model=AdminFoundationConfigurationViewModel(repository:repository,journalDirectory:storage())
+        await model.prepare(organization:"org",proposal:recoveryProposal());XCTAssertNotNil(model.preview)
+        model.cancelPreview();XCTAssertNil(model.preview);XCTAssertTrue(repository.keys.isEmpty)
+    }
+    func testUncertainRecoveryRetainsFrozenKey() async throws {
+        let repository=RecoveryTestRepository();let directory=storage();let model=AdminFoundationConfigurationViewModel(repository:repository,journalDirectory:directory)
+        await model.prepare(organization:"org",proposal:recoveryProposal());repository.failure=true;await model.confirm(organization:"org")
+        let key=try XCTUnwrap(repository.keys.first);let restored=AdminFoundationConfigurationViewModel(repository:repository,journalDirectory:directory)
+        restored.restore(organization:"org");repository.failure=false;await restored.confirm(organization:"org")
+        XCTAssertEqual(repository.keys,[key,key]);XCTAssertNotNil(restored.receipt)
+    }
+    func testChangedContextCannotPublishRecoveryPreview() async {
+        let repository=RecoveryTestRepository();let model=AdminFoundationConfigurationViewModel(repository:repository,journalDirectory:storage())
+        repository.afterPreview={repository.current="changed"};await model.prepare(organization:"org",proposal:recoveryProposal());XCTAssertNil(model.preview)
+    }
+    func testRecoveryRoutesPreserveExplicitConfirmationKey() async throws {
+        let expiry=ISO8601DateFormatter().string(from:Date().addingTimeInterval(3600))
+        let tokens=SessionTokens(accessToken:"token",accessTokenExpiresAt:expiry,refreshToken:"refresh",refreshTokenExpiresAt:expiry,sessionId:"session",userId:"actor",mustChangePassword:false)
+        let repository=RemoteAdminFoundationConfigurationRepository(baseURL:URL(string:"https://nexo.example.invalid")!,tokenStore:InMemoryAuthTokenStore(tokens:tokens),organizationStore:InMemoryOrganizationSelectionStore(selectedOrganizationId:"org"),protocolClasses:[FoundationControlURLProtocol.self])
+        defer { FoundationControlURLProtocol.handler=nil }
+        for kind in [AdminConfigurationKind.jobRetry,.eventReplay] {
+            let proposal=recoveryProposal(kind);let expected=recoveryPreview(proposal);let key=UUID()
+            FoundationControlURLProtocol.handler={ request in
+                XCTAssertEqual(request.httpMethod,"POST");XCTAssertNil(request.url?.query)
+                if request.url?.path=="/api/v1/admin/foundations/recoveries/previews" {
+                    XCTAssertNil(request.value(forHTTPHeaderField:"Idempotency-Key"));return (200,try JSONEncoder().encode(expected),["Content-Type":"application/json","Cache-Control":"no-store"])
+                }
+                XCTAssertEqual(request.url?.path,"/api/v1/admin/foundations/recoveries/confirmations");XCTAssertEqual(request.value(forHTTPHeaderField:"Idempotency-Key"),key.uuidString.lowercased())
+                return (200,try JSONEncoder().encode(recoveryReceipt(expected,key:key)),["Content-Type":"application/json","Cache-Control":"no-store"])
+            }
+            let preview=try await repository.preview(organizationId:"org",proposal:proposal)
+            let receipt=try await repository.confirm(organizationId:"org",preview:preview,key:key);XCTAssertEqual(receipt.kind,kind)
+        }
+    }
+}

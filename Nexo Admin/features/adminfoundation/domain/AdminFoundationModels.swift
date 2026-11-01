@@ -301,12 +301,16 @@ enum AdminConfigurationKind: String, Codable, CaseIterable, Identifiable, Sendab
     case unit = "UNIT_DEFINITION", conversion = "UNIT_CONVERSION", sequence = "OPERATIONAL_SEQUENCE", field = "CUSTOM_FIELD_DEFINITION"
     case workflow = "WORKFLOW_POLICY", lifecycle = "LIFECYCLE_POLICY", calendar = "BUSINESS_CALENDAR", retention = "RETENTION_POLICY"
     case capabilityState = "CAPABILITY_STATE", capabilityDependency = "CAPABILITY_DEPENDENCY"
+    case jobRetry = "JOB_RETRY", eventReplay = "EVENT_REPLAY"
+    var isRecovery:Bool { self == .jobRetry || self == .eventReplay }
     var isCapability:Bool { self == .capabilityState || self == .capabilityDependency }
-    var routeGroup:String { switch self { case .capabilityState,.capabilityDependency:return "capabilities";case .workflow,.lifecycle,.calendar,.retention: return "policies";default:return "configuration" } }
+    var routeGroup:String { switch self { case .jobRetry,.eventReplay:return "recoveries"; case .capabilityState,.capabilityDependency:return "capabilities";case .workflow,.lifecycle,.calendar,.retention: return "policies";default:return "configuration" } }
     var id: String { rawValue }
-    var title: String { switch self { case .unit: return "Unidad"; case .conversion: return "Conversión"; case .sequence: return "Numeración operativa"; case .field: return "Campo personalizado";case .workflow:return "Política de aprobación";case .lifecycle:return "Política de estados";case .calendar:return "Calendario laboral";case .retention:return "Política de conservación";case .capabilityState:return "Estado de una capacidad";case .capabilityDependency:return "Dependencia de una capacidad" } }
-    var owner: String { switch self { case .unit, .conversion: return "foundation.quantity"; case .sequence: return "integration"; case .field: return "foundation.custom_fields";case .workflow:return "foundation.workflow";case .lifecycle:return "foundation.lifecycle";case .calendar:return "foundation.scheduler";case .retention:return "foundation.retention";case .capabilityState,.capabilityDependency:return "platform.capability_graph" } }
+    var title: String { switch self { case .jobRetry:return "Reintentar una tarea";case .eventReplay:return "Preparar replay de eventos"; case .unit: return "Unidad"; case .conversion: return "Conversión"; case .sequence: return "Numeración operativa"; case .field: return "Campo personalizado";case .workflow:return "Política de aprobación";case .lifecycle:return "Política de estados";case .calendar:return "Calendario laboral";case .retention:return "Política de conservación";case .capabilityState:return "Estado de una capacidad";case .capabilityDependency:return "Dependencia de una capacidad" } }
+    var owner: String { switch self { case .jobRetry:return "foundation.scheduler";case .eventReplay:return "integration"; case .unit, .conversion: return "foundation.quantity"; case .sequence: return "integration"; case .field: return "foundation.custom_fields";case .workflow:return "foundation.workflow";case .lifecycle:return "foundation.lifecycle";case .calendar:return "foundation.scheduler";case .retention:return "foundation.retention";case .capabilityState,.capabilityDependency:return "platform.capability_graph" } }
     var defaults: [String:String] { switch self {
+        case .jobRetry:return ["jobVersion":"1"]
+        case .eventReplay:return ["fromSequence":"1","toSequence":"1"]
         case .unit: return ["category":"COUNT","decimalScale":"0","rounding":"HALF_UP","symbol":"u"]
         case .conversion: return ["fromCode":"","toCode":"","factor":"1"]
         case .sequence: return ["initialValue":"1"]
@@ -328,11 +332,11 @@ struct AdminConfigurationProposal: Codable, Equatable, Sendable {
     var validUntil: String
     var values: [String:String]
     func validate() throws {
-        guard code.range(of:kind.isCapability ? "^[A-Za-z][A-Za-z0-9_.-]{0,79}$" : "^[A-Z][A-Z0-9_]{0,31}$", options:.regularExpression) != nil,
+        guard code.range(of:kind == .jobRetry ? "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" : kind == .eventReplay ? "^[a-z][a-z0-9_.:-]{2,191}$" : kind.isCapability ? "^[A-Za-z][A-Za-z0-9_.-]{0,79}$" : "^[A-Z][A-Z0-9_]{0,31}$", options:.regularExpression) != nil,
               (0...999999999).contains(expectedVersion), (8...500).contains(reason.trimmingCharacters(in:.whitespacesAndNewlines).count),
               Set(values.keys) == Set(kind.defaults.keys), values.values.allSatisfy({ !$0.isEmpty && $0.count <= 160 }),
               Self.date(validFrom) != nil,
-              ((kind == .sequence || kind.isCapability) ? validUntil.isEmpty : (Self.date(validUntil).map { $0 > Self.date(validFrom)! } ?? false))
+              ((kind == .sequence || kind.isCapability || kind.isRecovery) ? validUntil.isEmpty : (Self.date(validUntil).map { $0 > Self.date(validFrom)! } ?? false))
         else { throw AdminFoundationControlError.invalidResponse }
         if kind == .conversion { guard code == (values["fromCode"] ?? "") + "_TO_" + (values["toCode"] ?? "") else { throw AdminFoundationControlError.invalidResponse } }
         try validatePolicyValues()
@@ -340,6 +344,12 @@ struct AdminConfigurationProposal: Codable, Equatable, Sendable {
     private func validatePolicyValues() throws {
         let domains=["commerce","procurement","inventory","finance","hr","production","logistics"]
         switch kind {
+        case .jobRetry:
+            guard let version=Int(values["jobVersion"] ?? ""),(1...999999999).contains(version),String(version)==values["jobVersion"] else { throw AdminFoundationControlError.invalidResponse }
+        case .eventReplay:
+            guard let first=Int64(values["fromSequence"] ?? ""),let last=Int64(values["toSequence"] ?? ""),
+                first>0,last>=first,last<=999999999999999999,last-first<1000,
+                String(first)==values["fromSequence"],String(last)==values["toSequence"] else { throw AdminFoundationControlError.invalidResponse }
         case .capabilityState:
             guard ["READY","ACTIVE","INACTIVE"].contains(values["requestedStatus"] ?? "") else { throw AdminFoundationControlError.invalidResponse }
         case .capabilityDependency:
@@ -390,6 +400,23 @@ struct AdminCapabilityCandidateControl:Codable,Equatable,Sendable {
         }
     }
 }
+struct AdminRecoveryCandidateControl:Codable,Equatable,Sendable {
+    let resourceId:UUID
+    let resourceVersion:Int
+    let currentStatus:String
+    let resultingStatus:String
+    let itemCount:Int
+    let sourceHash:String
+    func validate(proposal:AdminConfigurationProposal) throws {
+        guard sourceHash.range(of:"^[0-9a-f]{64}$",options:.regularExpression) != nil,resourceVersion>=0 else { throw AdminFoundationControlError.invalidResponse }
+        if proposal.kind == .jobRetry {
+            guard resourceId==UUID(uuidString:proposal.code),resourceVersion==Int(proposal.values["jobVersion"] ?? ""),
+                ["RETRY","DEAD_LETTER"].contains(currentStatus),resultingStatus=="READY",itemCount==1 else { throw AdminFoundationControlError.invalidResponse }
+        } else {
+            guard currentStatus=="ACTIVE",resultingStatus=="MATERIALIZED",(1...1000).contains(itemCount) else { throw AdminFoundationControlError.invalidResponse }
+        }
+    }
+}
 struct AdminConfigurationCandidate: Codable, Equatable, Sendable {
     let kind: AdminConfigurationKind
     let code: String
@@ -400,8 +427,12 @@ struct AdminConfigurationCandidate: Codable, Equatable, Sendable {
     let effectiveUntil: String?
     let values: [String:String]
     var control:AdminCapabilityCandidateControl? = nil
+    var recovery:AdminRecoveryCandidateControl? = nil
     func validate(proposal: AdminConfigurationProposal) throws {
         try proposal.validate()
+        if kind.isRecovery {
+            guard let recovery else { throw AdminFoundationControlError.invalidResponse };try recovery.validate(proposal:proposal)
+        } else if recovery != nil { throw AdminFoundationControlError.invalidResponse }
         if kind.isCapability {
             guard let control else { throw AdminFoundationControlError.invalidResponse }
             try control.validate(proposal:proposal)
@@ -446,11 +477,18 @@ struct AdminConfigurationReceipt: Codable, Equatable, Sendable {
     let configurationApplied: Bool
     var capabilityId:UUID? = nil
     var resultingStatus:String? = nil
+    var recoveredResourceId:UUID? = nil
+    var affectedItems:Int? = nil
     func validate(organization: String, preview: AdminConfigurationPreview, key: UUID) throws {
         if kind.isCapability {
             guard let control=preview.candidate.control,capabilityId==control.capabilityId,
                 resultingStatus==(kind == .capabilityState ? control.requestedStatus : control.currentStatus) else { throw AdminFoundationControlError.invalidResponse }
+        } else if kind.isRecovery {
+            guard capabilityId==nil,let recovery=preview.candidate.recovery,recoveredResourceId==recovery.resourceId,
+                resultingStatus==recovery.resultingStatus,affectedItems==recovery.itemCount,
+                (kind != .jobRetry || targetId==recovery.resourceId) else { throw AdminFoundationControlError.invalidResponse }
         } else if capabilityId != nil || resultingStatus != nil { throw AdminFoundationControlError.invalidResponse }
+        if !kind.isRecovery && (recoveredResourceId != nil || affectedItems != nil) { throw AdminFoundationControlError.invalidResponse }
         guard schemaVersion == 1, organizationId == organization, configurationApplied, previewId == preview.previewId,
               previewHash == preview.previewHash, requestKey == key, commandId != key,
               kind == preview.candidate.kind, code == preview.candidate.code, version == preview.candidate.version,
