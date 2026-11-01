@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import UniformTypeIdentifiers
 import Combine
 
 struct AdminBusinessHomeView: View {
@@ -1018,6 +1019,7 @@ extension EnvironmentValues {
 final class AdminFoundationConfigurationViewModel: ObservableObject {
     @Published private(set) var preview: AdminConfigurationPreview?
     @Published private(set) var receipt: AdminConfigurationReceipt?
+    @Published private(set) var exportData:Data?
     @Published private(set) var pending: AdminConfigurationPending?
     @Published private(set) var busy=false
     @Published private(set) var blocked=false
@@ -1029,7 +1031,7 @@ final class AdminFoundationConfigurationViewModel: ObservableObject {
     init(repository:any AdminFoundationConfigurationRepository,journalDirectory:URL?=nil) {
         self.repository=repository;self.journal=AdminFoundationConfigurationJournal(root:journalDirectory)
     }
-    func invalidate() { generation+=1;preview=nil;receipt=nil;busy=false;proposed=nil;message=nil }
+    func invalidate() { generation+=1;preview=nil;receipt=nil;exportData=nil;busy=false;proposed=nil;message=nil }
     func restore(organization:String) {
         do {
             let context=try repository.context(organizationId:organization)
@@ -1041,7 +1043,7 @@ final class AdminFoundationConfigurationViewModel: ObservableObject {
     }
     func prepare(organization:String,proposal:AdminConfigurationProposal) async {
         guard !busy,pending==nil,!blocked else { return }
-        generation+=1;let request=generation;busy=true;message=nil;receipt=nil;preview=nil
+        generation+=1;let request=generation;busy=true;message=nil;receipt=nil;preview=nil;exportData=nil
         defer { if generation==request { busy=false } }
         do {
             let context=try repository.context(organizationId:organization)
@@ -1079,12 +1081,31 @@ final class AdminFoundationConfigurationViewModel: ObservableObject {
             message="Operación confirmada. El recibo quedó guardado."
         } catch { if generation==request { message="No se pudo comprobar la confirmación. Reintenta la misma operación para recuperar el resultado." } }
     }
+    func loadExport(organization:String) async {
+        guard !busy,pending==nil,let receipt,receipt.kind == .archiveRestore,
+            let archiveRepository=repository as? any AdminFoundationArchiveRepository else { return }
+        generation+=1;let request=generation;busy=true;message=nil;exportData=nil
+        defer { if generation==request { busy=false } }
+        do {
+            let context=try repository.context(organizationId:organization)
+            let exported=try await archiveRepository.restoreExport(organizationId:organization,receipt:receipt)
+            guard let restore=receipt.targetId,let source=receipt.archiveSourceId,let version=receipt.archiveSourceVersion,
+                let manifest=receipt.archiveManifestId,let hash=receipt.archiveContentHash else { throw AdminFoundationControlError.invalidResponse }
+            let bytes=try exported.validatedData(organization:organization,restore:restore,expectedSource:source,expectedVersion:version,expectedManifest:manifest,expectedHash:hash)
+            guard generation==request,!Task.isCancelled,try repository.context(organizationId:organization)==context else { return }
+            exportData=bytes
+        } catch { if generation==request { exportData=nil;message="No se pudo verificar la copia. Comprueba tu sesión y tus permisos antes de reintentar." } }
+    }
+    func clearExport() { exportData=nil }
     func cancelPreview() { guard pending==nil else { return };invalidate() }
 }
 struct AdminFoundationConfigurationView: View {
     let organizationId:String
     @StateObject private var model:AdminFoundationConfigurationViewModel
     @State private var kind:AdminConfigurationKind = .unit
+    @State private var exporting=false
+    @State private var exportDocument:AdminArchiveDocument?
+    @State private var exportMessage:String?
     @State private var code=""
     @State private var version="0"
     @State private var reason=""
@@ -1098,18 +1119,24 @@ struct AdminFoundationConfigurationView: View {
     }
     private var proposal:AdminConfigurationProposal {
         let format=ISO8601DateFormatter()
-        return AdminConfigurationProposal(kind:kind,code:(kind == .jobRetry || kind.isWorkflowControl) ? code.lowercased() : code,expectedVersion:Int(version) ?? -1,reason:reason,
-            validFrom:format.string(from:starts),validUntil:(kind == .sequence || kind.isCapability || kind.isRecovery || kind.workflowImmediate) ? "" : format.string(from:ends),values:kind.isWorkflowControl ? values.mapValues { $0.lowercased() } : values)
+        return AdminConfigurationProposal(kind:kind,code:(kind == .jobRetry || kind.isWorkflowControl || kind.archiveImmediate) ? code.lowercased() : code,expectedVersion:Int(version) ?? -1,reason:reason,
+            validFrom:format.string(from:starts),validUntil:(kind == .sequence || kind.isCapability || kind.isRecovery || kind.workflowImmediate || kind.archiveImmediate) ? "" : format.string(from:ends),values:(kind.isWorkflowControl || kind.isArchive) ? values.mapValues { $0.lowercased() } : values)
     }
     private var validProposal:Bool { do { try proposal.validate();return true } catch { return false } }
     var body:some View {
         Form {
             Section("Configuración") {
                 Picker("Tipo",selection:$kind) { ForEach(AdminConfigurationKind.allCases) { Text($0.title).tag($0) } }
-                TextField(kind.isWorkflowControl ? kind.workflowCodeLabel : kind == .jobRetry ? "Identificador de la tarea" : kind == .eventReplay ? "Código del consumidor registrado" : kind.isCapability ? "Código de la capacidad existente" : "Código",text:$code).textInputAutocapitalization((kind.isCapability || kind.isRecovery || kind.isWorkflowControl) ? .never : .characters).autocorrectionDisabled()
-                TextField((kind.isCapability || kind.isRecovery || kind.isWorkflowControl) ? "Revisión de control actual (0 para la primera)" : "Versión actual (0 para crear)",text:$version).keyboardType(.numberPad)
+                TextField(kind.isArchive ? kind.archiveCodeLabel : kind.isWorkflowControl ? kind.workflowCodeLabel : kind == .jobRetry ? "Identificador de la tarea" : kind == .eventReplay ? "Código del consumidor registrado" : kind.isCapability ? "Código de la capacidad existente" : "Código",text:$code).textInputAutocapitalization((kind.isCapability || kind.isRecovery || kind.isWorkflowControl || kind.archiveImmediate) ? .never : .characters).autocorrectionDisabled()
+                TextField((kind.isCapability || kind.isRecovery || kind.isWorkflowControl || kind.archiveImmediate) ? "Revisión de control actual (0 para la primera)" : "Versión actual (0 para crear)",text:$version).keyboardType(.numberPad)
                 TextField("Motivo del cambio",text:$reason,axis:.vertical)
-                if kind.isWorkflowControl {
+                if kind.isArchive {
+                    Text("Conserva una copia de una versión guardada de configuración. Recuperar la copia permite exportarla; no la vuelve a activar.").font(.footnote).foregroundStyle(.secondary)
+                    if kind == .archivePolicy {
+                        DatePicker("Vigente desde",selection:$starts)
+                        DatePicker("Vigente hasta",selection:$ends)
+                    }
+                } else if kind.isWorkflowControl {
                     Text(kind == .workflowEscalate ? "Deriva una solicitud vencida a una persona autorizada según el calendario laboral. La decisión de aprobación seguirá pendiente." : "Las concesiones y delegaciones tienen vigencia limitada. Revocarlas bloquea las nuevas decisiones y conserva el historial.").font(.footnote).foregroundStyle(.secondary)
                     if !kind.workflowImmediate {
                         DatePicker("Vigente desde",selection:$starts)
@@ -1149,6 +1176,13 @@ struct AdminFoundationConfigurationView: View {
                         LabeledContent("Estado de destino permitido",value:optionLabel(resolved.toStatus ?? ""))
                         Text("Se guardará una nueva versión de la política. La liberación, el vencimiento o la cancelación del recurso se ejecutan desde el módulo que lo administra.").font(.footnote).foregroundStyle(.secondary)
                     }
+                    if let archive=preview.candidate.archive {
+                        LabeledContent("Versión de origen",value:String(archive.sourceVersion))
+                        LabeledContent("Estado actual",value:optionLabel(archive.currentStatus))
+                        LabeledContent("Estado al confirmar",value:optionLabel(archive.resultingStatus))
+                        if archive.itemCount>0 { LabeledContent("Tamaño de la copia",value:ByteCountFormatter.string(fromByteCount:Int64(archive.byteCount),countStyle:.file)) }
+                        Text("El historial se conserva. La configuración activa no se sustituye.").font(.footnote).foregroundStyle(.secondary)
+                    }
                     if let workflow=preview.candidate.workflow {
                         LabeledContent("Persona autorizada",value:workflow.actorId.uuidString.lowercased())
                         LabeledContent("Alcance de aprobación",value:workflow.scope)
@@ -1174,18 +1208,45 @@ struct AdminFoundationConfigurationView: View {
             }
             if model.busy { ProgressView("Comprobando configuración") }
             if let message=model.message { Text(message).foregroundStyle(model.receipt == nil ? .secondary : .primary) }
-            if let receipt=model.receipt { LabeledContent("Versión confirmada",value:String(receipt.version)) }
+            if let receipt=model.receipt {
+                LabeledContent("Versión confirmada",value:String(receipt.version))
+                if receipt.kind.isArchive,let target=receipt.targetId {
+                    LabeledContent("Referencia guardada",value:target.uuidString.lowercased()).textSelection(.enabled)
+                }
+                if receipt.kind == .archiveRestore {
+                    Button("Exportar copia recuperada") { Task { await model.loadExport(organization:organizationId) } }.disabled(model.busy)
+                }
+            }
+            if let exportMessage { Text(exportMessage).font(.footnote) }
         }
         .navigationTitle("Configurar fundamentos")
+        .fileExporter(isPresented:$exporting,document:exportDocument,contentType:.json,defaultFilename:"configuracion-recuperada") { result in
+            if case .success=result { exportMessage="Copia exportada." } else { exportMessage="La copia no se exportó. Puedes reintentar." }
+            exportDocument=nil;model.clearExport()
+        }
+        .onChange(of:model.exportData) { _, bytes in
+            guard let bytes else { return };exportDocument=AdminArchiveDocument(data:bytes);exporting=true
+        }
         .onChange(of:kind) { _, newValue in values=newValue.defaults;model.cancelPreview() }
         .onChange(of:values["aggregateType"]) { _, _ in if kind == .lifecycle,let allowed=options("transition"),!allowed.contains(values["transition"] ?? "") { values["transition"]="RELEASE" } }
         .onChange(of:proposal) { _, _ in model.cancelPreview() }
         .task(id:organizationId) { model.restore(organization:organizationId) }
-        .onChange(of:scenePhase) { _, phase in if phase != .active { model.invalidate() } else { model.restore(organization:organizationId) } }
-        .onDisappear { model.invalidate() }
+        .onChange(of:scenePhase) { _, phase in if phase != .active { if !exporting { model.invalidate();exportDocument=nil } } else { model.restore(organization:organizationId) } }
+        .onDisappear { model.invalidate();exportDocument=nil;exporting=false }
     }
     private func binding(_ key:String)->Binding<String> { Binding(get:{ values[key] ?? "" },set:{ values[key]=$0 }) }
-    private func label(_ key:String)->String { ["actorId":"Identificador de la persona destinataria","jobVersion":"Versión actual de la tarea","fromSequence":"Secuencia inicial","toSequence":"Secuencia final","requestedStatus":"Nuevo estado","requiredCapabilityCode":"Capacidad requerida (código)","requiredStatus":"Estado requerido","ownerDomain":"Área responsable","requiredScope":"Permiso requerido","completionPolicy":"Aprobación","separation":"Separar solicitante y aprobador","aggregateType":"Recurso","transition":"Regla","timeZoneId":"Zona horaria IANA","workingDays":"Días (1: lunes; 7: domingo)","cutOffTime":"Hora de corte (HH:mm)","jurisdictionPack":"Paquete de jurisdicción","retentionDays":"Días de conservación","replayHorizonDays":"Días de repetición","immutableHistory":"Preservar historial","purgeAllowed":"Autorizar purga","category":"Magnitud","decimalScale":"Decimales","rounding":"Redondeo","symbol":"Símbolo","fromCode":"Unidad de origen","toCode":"Unidad de destino","factor":"Factor exacto","initialValue":"Primer número","ownerType":"Aplicar a","valueType":"Tipo de valor","required":"Obligatorio","indexPolicy":"Búsqueda"][key] ?? key }
+    private func label(_ key:String)->String { ["retentionPolicyId":"Política de conservación (identificador)","archivePolicyId":"Política de archivo (identificador)","archiveAfterDays":"Antigüedad mínima en días","restoreSlaHours":"Plazo de recuperación en horas","actorId":"Identificador de la persona destinataria","jobVersion":"Versión actual de la tarea","fromSequence":"Secuencia inicial","toSequence":"Secuencia final","requestedStatus":"Nuevo estado","requiredCapabilityCode":"Capacidad requerida (código)","requiredStatus":"Estado requerido","ownerDomain":"Área responsable","requiredScope":"Permiso requerido","completionPolicy":"Aprobación","separation":"Separar solicitante y aprobador","aggregateType":"Recurso","transition":"Regla","timeZoneId":"Zona horaria IANA","workingDays":"Días (1: lunes; 7: domingo)","cutOffTime":"Hora de corte (HH:mm)","jurisdictionPack":"Paquete de jurisdicción","retentionDays":"Días de conservación","replayHorizonDays":"Días de repetición","immutableHistory":"Preservar historial","purgeAllowed":"Autorizar purga","category":"Magnitud","decimalScale":"Decimales","rounding":"Redondeo","symbol":"Símbolo","fromCode":"Unidad de origen","toCode":"Unidad de destino","factor":"Factor exacto","initialValue":"Primer número","ownerType":"Aplicar a","valueType":"Tipo de valor","required":"Obligatorio","indexPolicy":"Búsqueda"][key] ?? key }
     private func options(_ key:String)->[String]? { if key=="transition" && kind == .lifecycle { return values["aggregateType"]=="COMMITMENT" ? ["RELEASE","CANCEL"] : ["RELEASE","EXPIRE"] };return ["requestedStatus":["READY","ACTIVE","INACTIVE"],"requiredStatus":["READY","ACTIVE"],"ownerDomain":["commerce","procurement","inventory","finance","hr","production","logistics"],"completionPolicy":["ANY"],"separation":["true"],"aggregateType":["RESERVATION","COMMITMENT"],"transition":["RELEASE","EXPIRE","CANCEL"],"immutableHistory":["true"],"purgeAllowed":["false"],"category":["MASS","VOLUME","LENGTH","AREA","TIME","COUNT","PACKAGING"],"rounding":["UNNECESSARY","HALF_UP","HALF_EVEN","DOWN","UP"],"ownerType":["PRODUCT","CUSTOMER","SUPPLIER","PURCHASE_ORDER","SALES_ORDER"],"valueType":["text","long_text","integer","exact_decimal","boolean","date","instant"],"required":["false","true"],"indexPolicy":["NONE","EXACT","RANGE"]][key] }
-    private func optionLabel(_ value:String)->String { ["HELD":"Reservado","RELEASED":"Liberado","EXPIRED":"Vencido","CANCELLED":"Cancelado","UNASSIGNED":"Sin asignación","ASSIGNED":"Asignado","DELEGATED":"Delegado","REVOKED":"Revocado","PENDING":"Pendiente","ESCALATED":"Escalado","RETRY":"Pendiente de reintento","DEAD_LETTER":"Intentos agotados","MATERIALIZED":"Replay preparado","READY":"Preparada","ACTIVE":"Activa","INACTIVE":"Inactiva","DRAFT":"Borrador","BLOCKED":"Bloqueada","commerce":"Ventas","procurement":"Compras","inventory":"Inventario","finance":"Finanzas","hr":"Personal","production":"Producción","logistics":"Logística","ANY":"Una persona autorizada","RESERVATION":"Reserva","COMMITMENT":"Compromiso","RELEASE":"Liberación","EXPIRE":"Expiración","CANCEL":"Cancelación","MASS":"Masa","VOLUME":"Volumen","LENGTH":"Longitud","AREA":"Área","TIME":"Tiempo","COUNT":"Cantidad","PACKAGING":"Empaque","UNNECESSARY":"Sin redondeo","HALF_UP":"Mitad hacia arriba","HALF_EVEN":"Mitad al par","DOWN":"Hacia cero","UP":"Alejar de cero","PRODUCT":"Productos","CUSTOMER":"Clientes","SUPPLIER":"Proveedores","PURCHASE_ORDER":"Órdenes de compra","SALES_ORDER":"Órdenes de venta","text":"Texto","long_text":"Texto largo","integer":"Entero","exact_decimal":"Decimal exacto","boolean":"Sí/No","date":"Fecha","instant":"Fecha y hora","false":"No","true":"Sí","NONE":"Sin índice","EXACT":"Exacta","RANGE":"Por rango"][value] ?? value }
+    private func optionLabel(_ value:String)->String { ["NEW":"Nueva","LIVE":"Versión guardada","SEALED":"Archivo sellado","UNHELD":"Sin retención legal","RESTORED":"Copia recuperada","HELD":"Reservado","RELEASED":"Liberado","EXPIRED":"Vencido","CANCELLED":"Cancelado","UNASSIGNED":"Sin asignación","ASSIGNED":"Asignado","DELEGATED":"Delegado","REVOKED":"Revocado","PENDING":"Pendiente","ESCALATED":"Escalado","RETRY":"Pendiente de reintento","DEAD_LETTER":"Intentos agotados","MATERIALIZED":"Replay preparado","READY":"Preparada","ACTIVE":"Activa","INACTIVE":"Inactiva","DRAFT":"Borrador","BLOCKED":"Bloqueada","commerce":"Ventas","procurement":"Compras","inventory":"Inventario","finance":"Finanzas","hr":"Personal","production":"Producción","logistics":"Logística","ANY":"Una persona autorizada","RESERVATION":"Reserva","COMMITMENT":"Compromiso","RELEASE":"Liberación","EXPIRE":"Expiración","CANCEL":"Cancelación","MASS":"Masa","VOLUME":"Volumen","LENGTH":"Longitud","AREA":"Área","TIME":"Tiempo","COUNT":"Cantidad","PACKAGING":"Empaque","UNNECESSARY":"Sin redondeo","HALF_UP":"Mitad hacia arriba","HALF_EVEN":"Mitad al par","DOWN":"Hacia cero","UP":"Alejar de cero","PRODUCT":"Productos","CUSTOMER":"Clientes","SUPPLIER":"Proveedores","PURCHASE_ORDER":"Órdenes de compra","SALES_ORDER":"Órdenes de venta","text":"Texto","long_text":"Texto largo","integer":"Entero","exact_decimal":"Decimal exacto","boolean":"Sí/No","date":"Fecha","instant":"Fecha y hora","false":"No","true":"Sí","NONE":"Sin índice","EXACT":"Exacta","RANGE":"Por rango"][value] ?? value }
+}
+
+struct AdminArchiveDocument:FileDocument {
+    static var readableContentTypes:[UTType] { [.json] }
+    let data:Data
+    init(data:Data) { self.data=data }
+    init(configuration:ReadConfiguration) throws {
+        guard let data=configuration.file.regularFileContents else { throw CocoaError(.fileReadCorruptFile) }
+        self.data=data
+    }
+    func fileWrapper(configuration:WriteConfiguration) throws -> FileWrapper { FileWrapper(regularFileWithContents:data) }
 }

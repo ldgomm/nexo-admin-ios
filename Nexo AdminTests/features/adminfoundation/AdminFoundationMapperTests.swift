@@ -703,3 +703,181 @@ final class AdminFoundationLifecycleCanonicalTests:XCTestCase {
     }
 
 }
+
+import CryptoKit
+private let archiveSource=UUID(uuidString:"10000000-0000-0000-0000-000000000001")!
+private let archiveManifest=UUID(uuidString:"10000000-0000-0000-0000-000000000002")!
+private let archivePolicyID=UUID(uuidString:"10000000-0000-0000-0000-000000000003")!
+private let archiveRetention=UUID(uuidString:"10000000-0000-0000-0000-000000000004")!
+private let archiveHold=UUID(uuidString:"10000000-0000-0000-0000-000000000005")!
+private let archiveContent="{\"schemaVersion\":1,\"organizationId\":\"org\",\"source\":{\"id\":\"10000000-0000-0000-0000-000000000001\",\"snapshot_version\":1,\"label\":\"Configuración ágil\"}}"
+private var archiveHash:String { SHA256.hash(data:Data(archiveContent.utf8)).map { String(format:"%02x",$0) }.joined() }
+private func archiveProposal(_ kind:AdminConfigurationKind = .archivePolicy)->AdminConfigurationProposal {
+    var p=configurationProposal();p.kind=kind;p.values=kind.defaults
+    p.code=kind == .archivePolicy ? "CONFIG_ARCHIVE" : (kind == .configurationArchive ? archiveSource : kind == .legalHoldRelease ? archiveHold : archiveManifest).uuidString.lowercased()
+    if kind.archiveImmediate { p.validUntil="" }
+    if kind == .archivePolicy { p.values["retentionPolicyId"]=archiveRetention.uuidString.lowercased() }
+    if kind == .configurationArchive { p.values["archivePolicyId"]=archivePolicyID.uuidString.lowercased() }
+    return p
+}
+private func archivePreview(_ p:AdminConfigurationProposal,organization:String="org")->AdminConfigurationPreview {
+    var candidate=configurationPreview(p,organization:organization).candidate
+    let policy=p.kind == .archivePolicy
+    let states:[AdminConfigurationKind:(String,String)]=[.archivePolicy:("NEW","ACTIVE"),.configurationArchive:("LIVE","SEALED"),.legalHoldPlace:("UNHELD","ACTIVE"),.legalHoldRelease:("ACTIVE","RELEASED"),.archiveRestore:("SEALED","RESTORED")]
+    candidate.archive=AdminArchiveCandidateControl(resourceId:policy ? archiveRetention : UUID(uuidString:p.code)!,sourceId:policy ? archiveRetention : archiveSource,sourceVersion:1,
+        manifestId:(policy || p.kind == .configurationArchive) ? nil : archiveManifest,policyId:policy ? nil : archivePolicyID,
+        currentStatus:states[p.kind]!.0,resultingStatus:states[p.kind]!.1,itemCount:policy ? 0 : 1,byteCount:policy ? 0 : Data(archiveContent.utf8).count,
+        contentHash:policy ? nil : archiveHash,copyOnly:true,sourceHash:String(repeating:"c",count:64))
+    return AdminConfigurationPreview(schemaVersion:1,organizationId:organization,previewId:UUID(),previewHash:String(repeating:"a",count:64),expiresAt:ISO8601DateFormatter().string(from:Date().addingTimeInterval(300)),candidate:candidate,configurationApplied:false)
+}
+private func archiveReceipt(_ p:AdminConfigurationPreview,key:UUID)->AdminConfigurationReceipt {
+    let base=configurationReceipt(p,key:key)
+    let target=p.candidate.kind == .legalHoldRelease ? archiveHold : p.candidate.kind == .configurationArchive ? archiveManifest : base.targetId!
+    var result=AdminConfigurationReceipt(schemaVersion:1,organizationId:p.organizationId,previewId:p.previewId,previewHash:p.previewHash,commandId:base.commandId,requestKey:key,auditId:base.auditId,snapshotId:base.snapshotId,targetId:target,targetReference:target.uuidString.lowercased(),kind:p.candidate.kind,code:p.candidate.code,version:p.candidate.version,configurationApplied:true)
+    let control=p.candidate.archive!
+    result.archiveSourceId=control.sourceId;result.archiveSourceVersion=control.sourceVersion
+    result.archiveManifestId=p.candidate.kind == .configurationArchive ? target : control.manifestId
+    result.archiveStatus=control.resultingStatus;result.archiveContentHash=control.contentHash;result.copyOnly=true
+    return result
+}
+private func archiveExport(_ receipt:AdminConfigurationReceipt)->AdminArchiveExport {
+    AdminArchiveExport(schemaVersion:1,organizationId:receipt.organizationId,restoreId:receipt.targetId!,manifestId:archiveManifest,sourceId:archiveSource,sourceVersion:1,checksum:archiveHash,byteCount:Data(archiveContent.utf8).count,itemCount:1,copyOnly:true,content:archiveContent)
+}
+@MainActor
+private final class ArchiveTestRepository:AdminFoundationConfigurationRepository,AdminFoundationArchiveRepository {
+    var current="org|actor|session";var keys:[UUID]=[];var failure=false;var exportFailure=false
+    var afterExport:(()->Void)?;var afterPreview:(()->Void)?
+    func context(organizationId:String)throws->String { current }
+    func preview(organizationId:String,proposal:AdminConfigurationProposal)async throws->AdminConfigurationPreview {
+        afterPreview?();return archivePreview(proposal,organization:organizationId)
+    }
+    func confirm(organizationId:String,preview:AdminConfigurationPreview,key:UUID)async throws->AdminConfigurationReceipt {
+        keys.append(key);if failure { throw AdminFoundationControlError.unavailable };return archiveReceipt(preview,key:key)
+    }
+    func restoreExport(organizationId:String,receipt:AdminConfigurationReceipt)async throws->AdminArchiveExport {
+        if exportFailure { throw AdminFoundationControlError.rejected(403) };afterExport?();return archiveExport(receipt)
+    }
+}
+@MainActor
+final class AdminFoundationArchiveTests:XCTestCase {
+    let kinds:[AdminConfigurationKind]=[.archivePolicy,.configurationArchive,.legalHoldPlace,.legalHoldRelease,.archiveRestore]
+    private func storage()->URL { FileManager.default.temporaryDirectory.appendingPathComponent("NexoD328-"+UUID().uuidString,isDirectory:true) }
+    private func tokens(session:String="session")->SessionTokens {
+        let expiry=ISO8601DateFormatter().string(from:Date().addingTimeInterval(3600))
+        return SessionTokens(accessToken:"token",accessTokenExpiresAt:expiry,refreshToken:"refresh",refreshTokenExpiresAt:expiry,sessionId:session,userId:"actor",mustChangePassword:false)
+    }
+    func testAllFiveCommandsRoundTripBindOwnerSourceAndReceipt() throws {
+        for kind in kinds {
+            let proposal=archiveProposal(kind);try proposal.validate();let preview=archivePreview(proposal)
+            let decoded=try JSONDecoder().decode(AdminConfigurationPreview.self,from:JSONEncoder().encode(preview))
+            try decoded.validate(organization:"org",proposal:proposal)
+            let key=UUID();try archiveReceipt(decoded,key:key).validate(organization:"org",preview:decoded,key:key)
+            XCTAssertEqual(kind.owner,"foundation.retention");XCTAssertEqual(kind.routeGroup,"archives")
+        }
+    }
+    func testPolicyBoundsUnknownFieldsAndIdentifiersAreRejected() {
+        for values in [["archiveAfterDays":"-1"],["restoreSlaHours":"721"],["restoreSlaHours":"0"],["retentionPolicyId":"bad"],["unexpected":"bad"]] {
+            var p=archiveProposal();p.values.merge(values) { _,new in new };XCTAssertThrowsError(try p.validate())
+        }
+        var p=archiveProposal(.configurationArchive);p.code="CONFIGURATION";XCTAssertThrowsError(try p.validate())
+        p=archiveProposal(.archiveRestore);p.validUntil=p.validFrom;XCTAssertThrowsError(try p.validate())
+    }
+    func testMissingArchiveControlAndForeignReceiptAreRejected() {
+        for kind in kinds {
+            let p=archiveProposal(kind);XCTAssertThrowsError(try configurationPreview(p).validate(organization:"org",proposal:p))
+            let preview=archivePreview(p),key=UUID();var receipt=archiveReceipt(preview,key:key)
+            receipt.archiveSourceId=UUID();XCTAssertThrowsError(try receipt.validate(organization:"org",preview:preview,key:key))
+            receipt=archiveReceipt(preview,key:key);receipt.copyOnly=false;XCTAssertThrowsError(try receipt.validate(organization:"org",preview:preview,key:key))
+            receipt=archiveReceipt(preview,key:key);receipt.archiveManifestId=UUID();XCTAssertThrowsError(try receipt.validate(organization:"org",preview:preview,key:key))
+        }
+    }
+    func testExportValidatesActualUTF8BytesAndImmutableSourceIdentity() throws {
+        let receipt=archiveReceipt(archivePreview(archiveProposal(.archiveRestore)),key:UUID()),exported=archiveExport(receipt)
+        let data=try exported.validatedData(organization:"org",restore:receipt.targetId!,expectedSource:archiveSource,expectedVersion:1,expectedManifest:archiveManifest,expectedHash:archiveHash)
+        XCTAssertEqual(data,Data(archiveContent.utf8));XCTAssertGreaterThan(data.count,archiveContent.count)
+        let document=AdminArchiveDocument(data:data)
+        XCTAssertEqual(document.data,data)
+    }
+    func testCorruptExportWrongTenantWrongManifestAndWrongVersionAreRejected() throws {
+        let receipt=archiveReceipt(archivePreview(archiveProposal(.archiveRestore)),key:UUID())
+        let object=try XCTUnwrap(JSONSerialization.jsonObject(with:JSONEncoder().encode(archiveExport(receipt))) as? [String:Any])
+        let mutations:[[String:Any]] = [["content":archiveContent+" "],["organizationId":"foreign"],["manifestId":UUID().uuidString],["sourceVersion":2],["byteCount":1],["copyOnly":false],["checksum":String(repeating:"0",count:64)],["sourceId":UUID().uuidString],["restoreId":UUID().uuidString]]
+        for mutation in mutations {
+            var changed=object;changed.merge(mutation) { _,new in new }
+            let exported=try JSONDecoder().decode(AdminArchiveExport.self,from:JSONSerialization.data(withJSONObject:changed))
+            XCTAssertThrowsError(try exported.validatedData(organization:"org",restore:receipt.targetId!,expectedSource:archiveSource,expectedVersion:1,expectedManifest:archiveManifest,expectedHash:archiveHash))
+        }
+    }
+    func testCancelDoesNotSendArchiveMutation() async {
+        let repo=ArchiveTestRepository();let model=AdminFoundationConfigurationViewModel(repository:repo,journalDirectory:storage())
+        await model.prepare(organization:"org",proposal:archiveProposal(.legalHoldPlace));XCTAssertNotNil(model.preview)
+        model.cancelPreview();XCTAssertNil(model.preview);XCTAssertTrue(repo.keys.isEmpty)
+    }
+    func testUnknownConfirmationReusesSameFrozenKeyAfterReload() async throws {
+        let repo=ArchiveTestRepository(),directory=storage();defer { try? FileManager.default.removeItem(at:directory) }
+        let model=AdminFoundationConfigurationViewModel(repository:repo,journalDirectory:directory)
+        await model.prepare(organization:"org",proposal:archiveProposal(.archiveRestore));repo.failure=true;await model.confirm(organization:"org")
+        let key=try XCTUnwrap(repo.keys.first);let restored=AdminFoundationConfigurationViewModel(repository:repo,journalDirectory:directory)
+        restored.restore(organization:"org");repo.failure=false;await restored.confirm(organization:"org")
+        XCTAssertEqual(repo.keys,[key,key]);XCTAssertEqual(restored.receipt?.archiveStatus,"RESTORED")
+    }
+    func testRevokedExportClearsPreviousBytesAndRecovers() async {
+        let repo=ArchiveTestRepository();let model=AdminFoundationConfigurationViewModel(repository:repo,journalDirectory:storage())
+        await model.prepare(organization:"org",proposal:archiveProposal(.archiveRestore));await model.confirm(organization:"org")
+        await model.loadExport(organization:"org");XCTAssertNotNil(model.exportData)
+        repo.exportFailure=true;await model.loadExport(organization:"org");XCTAssertNil(model.exportData)
+        repo.exportFailure=false;await model.loadExport(organization:"org");XCTAssertEqual(model.exportData,Data(archiveContent.utf8))
+        model.invalidate();XCTAssertNil(model.exportData)
+    }
+    func testChangedSessionCannotPublishLateExportOrPreview() async {
+        let repo=ArchiveTestRepository();let model=AdminFoundationConfigurationViewModel(repository:repo,journalDirectory:storage())
+        await model.prepare(organization:"org",proposal:archiveProposal(.archiveRestore));await model.confirm(organization:"org")
+        repo.afterExport={repo.current="changed"};await model.loadExport(organization:"org");XCTAssertNil(model.exportData)
+        repo.afterPreview={repo.current="changed-again"};await model.prepare(organization:"org",proposal:archiveProposal());XCTAssertNil(model.preview)
+    }
+    func testNetworkRoutesAllFiveKindsAndExplicitIdempotencyKeys() async throws {
+        let repo=RemoteAdminFoundationConfigurationRepository(baseURL:URL(string:"https://nexo.example.invalid")!,tokenStore:InMemoryAuthTokenStore(tokens:tokens()),organizationStore:InMemoryOrganizationSelectionStore(selectedOrganizationId:"org"),protocolClasses:[FoundationControlURLProtocol.self])
+        defer { FoundationControlURLProtocol.handler=nil }
+        for kind in kinds {
+            let proposal=archiveProposal(kind),expected=archivePreview(proposal),key=UUID()
+            FoundationControlURLProtocol.handler={ request in
+                XCTAssertEqual(request.httpMethod,"POST");XCTAssertNil(request.url?.query)
+                if request.url?.path=="/api/v1/admin/foundations/archives/previews" {
+                    XCTAssertNil(request.value(forHTTPHeaderField:"Idempotency-Key"));return (200,try JSONEncoder().encode(expected),["Content-Type":"application/json","Cache-Control":"no-store"])
+                }
+                XCTAssertEqual(request.url?.path,"/api/v1/admin/foundations/archives/confirmations")
+                XCTAssertEqual(request.value(forHTTPHeaderField:"Idempotency-Key"),key.uuidString.lowercased())
+                return (200,try JSONEncoder().encode(archiveReceipt(expected,key:key)),["Content-Type":"application/json","Cache-Control":"no-store"])
+            }
+            let preview=try await repo.preview(organizationId:"org",proposal:proposal)
+            let receipt=try await repo.confirm(organizationId:"org",preview:preview,key:key);XCTAssertEqual(receipt.kind,kind)
+        }
+    }
+    func testExportGETHasNoBodyOrMutationKeyAndNoCache() async throws {
+        let repo=RemoteAdminFoundationConfigurationRepository(baseURL:URL(string:"https://nexo.example.invalid")!,tokenStore:InMemoryAuthTokenStore(tokens:tokens()),organizationStore:InMemoryOrganizationSelectionStore(selectedOrganizationId:"org"),protocolClasses:[FoundationControlURLProtocol.self])
+        let receipt=archiveReceipt(archivePreview(archiveProposal(.archiveRestore)),key:UUID())
+        defer { FoundationControlURLProtocol.handler=nil }
+        FoundationControlURLProtocol.handler={ request in
+            XCTAssertEqual(request.httpMethod,"GET");XCTAssertEqual(request.url?.path,"/api/v1/admin/foundations/archives/restores/"+receipt.targetId!.uuidString.lowercased())
+            XCTAssertNil(request.httpBody);XCTAssertNil(request.url?.query);XCTAssertNil(request.value(forHTTPHeaderField:"Idempotency-Key"))
+            XCTAssertEqual(request.value(forHTTPHeaderField:"X-Organization-Id"),"org");XCTAssertEqual(request.value(forHTTPHeaderField:"Cache-Control"),"no-store")
+            XCTAssertFalse(request.httpShouldHandleCookies)
+            return (200,try JSONEncoder().encode(archiveExport(receipt)),["Content-Type":"application/json","Cache-Control":"no-store"])
+        }
+        let exported=try await repo.restoreExport(organizationId:"org",receipt:receipt);XCTAssertEqual(exported.content,archiveContent)
+    }
+    func testExportNetworkRejectsDenialMissingCacheAndChangedSession() async throws {
+        let store=InMemoryAuthTokenStore(tokens:tokens())
+        let repo=RemoteAdminFoundationConfigurationRepository(baseURL:URL(string:"https://nexo.example.invalid")!,tokenStore:store,organizationStore:InMemoryOrganizationSelectionStore(selectedOrganizationId:"org"),protocolClasses:[FoundationControlURLProtocol.self])
+        let receipt=archiveReceipt(archivePreview(archiveProposal(.archiveRestore)),key:UUID())
+        defer { FoundationControlURLProtocol.handler=nil }
+        for mode in 0..<3 {
+            FoundationControlURLProtocol.handler={ _ in
+                if mode==2 { try store.saveTokens(self.tokens(session:"changed")) }
+                return (mode==0 ? 403 : 200,try JSONEncoder().encode(archiveExport(receipt)),mode==1 ? ["Content-Type":"application/json"] : ["Content-Type":"application/json","Cache-Control":"no-store"])
+            }
+            do { _=try await repo.restoreExport(organizationId:"org",receipt:receipt);XCTFail("Unsafe export accepted") }
+            catch { XCTAssertEqual(error as? AdminFoundationControlError,mode==0 ? .rejected(403) : mode==1 ? .invalidResponse : .contextChanged) }
+        }
+    }
+}
