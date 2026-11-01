@@ -7,7 +7,11 @@
 
 import Foundation
 
-protocol AdminAccessAPI: Sendable {
+protocol AdminAccessAPI: AdminPeriodicReviewRepository {
+    func executeMembershipCommand(_ command: AdminMembershipCommand,
+                                  context: APICommandContext) async throws -> AdminMembershipReceipt
+
+    func accessReviewSnapshot() async throws -> AdminAccessReviewSnapshot
     func listUsers(query: String?, status: String?, limit: Int) async throws -> AdminUsersResponseDTO
     func getUser(id: String) async throws -> AdminAccessUserDTO
     func createTemporaryUser(_ request: CreateTemporaryAdminUserRequestDTO) async throws -> AdminTemporaryUserResponseDTO
@@ -35,11 +39,42 @@ protocol AdminAccessAPI: Sendable {
     func listPermissions(includeReserved: Bool) async throws -> AdminPermissionsResponseDTO
 }
 
+extension AdminAccessAPI {
+    func executeMembershipCommand(_ command: AdminMembershipCommand,
+                                  context: APICommandContext) async throws -> AdminMembershipReceipt {
+        throw AdminAccessReviewError.unavailable
+    }
+
+    func accessReviewSnapshot() async throws -> AdminAccessReviewSnapshot {
+        throw AdminAccessReviewError.unavailable
+    }
+}
+
 class RemoteAdminAccessAPI: AdminAccessAPI, @unchecked Sendable {
     private let apiClient: APIClient
 
     init(apiClient: APIClient) {
         self.apiClient = apiClient
+    }
+
+    func periodicReviewWorkspace() async throws -> AdminPeriodicWorkspace {
+        try await apiClient.send(adminEndpoint(path: "/api/v1/admin/access-review/workspace", method: .get))
+    }
+    func executePeriodicReview(_ command: AdminPeriodicCommand, context: APICommandContext) async throws -> AdminPeriodicReceipt {
+        let receipt: AdminPeriodicReceipt = try await apiClient.send(try command.endpoint(context: context))
+        try receipt.validate(command)
+        return receipt
+    }
+
+    func accessReviewSnapshot() async throws -> AdminAccessReviewSnapshot {
+        try await apiClient.send(adminEndpoint(path: "/api/v1/admin/access-review/snapshot", method: .get))
+    }
+
+    func executeMembershipCommand(_ command: AdminMembershipCommand,
+                                  context: APICommandContext) async throws -> AdminMembershipReceipt {
+        let receipt: AdminMembershipReceipt = try await apiClient.send(command.endpoint(context: context))
+        try receipt.validate(command: command)
+        return receipt
     }
 
     func listUsers(query: String?, status: String?, limit: Int) async throws -> AdminUsersResponseDTO {

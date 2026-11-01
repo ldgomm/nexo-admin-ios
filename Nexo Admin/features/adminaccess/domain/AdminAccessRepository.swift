@@ -7,7 +7,7 @@
 
 import Foundation
 
-protocol AdminAccessRepository: Sendable {
+protocol AdminAccessRepository: AdminMembershipLifecycleRepository, AdminPeriodicReviewRepository {
     func listUsers(query: String?, status: String?, limit: Int) async throws -> [AdminAccessUser]
     func getUser(id: String) async throws -> AdminAccessUser
     func createTemporaryUser(_ input: CreateTemporaryAdminUserInput) async throws -> AdminTemporaryUserResult

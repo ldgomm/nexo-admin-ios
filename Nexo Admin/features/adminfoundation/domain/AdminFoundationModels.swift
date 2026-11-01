@@ -184,3 +184,254 @@ extension String {
             .joined(separator: " ")
     }
 }
+
+// D321_WIRE_BEGIN
+import Foundation
+
+enum AdminFoundationControlError: Error, Equatable, LocalizedError, Sendable {
+    case invalidResponse, contextChanged, unavailable, rejected(Int)
+    var errorDescription: String? {
+        switch self {
+        case .rejected(401), .contextChanged: return "La sesión cambió. Vuelve a iniciar sesión para consultar los fundamentos."
+        case .rejected(403): return "Acceso restringido. Tu sesión no permite consultar los fundamentos de esta organización."
+        case .invalidResponse: return "La respuesta no pudo verificarse. Vuelve a actualizar."
+        default: return "No se pudo consultar el estado. Revisa la conexión y vuelve a actualizar."
+        }
+    }
+}
+struct AdminFoundationControlWorkspace: Decodable, Equatable, Sendable {
+    let schemaVersion: Int
+    let organizationId: String
+    let actorMembershipId: String
+    let readOnly: Bool
+    let foundations: [AdminFoundationControlItem]
+    func validate(organization: String, code: String? = nil) throws {
+        let expected = code.map { [$0] } ?? (1...11).map { String(format: "F%02d", $0) }
+        guard schemaVersion == 1, readOnly, !organization.isEmpty, organizationId == organization,
+              !actorMembershipId.isEmpty, foundations.map(\.code) == expected else {
+            throw AdminFoundationControlError.invalidResponse
+        }
+        for item in foundations { try item.validate() }
+    }
+}
+struct AdminFoundationControlItem: Decodable, Identifiable, Equatable, Sendable {
+    let code: String
+    let canonicalOwner: String
+    let contractVersion: Int
+    let contractCurrent: Bool
+    let relations: [AdminFoundationControlRelation]
+    let controls: [AdminFoundationControlVersion]
+    let controlHistoryTruncated: Bool
+    var id: String { code }
+    var title: String {
+        switch code {
+        case "F01": return "Aprobaciones"
+        case "F02": return "Unidades y conversiones"
+        case "F03": return "Estados y reservas"
+        case "F04": return "Calendarios y tareas"
+        case "F05": return "Eventos y reintentos"
+        case "F06": return "Calidad e importaciones"
+        case "F07": return "Numeración operativa"
+        case "F08": return "Notas y evidencias"
+        case "F09": return "Campos personalizados"
+        case "F10": return "Dependencias y activación"
+        case "F11": return "Retención y restauración"
+        default: return code
+        }
+    }
+    var verifiable: Bool { contractCurrent && relations.allSatisfy(\.available) }
+    var hasOrganizationRecords: Bool { relations.contains { ($0.count ?? 0) > 0 } }
+    func validate() throws {
+        guard (1...11).map({ String(format: "F%02d", $0) }).contains(code), !canonicalOwner.isEmpty,
+              contractVersion > 0, !relations.isEmpty, relations.count <= 16,
+              Set(relations.map(\.relation)).count == relations.count, controls.count <= 20,
+              Set(controls.map(\.version)).count == controls.count,
+              controls.map(\.version) == controls.map(\.version).sorted(by: >),
+              !controlHistoryTruncated || controls.count == 20 else { throw AdminFoundationControlError.invalidResponse }
+        for row in relations {
+            if row.boundaryOnly {
+                guard code == "F07", row.relation == "documents.fiscal_sequences", row.count == nil, !row.truncated else {
+                    throw AdminFoundationControlError.invalidResponse
+                }
+            } else {
+                guard row.relation.hasPrefix("foundation.") || row.relation.hasPrefix("integration.") else {
+                    throw AdminFoundationControlError.invalidResponse
+                }
+                if row.available {
+                    guard let count = row.count, (0...10000).contains(count), !row.truncated || count == 10000 else {
+                        throw AdminFoundationControlError.invalidResponse
+                    }
+                } else if row.count != nil || row.truncated { throw AdminFoundationControlError.invalidResponse }
+            }
+        }
+        for row in controls {
+            guard row.version > 0, ["DRAFT","ACTIVE","SUPERSEDED","RETIRED"].contains(row.status),
+                  !row.createdAt.isEmpty, row.configurationHash.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else {
+                throw AdminFoundationControlError.invalidResponse
+            }
+        }
+    }
+}
+struct AdminFoundationControlRelation: Decodable, Identifiable, Equatable, Sendable {
+    let relation: String
+    let available: Bool
+    let boundaryOnly: Bool
+    let count: Int?
+    let truncated: Bool
+    var id: String { relation }
+}
+struct AdminFoundationControlVersion: Decodable, Identifiable, Equatable, Sendable {
+    let version: Int
+    let status: String
+    let createdAt: String
+    let configurationHash: String
+    var id: Int { version }
+}
+// D321_WIRE_END
+
+@MainActor
+protocol AdminFoundationControlRepository {
+    func load(organizationId: String) async throws -> AdminFoundationControlWorkspace
+}
+
+// D322_WIRE_BEGIN
+import Foundation
+
+enum AdminConfigurationKind: String, Codable, CaseIterable, Identifiable, Sendable {
+    case unit = "UNIT_DEFINITION", conversion = "UNIT_CONVERSION", sequence = "OPERATIONAL_SEQUENCE", field = "CUSTOM_FIELD_DEFINITION"
+    case workflow = "WORKFLOW_POLICY", lifecycle = "LIFECYCLE_POLICY", calendar = "BUSINESS_CALENDAR", retention = "RETENTION_POLICY"
+    var routeGroup:String { switch self { case .workflow,.lifecycle,.calendar,.retention: return "policies";default:return "configuration" } }
+    var id: String { rawValue }
+    var title: String { switch self { case .unit: return "Unidad"; case .conversion: return "Conversión"; case .sequence: return "Numeración operativa"; case .field: return "Campo personalizado";case .workflow:return "Política de aprobación";case .lifecycle:return "Política de estados";case .calendar:return "Calendario laboral";case .retention:return "Política de conservación" } }
+    var owner: String { switch self { case .unit, .conversion: return "foundation.quantity"; case .sequence: return "integration"; case .field: return "foundation.custom_fields";case .workflow:return "foundation.workflow";case .lifecycle:return "foundation.lifecycle";case .calendar:return "foundation.scheduler";case .retention:return "foundation.retention" } }
+    var defaults: [String:String] { switch self {
+        case .unit: return ["category":"COUNT","decimalScale":"0","rounding":"HALF_UP","symbol":"u"]
+        case .conversion: return ["fromCode":"","toCode":"","factor":"1"]
+        case .sequence: return ["initialValue":"1"]
+        case .field: return ["ownerType":"PURCHASE_ORDER","valueType":"text","required":"false","indexPolicy":"NONE"]
+        case .workflow:return ["ownerDomain":"procurement","requiredScope":"foundations.configuration.manage","completionPolicy":"ANY","separation":"true"]
+        case .lifecycle:return ["ownerDomain":"inventory","aggregateType":"RESERVATION","requiredScope":"foundations.configuration.manage","transition":"RELEASE"]
+        case .calendar:return ["timeZoneId":"UTC","workingDays":"1,2,3,4,5","cutOffTime":"18:00"]
+        case .retention:return ["jurisdictionPack":"","retentionDays":"365","replayHorizonDays":"30","immutableHistory":"true","purgeAllowed":"false"]
+    } }
+}
+struct AdminConfigurationProposal: Codable, Equatable, Sendable {
+    var kind: AdminConfigurationKind
+    var code: String
+    var expectedVersion: Int
+    var reason: String
+    var validFrom: String
+    var validUntil: String
+    var values: [String:String]
+    func validate() throws {
+        guard code.range(of:"^[A-Z][A-Z0-9_]{0,31}$", options:.regularExpression) != nil,
+              (0...999999999).contains(expectedVersion), (8...500).contains(reason.trimmingCharacters(in:.whitespacesAndNewlines).count),
+              Set(values.keys) == Set(kind.defaults.keys), values.values.allSatisfy({ !$0.isEmpty && $0.count <= 160 }),
+              Self.date(validFrom) != nil,
+              (kind == .sequence ? validUntil.isEmpty : (Self.date(validUntil).map { $0 > Self.date(validFrom)! } ?? false))
+        else { throw AdminFoundationControlError.invalidResponse }
+        if kind == .conversion { guard code == (values["fromCode"] ?? "") + "_TO_" + (values["toCode"] ?? "") else { throw AdminFoundationControlError.invalidResponse } }
+        try validatePolicyValues()
+    }
+    private func validatePolicyValues() throws {
+        let domains=["commerce","procurement","inventory","finance","hr","production","logistics"]
+        switch kind {
+        case .workflow:
+            guard domains.contains(values["ownerDomain"] ?? ""),values["completionPolicy"]=="ANY",values["separation"]=="true" else { throw AdminFoundationControlError.invalidResponse }
+        case .lifecycle:
+            let aggregate=values["aggregateType"],transition=values["transition"]
+            guard domains.contains(values["ownerDomain"] ?? ""),
+                (aggregate=="RESERVATION" && ["RELEASE","EXPIRE"].contains(transition ?? "")) ||
+                (aggregate=="COMMITMENT" && ["RELEASE","CANCEL"].contains(transition ?? "")) else { throw AdminFoundationControlError.invalidResponse }
+        case .calendar:
+            let zone=values["timeZoneId"] ?? "",days=values["workingDays"] ?? "",cutoff=values["cutOffTime"] ?? ""
+            let dayList=days.split(separator:",").map { String($0) }
+            guard TimeZone(identifier:zone) != nil,(zone=="UTC" || zone.contains("/")),
+                days.range(of:"^[1-7](,[1-7]){0,6}$",options:.regularExpression) != nil,
+                dayList==Array(Set(dayList)).sorted(),
+                cutoff.range(of:"^([01][0-9]|2[0-3]):[0-5][0-9]$",options:.regularExpression) != nil else { throw AdminFoundationControlError.invalidResponse }
+        case .retention:
+            guard let retention=Int(values["retentionDays"] ?? ""),let replay=Int(values["replayHorizonDays"] ?? ""),
+                (0...999999).contains(retention),(0...retention).contains(replay),
+                values["immutableHistory"]=="true",values["purgeAllowed"]=="false",
+                (values["jurisdictionPack"] ?? "").range(of:"^[A-Z][A-Z0-9_.-]{1,79}$",options:.regularExpression) != nil else { throw AdminFoundationControlError.invalidResponse }
+        default:break
+        }
+    }
+    static func date(_ value: String) -> Date? {
+        let parser = ISO8601DateFormatter(); parser.formatOptions = [.withInternetDateTime,.withFractionalSeconds]
+        if let date = parser.date(from:value) { return date }
+        parser.formatOptions = [.withInternetDateTime]; return parser.date(from:value)
+    }
+}
+struct AdminConfigurationCandidate: Codable, Equatable, Sendable {
+    let kind: AdminConfigurationKind
+    let code: String
+    let reference: String
+    let owner: String
+    let version: Int
+    let effectiveFrom: String
+    let effectiveUntil: String?
+    let values: [String:String]
+    func validate(proposal: AdminConfigurationProposal) throws {
+        try proposal.validate()
+        guard kind == proposal.kind, code == proposal.code, owner == kind.owner, version == proposal.expectedVersion + 1,
+              values == proposal.values, reference == kind.rawValue + ":" + (kind == .field ? (values["ownerType"] ?? "") + ":" : "") + code,
+              AdminConfigurationProposal.date(effectiveFrom) == AdminConfigurationProposal.date(proposal.validFrom),
+              effectiveUntil.flatMap(AdminConfigurationProposal.date) == AdminConfigurationProposal.date(proposal.validUntil)
+        else { throw AdminFoundationControlError.invalidResponse }
+    }
+}
+struct AdminConfigurationPreview: Codable, Equatable, Sendable {
+    let schemaVersion: Int
+    let organizationId: String
+    let previewId: UUID
+    let previewHash: String
+    let expiresAt: String
+    let candidate: AdminConfigurationCandidate
+    let configurationApplied: Bool
+    func validate(organization: String, proposal: AdminConfigurationProposal, requireCurrent: Bool = true) throws {
+        guard schemaVersion == 1, organizationId == organization, !configurationApplied,
+              previewHash.range(of:"^[0-9a-f]{64}$",options:.regularExpression) != nil,
+              let expiry = AdminConfigurationProposal.date(expiresAt), !requireCurrent || expiry > Date()
+        else { throw AdminFoundationControlError.invalidResponse }
+        try candidate.validate(proposal: proposal)
+    }
+}
+struct AdminConfigurationReceipt: Codable, Equatable, Sendable {
+    let schemaVersion: Int
+    let organizationId: String
+    let previewId: UUID
+    let previewHash: String
+    let commandId: UUID
+    let requestKey: UUID
+    let auditId: UUID
+    let snapshotId: UUID
+    let targetId: UUID?
+    let targetReference: String
+    let kind: AdminConfigurationKind
+    let code: String
+    let version: Int
+    let configurationApplied: Bool
+    func validate(organization: String, preview: AdminConfigurationPreview, key: UUID) throws {
+        guard schemaVersion == 1, organizationId == organization, configurationApplied, previewId == preview.previewId,
+              previewHash == preview.previewHash, requestKey == key, commandId != key,
+              kind == preview.candidate.kind, code == preview.candidate.code, version == preview.candidate.version,
+              Set([commandId,auditId,snapshotId]).count == 3,
+              (kind == .sequence ? (targetId == nil && targetReference == "admin.operational." + code.lowercased()) : (targetId != nil && targetReference == targetId?.uuidString.lowercased())) else { throw AdminFoundationControlError.invalidResponse }
+    }
+}
+struct AdminConfigurationPending: Codable, Equatable, Sendable {
+    let context: String
+    let organizationId: String
+    let proposal: AdminConfigurationProposal
+    let preview: AdminConfigurationPreview
+    let key: UUID
+}
+// D322_WIRE_END
+@MainActor
+protocol AdminFoundationConfigurationRepository {
+    func context(organizationId: String) throws -> String
+    func preview(organizationId: String, proposal: AdminConfigurationProposal) async throws -> AdminConfigurationPreview
+    func confirm(organizationId: String, preview: AdminConfigurationPreview, key: UUID) async throws -> AdminConfigurationReceipt
+}

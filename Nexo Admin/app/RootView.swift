@@ -5,6 +5,8 @@
 //  Created by José Ruiz on 2/6/26.
 //
 
+import Combine
+import Foundation
 import SwiftUI
 
 struct RootView: View {
@@ -46,6 +48,7 @@ struct RootView: View {
                     dashboardRepository: container.dashboardRepository,
                     adminAccessRepository: container.adminAccessRepository,
                     adminBusinessRepository: container.adminBusinessRepository,
+                    adminProfileCapabilityRepository: container.adminProfileCapabilityRepository,
                     adminCatalogRepository: container.adminCatalogRepository,
                     adminInventoryRepository: container.adminInventoryRepository,
                     adminProcurementRepository: container.adminProcurementRepository,
@@ -63,6 +66,9 @@ struct RootView: View {
                     onChangeOrganization: {
                         Task { await container.authCoordinator.requestOrganizationSelection() }
                     },
+                    onRefreshContext: {
+                        Task { await container.authCoordinator.refreshActiveOrganizationContext() }
+                    },
                     onLogout: {
                         Task { await container.authCoordinator.logout() }
                     }
@@ -76,7 +82,14 @@ struct RootView: View {
                 )
             }
         }
+        .environment(\.adminOnboardingRepository, container.adminOnboardingRepository)
+        .environment(\.adminFoundationControlRepository, container.adminFoundationControlRepository)
+        .environment(\.adminFoundationConfigurationRepository, container.adminFoundationConfigurationRepository)
+        .environment(\.adminRoleGrantRepository, container.adminRoleGrantRepository)
         .animation(.snappy, value: sessionStore.phase)
+        .onReceive(NotificationCenter.default.publisher(for: .nexoAdminSessionInvalidated)) { _ in
+            sessionStore.clearLocalSession()
+        }
     }
 }
 

@@ -14,6 +14,20 @@ class RemoteAdminAccessRepository: AdminAccessRepository, @unchecked Sendable {
         self.api = api
     }
 
+    func periodicReviewWorkspace() async throws -> AdminPeriodicWorkspace { try await api.periodicReviewWorkspace() }
+    func executePeriodicReview(_ command: AdminPeriodicCommand, context: APICommandContext) async throws -> AdminPeriodicReceipt {
+        try await api.executePeriodicReview(command, context: context)
+    }
+
+    func accessReviewSnapshot() async throws -> AdminAccessReviewSnapshot {
+        try await api.accessReviewSnapshot()
+    }
+
+    func executeMembershipCommand(_ command: AdminMembershipCommand,
+                                  context: APICommandContext) async throws -> AdminMembershipReceipt {
+        try await api.executeMembershipCommand(command, context: context)
+    }
+
     func listUsers(query: String?, status: String?, limit: Int) async throws -> [AdminAccessUser] {
         try await api.listUsers(query: query, status: status, limit: limit).users.map { $0.toDomain() }
     }

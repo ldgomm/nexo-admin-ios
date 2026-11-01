@@ -28,6 +28,7 @@ class AuthSessionStore: ObservableObject {
     @Published private(set) var activeMembership: AdminMembership?
     @Published private(set) var roles: [AdminRole] = []
     @Published private(set) var effectivePermissions: Set<String> = []
+    @Published private(set) var authorityContext: AdminAuthorityContext?
 
     private let tokenStore: AuthTokenStorage
     private let organizationSelectionStore: OrganizationSelectionStoring
@@ -56,6 +57,7 @@ class AuthSessionStore: ObservableObject {
         activeMembership = nil
         roles = []
         effectivePermissions = []
+        authorityContext = nil
         phase = .unauthenticated
     }
 
@@ -96,5 +98,6 @@ class AuthSessionStore: ObservableObject {
         activeMembership = context.activeMembership
         roles = context.roles
         effectivePermissions = context.effectivePermissions
+        authorityContext = context.authorityContext
     }
 }

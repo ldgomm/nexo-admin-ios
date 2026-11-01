@@ -10,6 +10,8 @@ import SwiftUI
 struct LoginView: View {
     @StateObject var viewModel: LoginViewModel
     @FocusState private var focusedField: Field?
+    @Environment(\.adminOnboardingRepository) private var onboardingRepository
+    @State private var showActivation = false
 
     private enum Field { case email, password }
 
@@ -62,11 +64,21 @@ struct LoginView: View {
                     )
                     .disabled(!viewModel.canSubmit)
 
+                    if onboardingRepository != nil {
+                        Button("Tengo una invitación · Activar cuenta") { showActivation = true }
+                            .disabled(viewModel.isLoading || viewModel.isRecoveringSessions)
+                    }
+
                     securityNote
                 }
                 .padding(NexoTheme.screenPadding)
             }
             .navigationTitle("Nexo Admin")
+            .sheet(isPresented: $showActivation) {
+                if let repository = onboardingRepository {
+                    AdminInvitationActivationView(repository: repository)
+                }
+            }
         }
     }
 

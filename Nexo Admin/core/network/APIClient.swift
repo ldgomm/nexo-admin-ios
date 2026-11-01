@@ -8,6 +8,10 @@
 import Combine
 import Foundation
 
+extension Notification.Name {
+    static let nexoAdminSessionInvalidated = Notification.Name("com.nexo.admin.session.invalidated")
+}
+
 protocol APIClient: Sendable {
     func send<Response: Decodable & Sendable>(_ endpoint: APIEndpoint) async throws -> Response
     func send<Body: Encodable & Sendable, Response: Decodable & Sendable>(_ endpoint: APIEndpoint, body: Body) async throws -> Response
@@ -43,7 +47,6 @@ class DefaultAPIClient: APIDataClient, @unchecked Sendable {
     private let encoder: JSONEncoder
     private let tokenStore: AuthTokenStorage
     private let organizationSelectionStore: OrganizationSelectionStoring
-    private let tokenRefreshCoordinator: TokenRefreshCoordinating
     private let deviceInfoProvider: DeviceInfoProviding
     
     init(
@@ -53,7 +56,7 @@ class DefaultAPIClient: APIDataClient, @unchecked Sendable {
         encoder: JSONEncoder = JSONEncoder.nexo,
         tokenStore: AuthTokenStorage,
         organizationSelectionStore: OrganizationSelectionStoring,
-        tokenRefreshCoordinator: TokenRefreshCoordinating,
+        tokenRefreshCoordinator _: TokenRefreshCoordinating,
         deviceInfoProvider: DeviceInfoProviding = DefaultDeviceInfoProvider(
             buildInfo: .current(),
             deviceIdentityStore: UserDefaultsDeviceIdentityStore()
@@ -65,26 +68,22 @@ class DefaultAPIClient: APIDataClient, @unchecked Sendable {
         self.encoder = encoder
         self.tokenStore = tokenStore
         self.organizationSelectionStore = organizationSelectionStore
-        self.tokenRefreshCoordinator = tokenRefreshCoordinator
         self.deviceInfoProvider = deviceInfoProvider
     }
     
     func send<Response: Decodable & Sendable>(_ endpoint: APIEndpoint) async throws -> Response {
-        try await perform(endpoint, body: Optional<EmptyRequestBody>.none, didRetryAfterRefresh: false)
+        try await perform(endpoint, body: Optional<EmptyRequestBody>.none)
     }
     
     func send<Body: Encodable & Sendable, Response: Decodable & Sendable>(_ endpoint: APIEndpoint, body: Body) async throws -> Response {
-        try await perform(endpoint, body: body, didRetryAfterRefresh: false)
+        try await perform(endpoint, body: body)
     }
 
     func sendData(_ endpoint: APIEndpoint) async throws -> APIDataResponse {
-        try await performData(endpoint, didRetryAfterRefresh: false)
+        try await performData(endpoint)
     }
 
-    private func performData(
-        _ endpoint: APIEndpoint,
-        didRetryAfterRefresh: Bool
-    ) async throws -> APIDataResponse {
+    private func performData(_ endpoint: APIEndpoint) async throws -> APIDataResponse {
         let request = try buildRequest(endpoint, body: Optional<EmptyRequestBody>.none)
 
         #if DEBUG
@@ -92,7 +91,10 @@ class DefaultAPIClient: APIDataClient, @unchecked Sendable {
         #endif
 
         do {
-            let (data, response) = try await session.data(for: request)
+            let delegate = endpoint.bodylessCommandContext == nil ? nil : APICommandRedirectPolicy()
+            let (data, response) = try await session.data(for: request, delegate: delegate)
+            // A late response from the previous session must not clear or update the new one.
+            try validateCommandContext(endpoint)
 
             guard let httpResponse = response as? HTTPURLResponse else {
                 throw AppError.transport("Respuesta HTTP inválida.")
@@ -102,20 +104,19 @@ class DefaultAPIClient: APIDataClient, @unchecked Sendable {
             debugPrintResponse(data: data, httpResponse: httpResponse, urlRequest: request)
             #endif
 
-            if httpResponse.statusCode == 401, endpoint.requiresAuth, !didRetryAfterRefresh {
-                let refreshed = try await tokenRefreshCoordinator.refreshIfNeeded()
-                if refreshed {
-                    return try await performData(endpoint, didRetryAfterRefresh: true)
-                }
+            if endpoint.bodylessCommandContext != nil,
+               !(200..<300).contains(httpResponse.statusCode), httpResponse.statusCode != 401 {
+                throw APICommandError.rejected(httpResponse.statusCode)
             }
-
-            try validate(httpResponse: httpResponse, data: data)
+            try validate(httpResponse: httpResponse, data: data, requiresAuth: endpoint.requiresAuth)
 
             return APIDataResponse(
                 data: data,
                 statusCode: httpResponse.statusCode,
                 headers: httpResponse.nexoStringHeaders
             )
+        } catch let commandError as APICommandError {
+            throw commandError
         } catch let appError as AppError {
             throw appError
         } catch {
@@ -131,8 +132,7 @@ class DefaultAPIClient: APIDataClient, @unchecked Sendable {
     
     private func perform<Body: Encodable & Sendable, Response: Decodable & Sendable>(
         _ endpoint: APIEndpoint,
-        body: Body?,
-        didRetryAfterRefresh: Bool
+        body: Body?
     ) async throws -> Response {
         let request = try buildRequest(endpoint, body: body)
         
@@ -141,7 +141,10 @@ class DefaultAPIClient: APIDataClient, @unchecked Sendable {
         #endif
         
         do {
-            let (data, response) = try await session.data(for: request)
+            let delegate = endpoint.bodylessCommandContext == nil ? nil : APICommandRedirectPolicy()
+            let (data, response) = try await session.data(for: request, delegate: delegate)
+            // A late response from the previous session must not clear or update the new one.
+            try validateCommandContext(endpoint)
             
             guard let httpResponse = response as? HTTPURLResponse else {
                 throw AppError.transport("Respuesta HTTP inválida.")
@@ -151,14 +154,11 @@ class DefaultAPIClient: APIDataClient, @unchecked Sendable {
             debugPrintResponse(data: data, httpResponse: httpResponse, urlRequest: request)
             #endif
             
-            if httpResponse.statusCode == 401, endpoint.requiresAuth, !didRetryAfterRefresh {
-                let refreshed = try await tokenRefreshCoordinator.refreshIfNeeded()
-                if refreshed {
-                    return try await perform(endpoint, body: body, didRetryAfterRefresh: true)
-                }
+            if endpoint.bodylessCommandContext != nil,
+               !(200..<300).contains(httpResponse.statusCode), httpResponse.statusCode != 401 {
+                throw APICommandError.rejected(httpResponse.statusCode)
             }
-            
-            try validate(httpResponse: httpResponse, data: data)
+            try validate(httpResponse: httpResponse, data: data, requiresAuth: endpoint.requiresAuth)
             
             if Response.self == EmptyResponse.self {
                 return EmptyResponse() as! Response
@@ -171,9 +171,9 @@ class DefaultAPIClient: APIDataClient, @unchecked Sendable {
                 print("❌ DECODING ERROR")
                 print(error)
                 print("EXPECTED RESPONSE TYPE:", Response.self)
-                if let responseString = String(data: data, encoding: .utf8) {
+                if String(data: data, encoding: .utf8) != nil {
                     print("RAW BODY:")
-                    print(responseString)
+                    print(debugBodyString(from: data))
                 } else {
                     print("RAW BODY: <\(data.count) bytes>")
                 }
@@ -182,6 +182,8 @@ class DefaultAPIClient: APIDataClient, @unchecked Sendable {
                 
                 throw AppError.decoding(error.localizedDescription)
             }
+        } catch let commandError as APICommandError {
+            throw commandError
         } catch let appError as AppError {
             throw appError
         } catch {
@@ -195,7 +197,28 @@ class DefaultAPIClient: APIDataClient, @unchecked Sendable {
         }
     }
     
+    private func validateCommandContext(_ endpoint: APIEndpoint) throws {
+        if let context = endpoint.bodylessCommandContext {
+            try context.validate(tokens: tokenStore.readTokens(), organizationId: organizationSelectionStore.selectedOrganizationId)
+        }
+    }
+
     private func buildRequest<Body: Encodable>(_ endpoint: APIEndpoint, body: Body?) throws -> URLRequest {
+        let requestTokens: SessionTokens?
+        if endpoint.requiresAuth {
+            requestTokens = try tokenStore.readTokens()
+        } else {
+            requestTokens = nil
+        }
+        let selectedOrganization = organizationSelectionStore.selectedOrganizationId
+        if let context = endpoint.bodylessCommandContext {
+            try context.validate(tokens: requestTokens, organizationId: selectedOrganization)
+            let allowedHeaders: Set<String> = AdminPeriodicCommand.allowedHeaders(path: endpoint.path) ?? ["if-match", "x-reason-code"]
+            guard body == nil, endpoint.method == .post, endpoint.requiresAuth, endpoint.requiresOrganization,
+                  endpoint.queryItems.isEmpty, endpoint.branchId == nil, endpoint.catalogRevision == nil,
+                  endpoint.headers.keys.allSatisfy({ allowedHeaders.contains($0.lowercased()) }),
+                  endpoint.headers.count == allowedHeaders.count else { throw APICommandError.invalidRequest }
+        }
         let resolvedPath: String
         if endpoint.requiresOrganization,
            endpoint.path.contains("{organizationId}"),
@@ -221,7 +244,11 @@ class DefaultAPIClient: APIDataClient, @unchecked Sendable {
         var request = URLRequest(url: url)
         request.httpMethod = endpoint.method.rawValue
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if endpoint.bodylessCommandContext == nil {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        } else {
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+        }
         request.setValue("NexoAdminIOS", forHTTPHeaderField: APIRequestHeaders.clientApp)
         request.setValue(deviceInfoProvider.deviceId, forHTTPHeaderField: APIRequestHeaders.deviceId)
         request.setValue(deviceInfoProvider.appType, forHTTPHeaderField: APIRequestHeaders.appType)
@@ -232,11 +259,11 @@ class DefaultAPIClient: APIDataClient, @unchecked Sendable {
             request.setValue(value, forHTTPHeaderField: key)
         }
         
-        if endpoint.requiresAuth, let accessToken = try tokenStore.readTokens()?.accessToken {
+        if endpoint.requiresAuth, let accessToken = requestTokens?.accessToken {
             request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
         }
         
-        if endpoint.requiresOrganization, let organizationId = organizationSelectionStore.selectedOrganizationId {
+        if endpoint.requiresOrganization, let organizationId = selectedOrganization {
             request.setValue(organizationId, forHTTPHeaderField: APIRequestHeaders.organizationId)
         }
         
@@ -256,25 +283,42 @@ class DefaultAPIClient: APIDataClient, @unchecked Sendable {
             request.httpBody = try encoder.encode(body)
         }
         
+        try validateCommandContext(endpoint)
         return request
     }
     
-    private func validate(httpResponse: HTTPURLResponse, data: Data) throws {
+    private func validate(
+        httpResponse: HTTPURLResponse,
+        data: Data,
+        requiresAuth: Bool
+    ) throws {
         switch httpResponse.statusCode {
         case 200..<300:
             return
         case 400:
             throw AppError.validation(decodeAPIError(data).bestMessage)
         case 401:
-            throw AppError.unauthorized
+            if requiresAuth {
+                try? tokenStore.clearTokens()
+                organizationSelectionStore.clearSelectedOrganization()
+                Task { @MainActor in
+                    NotificationCenter.default.post(name: .nexoAdminSessionInvalidated, object: nil)
+                }
+                throw AppError.unauthorized
+            }
+            throw AppError.invalidCredentials
         case 403:
+            let apiError = decodeAPIError(data)
+            if isActiveSessionLimit(apiError.error) {
+                throw AppError.maxSessionsReached(activeSessionLimitMessage)
+            }
             throw AppError.forbidden
         case 404:
             throw AppError.notFound
         case 409:
             let apiError = decodeAPIError(data)
-            if apiError.error == "max_sessions_reached" {
-                throw AppError.maxSessionsReached(apiError.bestMessage)
+            if isActiveSessionLimit(apiError.error) {
+                throw AppError.maxSessionsReached(activeSessionLimitMessage)
             }
             throw AppError.validation(apiError.bestMessage)
         case 422:
@@ -292,6 +336,19 @@ class DefaultAPIClient: APIDataClient, @unchecked Sendable {
         }
     }
     
+    private var activeSessionLimitMessage: String {
+        "Alcanzaste el límite de cinco sesiones activas. Puedes cerrar las anteriores y continuar de forma segura."
+    }
+
+    private func isActiveSessionLimit(_ code: String?) -> Bool {
+        switch code?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
+        case "ACTIVE_SESSION_LIMIT_REACHED", "MAX_SESSIONS_REACHED":
+            return true
+        default:
+            return false
+        }
+    }
+
     private func decodeAPIError(_ data: Data) -> APIErrorResponse {
         (try? decoder.decode(APIErrorResponse.self, from: data))
         ?? APIErrorResponse(error: nil, message: String(data: data, encoding: .utf8), details: nil)
@@ -330,9 +387,9 @@ class DefaultAPIClient: APIDataClient, @unchecked Sendable {
         
         if data.isEmpty {
             print("BODY: <empty>")
-        } else if let responseString = String(data: data, encoding: .utf8) {
+        } else if String(data: data, encoding: .utf8) != nil {
             print("BODY:")
-            print(responseString)
+            print(debugBodyString(from: data))
         } else {
             print("BYTES:", data.count)
         }
@@ -365,7 +422,7 @@ class DefaultAPIClient: APIDataClient, @unchecked Sendable {
         }
         
         guard let jsonObject = try? JSONSerialization.jsonObject(with: data, options: []) else {
-            return String(data: data, encoding: .utf8) ?? "<\(data.count) bytes>"
+            return "<non-JSON body redacted: \(data.count) bytes>"
         }
         
         let redactedObject = redactSensitiveValues(in: jsonObject)
@@ -379,7 +436,7 @@ class DefaultAPIClient: APIDataClient, @unchecked Sendable {
             return prettyString
         }
         
-        return String(data: data, encoding: .utf8) ?? "<\(data.count) bytes>"
+        return "<JSON body redacted: \(data.count) bytes>"
     }
     
     private func redactSensitiveValues(in object: Any) -> Any {

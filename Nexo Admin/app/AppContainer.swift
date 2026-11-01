@@ -17,13 +17,18 @@ class AppContainer: ObservableObject {
     let authRepository: any AuthRepository
     let dashboardRepository: any DashboardRepository
     let adminAccessRepository: any AdminAccessRepository
+    let adminOnboardingRepository: any AdminOnboardingRepository
+    let adminRoleGrantRepository: any AdminRoleGrantRepository
     let adminBusinessRepository: any AdminBusinessRepository
+    let adminProfileCapabilityRepository: any AdminProfileCapabilityRepository
     let adminCatalogRepository: any AdminCatalogRepository
     let adminInventoryRepository: any AdminInventoryRepository
     let adminProcurementRepository: any AdminProcurementRepository
     let adminTaxSriRepository: any AdminTaxSriRepository
     let adminElectronicDocumentRepository: any AdminElectronicDocumentRepository
     let adminOperationsRepository: any AdminOperationsRepository
+    let adminFoundationConfigurationRepository: any AdminFoundationConfigurationRepository
+    let adminFoundationControlRepository: any AdminFoundationControlRepository
     let adminFoundationRepository: any AdminFoundationRepository
     let adminPublicProjectionRepository: any AdminPublicProjectionRepository
     let adminSupportRepository: any AdminSupportRepository
@@ -45,6 +50,7 @@ class AppContainer: ObservableObject {
         dashboardRepository: any DashboardRepository,
         adminAccessRepository: any AdminAccessRepository,
         adminBusinessRepository: any AdminBusinessRepository,
+        adminProfileCapabilityRepository: any AdminProfileCapabilityRepository,
         adminCatalogRepository: any AdminCatalogRepository,
         adminInventoryRepository: any AdminInventoryRepository,
         adminProcurementRepository: any AdminProcurementRepository,
@@ -66,10 +72,18 @@ class AppContainer: ObservableObject {
         self.tokenStore = tokenStore
         self.organizationSelectionStore = organizationSelectionStore
         self.apiClient = apiClient
+        self.adminOnboardingRepository = RemoteAdminOnboardingRepository(
+            baseURL: environment.baseURL, tokenStore: tokenStore, organizationStore: organizationSelectionStore)
+        self.adminFoundationConfigurationRepository = RemoteAdminFoundationConfigurationRepository(baseURL: environment.baseURL, tokenStore: tokenStore, organizationStore: organizationSelectionStore)
+        self.adminFoundationControlRepository = RemoteAdminFoundationControlRepository(
+            baseURL: environment.baseURL, tokenStore: tokenStore, organizationStore: organizationSelectionStore)
+        self.adminRoleGrantRepository = RemoteAdminRoleGrantRepository(
+            baseURL: environment.baseURL, tokenStore: tokenStore, organizationStore: organizationSelectionStore)
         self.authRepository = authRepository
         self.dashboardRepository = dashboardRepository
         self.adminAccessRepository = adminAccessRepository
         self.adminBusinessRepository = adminBusinessRepository
+        self.adminProfileCapabilityRepository = adminProfileCapabilityRepository
         self.adminCatalogRepository = adminCatalogRepository
         self.adminInventoryRepository = adminInventoryRepository
         self.adminProcurementRepository = adminProcurementRepository
@@ -123,6 +137,11 @@ class AppContainer: ObservableObject {
 
         let adminBusinessAPI = RemoteAdminBusinessAPI(apiClient: client)
         let adminBusinessRepository = RemoteAdminBusinessRepository(api: adminBusinessAPI)
+
+        let adminProfileCapabilityAPI = RemoteAdminProfileCapabilityAPI(apiClient: client)
+        let adminProfileCapabilityRepository = RemoteAdminProfileCapabilityRepository(
+            api: adminProfileCapabilityAPI
+        )
 
         let adminCatalogAPI = RemoteAdminCatalogAPI(apiClient: client)
         let adminCatalogRepository = RemoteAdminCatalogRepository(api: adminCatalogAPI)
@@ -178,6 +197,7 @@ class AppContainer: ObservableObject {
             dashboardRepository: dashboardRepository,
             adminAccessRepository: adminAccessRepository,
             adminBusinessRepository: adminBusinessRepository,
+            adminProfileCapabilityRepository: adminProfileCapabilityRepository,
             adminCatalogRepository: adminCatalogRepository,
             adminInventoryRepository: adminInventoryRepository,
             adminProcurementRepository: adminProcurementRepository,

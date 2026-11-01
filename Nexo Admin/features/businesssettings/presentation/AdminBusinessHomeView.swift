@@ -6,16 +6,20 @@
 //
 
 import SwiftUI
+import Combine
 
 struct AdminBusinessHomeView: View {
     @ObservedObject var sessionStore: AuthSessionStore
     @StateObject private var viewModel: AdminBusinessViewModel
     @StateObject private var catalogViewModel: AdminCatalogViewModel
+    let profileCapabilityRepository: any AdminProfileCapabilityRepository
     let inventoryRepository: any AdminInventoryRepository
     let procurementRepository: any AdminProcurementRepository
     let foundationRepository: any AdminFoundationRepository
     let financeControlRepository: any AdminFinanceControlRepository
     let accountingControlRepository: any AdminAccountingControlRepository
+
+    @Environment(\.adminFoundationControlRepository) private var foundationControlRepository
 
     @State private var selectedFocus: AdminBusinessHomeFocus = .setup
 
@@ -36,6 +40,7 @@ struct AdminBusinessHomeView: View {
     init(
         sessionStore: AuthSessionStore,
         repository: any AdminBusinessRepository,
+        profileCapabilityRepository: any AdminProfileCapabilityRepository,
         catalogRepository: any AdminCatalogRepository,
         inventoryRepository: any AdminInventoryRepository,
         procurementRepository: any AdminProcurementRepository,
@@ -46,6 +51,7 @@ struct AdminBusinessHomeView: View {
         self.sessionStore = sessionStore
         _viewModel = StateObject(wrappedValue: AdminBusinessViewModel(repository: repository))
         _catalogViewModel = StateObject(wrappedValue: AdminCatalogViewModel(repository: catalogRepository))
+        self.profileCapabilityRepository = profileCapabilityRepository
         self.inventoryRepository = inventoryRepository
         self.procurementRepository = procurementRepository
         self.foundationRepository = foundationRepository
@@ -55,17 +61,29 @@ struct AdminBusinessHomeView: View {
 
     var body: some View {
         NavigationStack {
-            PermissionGate(
-                permissions: sessionStore.effectivePermissions,
-                required: businessHomePermissions
-            ) {
+            if canViewBusinessOverview {
                 content
                     .navigationTitle("Negocio")
                     .navigationBarTitleDisplayMode(.large)
                     .toolbar { toolbarContent }
-                    .task { await loadIfNeeded() }
+                    .task(id: selectedFocus) { await loadForSelectedFocus() }
                     .refreshable { await refreshAll() }
-            } fallback: {
+            } else if canViewFoundationControls {
+                VStack {
+                    if canViewProfileCapabilities {
+                        NavigationLink("Perfiles y capacidades") {
+                            AdminProfileCapabilityGovernanceView(repository: profileCapabilityRepository,
+                                permissions: sessionStore.effectivePermissions)
+                        }
+                    }
+                    foundationControlDestination
+                }
+            } else if canViewProfileCapabilities {
+                AdminProfileCapabilityGovernanceView(
+                    repository: profileCapabilityRepository,
+                    permissions: sessionStore.effectivePermissions
+                )
+            } else {
                 permissionDeniedContent
                     .navigationTitle("Negocio")
             }
@@ -342,6 +360,27 @@ struct AdminBusinessHomeView: View {
                 systemImage: "puzzlepiece.extension"
             )
 
+            if canViewProfileCapabilities {
+                NexoAdminUXNavigationTile(
+                    title: "Perfiles y capacidades",
+                    subtitle: "Relaciones, readiness, historial y ciclo de vida gobernado.",
+                    systemImage: "person.3.sequence.fill"
+                ) {
+                    AdminProfileCapabilityGovernanceView(
+                        repository: profileCapabilityRepository,
+                        permissions: sessionStore.effectivePermissions
+                    )
+                }
+            }
+
+            if canViewFoundationControls {
+                NexoAdminUXNavigationTile(title: "Fundamentos compartidos",
+                    subtitle: "Estado e historial de los once fundamentos de la organización.",
+                    systemImage: "square.grid.3x3") {
+                    foundationControlDestination
+                }
+            }
+
             NexoAdminUXNavigationTile(
                 title: "Módulos y foundation",
                 subtitle: "Business Context, módulos activos, catalog revision, realtime y problemas técnicos.",
@@ -355,6 +394,31 @@ struct AdminBusinessHomeView: View {
                 )
             }
         }
+    }
+
+    private var canViewFoundationControls: Bool {
+        sessionStore.effectivePermissions.contains("foundations.control.view")
+    }
+    @ViewBuilder
+    private var foundationControlDestination: some View {
+        if let foundationControlRepository {
+            AdminFoundationControlView(repository: foundationControlRepository,
+                organizationId: sessionStore.activeOrganization?.id ?? "", canConfigure: sessionStore.effectivePermissions.contains("foundations.configuration.manage"))
+            .id((sessionStore.activeOrganization?.id ?? "") + "|" +
+                (sessionStore.currentUser?.id ?? "") + "|" +
+                (sessionStore.currentSession?.id ?? "") + "|" +
+                sessionStore.effectivePermissions.sorted().joined(separator: ","))
+        } else { Text("No se pudo preparar la consulta de fundamentos.") }
+    }
+
+    private var canViewBusinessOverview: Bool {
+        PermissionSet(values: sessionStore.effectivePermissions).canAny(businessHomePermissions)
+    }
+
+    private var canViewProfileCapabilities: Bool {
+        AdminProfileCapabilityAuthorization(
+            permissions: sessionStore.effectivePermissions
+        ).canReadAnything
     }
 
     private var canViewCatalog: Bool {
@@ -405,18 +469,21 @@ struct AdminBusinessHomeView: View {
         return nil
     }
 
-    private func loadIfNeeded() async {
+    private func loadForSelectedFocus() async {
         if viewModel.overview == nil {
             await viewModel.load()
         }
-        if canViewCatalog && catalogViewModel.localItems.isEmpty && catalogViewModel.requests.isEmpty {
+        if selectedFocus.includes(.catalog),
+           canViewCatalog,
+           catalogViewModel.localItems.isEmpty,
+           catalogViewModel.requests.isEmpty {
             await catalogViewModel.load()
         }
     }
 
     private func refreshAll() async {
         await viewModel.refresh()
-        if canViewCatalog {
+        if selectedFocus.includes(.catalog), canViewCatalog {
             await catalogViewModel.refresh()
         }
     }
@@ -788,4 +855,309 @@ private struct AdminBusinessSubsectionHeader: View {
             Spacer(minLength: 0)
         }
     }
+}
+
+private struct AdminFoundationControlRepositoryKey: EnvironmentKey {
+    static let defaultValue: (any AdminFoundationControlRepository)? = nil
+}
+extension EnvironmentValues {
+    var adminFoundationControlRepository: (any AdminFoundationControlRepository)? {
+        get { self[AdminFoundationControlRepositoryKey.self] }
+        set { self[AdminFoundationControlRepositoryKey.self] = newValue }
+    }
+}
+
+@MainActor
+final class AdminFoundationControlViewModel: ObservableObject {
+    @Published private(set) var workspace: AdminFoundationControlWorkspace?
+    @Published private(set) var isLoading = false
+    @Published private(set) var message: String?
+    private let repository: any AdminFoundationControlRepository
+    private var generation = 0
+    init(repository: any AdminFoundationControlRepository) { self.repository = repository }
+    func invalidate() { generation += 1; workspace = nil; isLoading = false; message = nil }
+    func load(organizationId: String) async {
+        generation += 1; let request = generation
+        workspace = nil; message = nil; isLoading = true
+        defer { if generation == request { isLoading = false } }
+        do {
+            let value = try await repository.load(organizationId: organizationId)
+            try value.validate(organization: organizationId)
+            guard generation == request, !Task.isCancelled else { return }
+            workspace = value
+        } catch {
+            guard generation == request, !Task.isCancelled else { return }
+            workspace = nil
+            message = (error as? AdminFoundationControlError)?.errorDescription ?? AdminFoundationControlError.unavailable.errorDescription
+        }
+    }
+}
+
+struct AdminFoundationControlView: View {
+    let canConfigure: Bool
+    @Environment(\.adminFoundationConfigurationRepository) private var configurationRepository
+    @StateObject private var model: AdminFoundationControlViewModel
+    let organizationId: String
+    @Environment(\.scenePhase) private var scenePhase
+    init(repository: any AdminFoundationControlRepository, organizationId: String, canConfigure: Bool = false) {
+        self.canConfigure = canConfigure
+        self.organizationId = organizationId
+        _model = StateObject(wrappedValue: AdminFoundationControlViewModel(repository: repository))
+    }
+    var body: some View {
+        List {
+            Section {
+                if canConfigure, let configurationRepository {
+                    NavigationLink("Configurar fundamentos") {
+                        AdminFoundationConfigurationView(repository: configurationRepository, organizationId: organizationId)
+                    }
+                }
+                Text("Consulta el estado y el historial de los fundamentos de tu organización.")
+                    .foregroundStyle(.secondary)
+                Button { Task { await model.load(organizationId: organizationId) } } label: {
+                    Label(model.isLoading ? "Actualizando…" : "Actualizar estado", systemImage: "arrow.clockwise")
+                }
+                .disabled(model.isLoading)
+                if model.isLoading { ProgressView("Consultando fundamentos") }
+                if let message = model.message { Text(message).foregroundStyle(.red).accessibilityIdentifier("foundation-error") }
+            }
+            if let workspace = model.workspace {
+                ForEach(workspace.foundations) { item in
+                    Section(item.code + " · " + item.title) {
+                        Label(item.verifiable ? "Estado consultado" : "Requiere revisión",
+                              systemImage: item.verifiable ? "checkmark.circle" : "exclamationmark.triangle")
+                        Text(item.hasOrganizationRecords ? "Hay registros de esta organización." : "Sin registros de esta organización.")
+                            .foregroundStyle(.secondary)
+                        if item.controls.isEmpty { Text("Sin historial de configuración registrado.").foregroundStyle(.secondary) }
+                        ForEach(item.controls) { control in
+                            LabeledContent("Versión \(control.version)", value: status(control.status))
+                        }
+                        if item.controlHistoryTruncated { Text("Se muestran las 20 versiones más recientes.").foregroundStyle(.secondary) }
+                        DisclosureGroup("Detalle técnico") {
+                            LabeledContent("Responsable", value: item.canonicalOwner)
+                            ForEach(item.relations) { row in
+                                LabeledContent(row.relation, value: row.boundaryOnly ? "Fuera del alcance operativo" :
+                                    (!row.available ? "No verificable" : "\(row.count ?? 0)\(row.truncated ? "+" : "") registros"))
+                                    .font(.caption)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("Fundamentos compartidos")
+        .navigationBarTitleDisplayMode(.inline)
+        .task(id: organizationId) { await model.load(organizationId: organizationId) }
+        .refreshable { await model.load(organizationId: organizationId) }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { Task { await model.load(organizationId: organizationId) } }
+            else { model.invalidate() }
+        }
+        .onDisappear { model.invalidate() }
+    }
+    private func status(_ value: String) -> String {
+        switch value { case "DRAFT": return "Borrador"; case "ACTIVE": return "Activa";
+        case "SUPERSEDED": return "Sustituida"; default: return "Retirada" }
+    }
+}
+
+import CryptoKit
+
+@MainActor
+final class AdminFoundationConfigurationJournal {
+    private static var leases:Set<String>=[]
+    private let root:URL
+    init(root:URL?=nil) {
+        self.root=root ?? FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0]
+            .appendingPathComponent("FoundationConfigurationCommands",isDirectory:true)
+    }
+    func file(_ context:String)->URL {
+        let key=SHA256.hash(data:Data(context.utf8)).map { String(format:"%02x",$0) }.joined()
+        return root.appendingPathComponent(key+".json")
+    }
+    func load(_ context:String)throws->AdminConfigurationPending? {
+        let url=file(context)
+        guard FileManager.default.fileExists(atPath:url.path) else { return nil }
+        let value=try JSONDecoder().decode(AdminConfigurationPending.self,from:Data(contentsOf:url))
+        guard value.context==context else { throw AdminFoundationControlError.contextChanged }
+        try value.preview.validate(organization:value.organizationId,proposal:value.proposal,requireCurrent:false)
+        return value
+    }
+    private func write(_ data:Data,to url:URL)throws {
+        try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+        var directory=root;var values=URLResourceValues();values.isExcludedFromBackup=true
+        try directory.setResourceValues(values)
+        try data.write(to:url,options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
+        try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:url.path)
+        guard try Data(contentsOf:url)==data else { throw AdminFoundationControlError.unavailable }
+    }
+    func save(_ pending:AdminConfigurationPending)throws {
+        if let existing=try load(pending.context),existing != pending { throw AdminFoundationControlError.invalidResponse }
+        try write(JSONEncoder().encode(pending),to:file(pending.context))
+    }
+    func complete(_ pending:AdminConfigurationPending,receipt:AdminConfigurationReceipt)throws {
+        guard try load(pending.context)==pending else { throw AdminFoundationControlError.invalidResponse }
+        try receipt.validate(organization:pending.organizationId,preview:pending.preview,key:pending.key)
+        try write(JSONEncoder().encode(receipt),to:root.appendingPathComponent("receipt-"+receipt.commandId.uuidString.lowercased()+".json"))
+        try FileManager.default.removeItem(at:file(pending.context))
+    }
+    func acquire(_ context:String)->Bool { Self.leases.insert(file(context).path).inserted }
+    func release(_ context:String) { Self.leases.remove(file(context).path) }
+}
+
+private struct AdminFoundationConfigurationRepositoryKey: EnvironmentKey {
+    static let defaultValue: (any AdminFoundationConfigurationRepository)? = nil
+}
+extension EnvironmentValues {
+    var adminFoundationConfigurationRepository: (any AdminFoundationConfigurationRepository)? {
+        get { self[AdminFoundationConfigurationRepositoryKey.self] }
+        set { self[AdminFoundationConfigurationRepositoryKey.self]=newValue }
+    }
+}
+@MainActor
+final class AdminFoundationConfigurationViewModel: ObservableObject {
+    @Published private(set) var preview: AdminConfigurationPreview?
+    @Published private(set) var receipt: AdminConfigurationReceipt?
+    @Published private(set) var pending: AdminConfigurationPending?
+    @Published private(set) var busy=false
+    @Published private(set) var blocked=false
+    @Published private(set) var message: String?
+    private let repository: any AdminFoundationConfigurationRepository
+    private let journal:AdminFoundationConfigurationJournal
+    private var generation=0
+    private var proposed: AdminConfigurationProposal?
+    init(repository:any AdminFoundationConfigurationRepository,journalDirectory:URL?=nil) {
+        self.repository=repository;self.journal=AdminFoundationConfigurationJournal(root:journalDirectory)
+    }
+    func invalidate() { generation+=1;preview=nil;receipt=nil;busy=false;proposed=nil;message=nil }
+    func restore(organization:String) {
+        do {
+            let context=try repository.context(organizationId:organization)
+            guard let value=try journal.load(context) else { pending=nil;blocked=false;return }
+            guard value.context==context,value.organizationId==organization else { throw AdminFoundationControlError.contextChanged }
+            pending=value;blocked=false
+            message="Hay una confirmación pendiente de comprobar. Reinténtala para recuperar su recibo."
+        } catch { blocked=true;message="No se pudo verificar la operación pendiente. No se enviarán cambios nuevos." }
+    }
+    func prepare(organization:String,proposal:AdminConfigurationProposal) async {
+        guard !busy,pending==nil,!blocked else { return }
+        generation+=1;let request=generation;busy=true;message=nil;receipt=nil;preview=nil
+        defer { if generation==request { busy=false } }
+        do {
+            let context=try repository.context(organizationId:organization)
+            if let saved=try journal.load(context) { pending=saved;message="Hay una confirmación pendiente de comprobar.";return }
+            let value=try await repository.preview(organizationId:organization,proposal:proposal)
+            try value.validate(organization:organization,proposal:proposal)
+            guard generation==request,!Task.isCancelled,try repository.context(organizationId:organization)==context else { return }
+            proposed=proposal;preview=value
+        } catch { if generation==request { message="No se pudo preparar la vista previa. Comprueba los valores, la versión y tus permisos." } }
+    }
+    func confirm(organization:String) async {
+        guard !busy,!blocked else { return }
+        generation+=1;let request=generation;busy=true;message=nil
+        defer { if generation==request { busy=false } }
+        do {
+            let context=try repository.context(organizationId:organization)
+            guard journal.acquire(context) else { message="La operación se está comprobando en otra ventana.";return }
+            defer { journal.release(context) }
+            let intent:AdminConfigurationPending
+            if let pending { intent=pending }
+            else if let saved=try journal.load(context) { intent=saved;pending=saved }
+            else {
+                guard let preview,let proposed else { throw AdminFoundationControlError.invalidResponse }
+                try preview.validate(organization:organization,proposal:proposed)
+                intent=AdminConfigurationPending(context:context,organizationId:organization,proposal:proposed,preview:preview,key:UUID())
+                try journal.save(intent)
+                pending=intent
+            }
+            guard intent.context==context,intent.organizationId==organization else { throw AdminFoundationControlError.contextChanged }
+            let value=try await repository.confirm(organizationId:organization,preview:intent.preview,key:intent.key)
+            try value.validate(organization:organization,preview:intent.preview,key:intent.key)
+            guard generation==request,!Task.isCancelled,try repository.context(organizationId:organization)==context else { return }
+            try journal.complete(intent,receipt:value)
+            pending=nil;preview=nil;proposed=nil;receipt=value
+            message="Operación confirmada. El recibo quedó guardado."
+        } catch { if generation==request { message="No se pudo comprobar la confirmación. Reintenta la misma operación para recuperar el resultado." } }
+    }
+    func cancelPreview() { guard pending==nil else { return };invalidate() }
+}
+struct AdminFoundationConfigurationView: View {
+    let organizationId:String
+    @StateObject private var model:AdminFoundationConfigurationViewModel
+    @State private var kind:AdminConfigurationKind = .unit
+    @State private var code=""
+    @State private var version="0"
+    @State private var reason=""
+    @State private var starts=Date().addingTimeInterval(-60)
+    @State private var ends=Date().addingTimeInterval(86400*365)
+    @State private var values=AdminConfigurationKind.unit.defaults
+    @Environment(\.scenePhase) private var scenePhase
+    init(repository:any AdminFoundationConfigurationRepository,organizationId:String) {
+        self.organizationId=organizationId
+        _model=StateObject(wrappedValue:AdminFoundationConfigurationViewModel(repository:repository))
+    }
+    private var proposal:AdminConfigurationProposal {
+        let format=ISO8601DateFormatter()
+        return AdminConfigurationProposal(kind:kind,code:code,expectedVersion:Int(version) ?? -1,reason:reason,
+            validFrom:format.string(from:starts),validUntil:kind == .sequence ? "" : format.string(from:ends),values:values)
+    }
+    private var validProposal:Bool { do { try proposal.validate();return true } catch { return false } }
+    var body:some View {
+        Form {
+            Section("Configuración") {
+                Picker("Tipo",selection:$kind) { ForEach(AdminConfigurationKind.allCases) { Text($0.title).tag($0) } }
+                TextField("Código",text:$code).textInputAutocapitalization(.characters).autocorrectionDisabled()
+                TextField("Versión actual (0 para crear)",text:$version).keyboardType(.numberPad)
+                TextField("Motivo del cambio",text:$reason,axis:.vertical)
+                if kind != .sequence {
+                    DatePicker("Vigente desde",selection:$starts)
+                    DatePicker("Vigente hasta",selection:$ends)
+                } else { Text("Crea una secuencia nueva. No reinicia numeraciones existentes ni modifica numeración fiscal.").font(.footnote).foregroundStyle(.secondary) }
+                ForEach(values.keys.sorted(),id:\.self) { key in
+                    if let choices=options(key) {
+                        Picker(label(key),selection:binding(key)) { ForEach(choices,id:\.self) { Text(optionLabel($0)).tag($0) } }
+                    } else { TextField(label(key),text:binding(key)).autocorrectionDisabled() }
+                }
+                if kind == .workflow { Text("Una persona autorizada distinta de quien solicita debe aprobar. Esta configuración no concede accesos ni aprueba operaciones.").font(.footnote).foregroundStyle(.secondary) }
+                if kind == .lifecycle { Text("Define una regla de estados. La liberación o expiración sigue a cargo de la operación correspondiente.").font(.footnote).foregroundStyle(.secondary) }
+                if kind == .retention { Text("Conserva el historial. No autoriza purgas ni sustituye los requisitos del paquete de jurisdicción.").font(.footnote).foregroundStyle(.secondary) }
+                if kind == .conversion { Text("Las unidades deben existir y estar vigentes. Usa el código ORIGEN_TO_DESTINO para la conversión.").font(.footnote).foregroundStyle(.secondary) }
+            }.disabled(model.busy || model.pending != nil || model.blocked)
+            if model.pending == nil {
+                Section {
+                    Button("Preparar vista previa") { Task { await model.prepare(organization:organizationId,proposal:proposal) } }
+                        .disabled(model.busy || model.blocked || !validProposal)
+                }
+            }
+            if let preview=model.preview {
+                Section("Revisar antes de confirmar") {
+                    LabeledContent("Configuración",value:preview.candidate.kind.title)
+                    LabeledContent("Código",value:preview.candidate.code)
+                    LabeledContent("Nueva versión",value:String(preview.candidate.version))
+                    ForEach(preview.candidate.values.keys.sorted(),id:\.self) { key in
+                        LabeledContent(label(key),value:optionLabel(preview.candidate.values[key] ?? ""))
+                    }
+                    Text("Todavía no se ha aplicado ningún cambio. La vista previa caduca en cinco minutos.").font(.footnote)
+                    Button("Confirmar configuración") { Task { await model.confirm(organization:organizationId) } }.disabled(model.busy)
+                    Button("Cancelar",role:.cancel) { model.cancelPreview() }.disabled(model.busy || model.pending != nil)
+                }
+            }
+            if model.pending != nil {
+                Button("Reintentar comprobación") { Task { await model.confirm(organization:organizationId) } }.disabled(model.busy)
+            }
+            if model.busy { ProgressView("Comprobando configuración") }
+            if let message=model.message { Text(message).foregroundStyle(model.receipt == nil ? .secondary : .primary) }
+            if let receipt=model.receipt { LabeledContent("Versión confirmada",value:String(receipt.version)) }
+        }
+        .navigationTitle("Configurar fundamentos")
+        .onChange(of:kind) { _, newValue in values=newValue.defaults;model.cancelPreview() }
+        .onChange(of:proposal) { _, _ in model.cancelPreview() }
+        .task(id:organizationId) { model.restore(organization:organizationId) }
+        .onChange(of:scenePhase) { _, phase in if phase != .active { model.invalidate() } else { model.restore(organization:organizationId) } }
+        .onDisappear { model.invalidate() }
+    }
+    private func binding(_ key:String)->Binding<String> { Binding(get:{ values[key] ?? "" },set:{ values[key]=$0 }) }
+    private func label(_ key:String)->String { ["ownerDomain":"Área responsable","requiredScope":"Permiso requerido","completionPolicy":"Aprobación","separation":"Separar solicitante y aprobador","aggregateType":"Recurso","transition":"Regla","timeZoneId":"Zona horaria IANA","workingDays":"Días (1: lunes; 7: domingo)","cutOffTime":"Hora de corte (HH:mm)","jurisdictionPack":"Paquete de jurisdicción","retentionDays":"Días de conservación","replayHorizonDays":"Días de repetición","immutableHistory":"Preservar historial","purgeAllowed":"Autorizar purga","category":"Magnitud","decimalScale":"Decimales","rounding":"Redondeo","symbol":"Símbolo","fromCode":"Unidad de origen","toCode":"Unidad de destino","factor":"Factor exacto","initialValue":"Primer número","ownerType":"Aplicar a","valueType":"Tipo de valor","required":"Obligatorio","indexPolicy":"Búsqueda"][key] ?? key }
+    private func options(_ key:String)->[String]? { ["ownerDomain":["commerce","procurement","inventory","finance","hr","production","logistics"],"completionPolicy":["ANY"],"separation":["true"],"aggregateType":["RESERVATION","COMMITMENT"],"transition":["RELEASE","EXPIRE","CANCEL"],"immutableHistory":["true"],"purgeAllowed":["false"],"category":["MASS","VOLUME","LENGTH","AREA","TIME","COUNT","PACKAGING"],"rounding":["UNNECESSARY","HALF_UP","HALF_EVEN","DOWN","UP"],"ownerType":["PRODUCT","CUSTOMER","SUPPLIER","PURCHASE_ORDER","SALES_ORDER"],"valueType":["text","long_text","integer","exact_decimal","boolean","date","instant"],"required":["false","true"],"indexPolicy":["NONE","EXACT","RANGE"]][key] }
+    private func optionLabel(_ value:String)->String { ["commerce":"Ventas","procurement":"Compras","inventory":"Inventario","finance":"Finanzas","hr":"Personal","production":"Producción","logistics":"Logística","ANY":"Una persona autorizada","RESERVATION":"Reserva","COMMITMENT":"Compromiso","RELEASE":"Liberación","EXPIRE":"Expiración","CANCEL":"Cancelación","MASS":"Masa","VOLUME":"Volumen","LENGTH":"Longitud","AREA":"Área","TIME":"Tiempo","COUNT":"Cantidad","PACKAGING":"Empaque","UNNECESSARY":"Sin redondeo","HALF_UP":"Mitad hacia arriba","HALF_EVEN":"Mitad al par","DOWN":"Hacia cero","UP":"Alejar de cero","PRODUCT":"Productos","CUSTOMER":"Clientes","SUPPLIER":"Proveedores","PURCHASE_ORDER":"Órdenes de compra","SALES_ORDER":"Órdenes de venta","text":"Texto","long_text":"Texto largo","integer":"Entero","exact_decimal":"Decimal exacto","boolean":"Sí/No","date":"Fecha","instant":"Fecha y hora","false":"No","true":"Sí","NONE":"Sin índice","EXACT":"Exacta","RANGE":"Por rango"][value] ?? value }
 }

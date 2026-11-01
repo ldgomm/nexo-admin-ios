@@ -73,6 +73,20 @@ struct OrganizationChoice: Identifiable, Equatable, Sendable {
     var subtitle: String { "RUC \(organization.taxId) • \(membership.status)" }
 }
 
+struct AdminAuthorityContext: Equatable, Sendable {
+    let organizationId: String
+    let organizationName: String
+    let entityId: String
+    let entityName: String
+    let branchId: String?
+    let branchName: String?
+    let activityId: String?
+    let activityName: String?
+    let profileCode: String?
+    let profileName: String?
+    let permissionCount: Int
+}
+
 struct MeContext: Equatable, Sendable {
     let user: AdminUser
     let currentSession: CurrentSession
@@ -81,4 +95,25 @@ struct MeContext: Equatable, Sendable {
     let activeMembership: AdminMembership?
     let roles: [AdminRole]
     let effectivePermissions: Set<String>
+    let authorityContext: AdminAuthorityContext?
+
+    init(
+        user: AdminUser,
+        currentSession: CurrentSession,
+        memberships: [OrganizationChoice],
+        activeOrganization: AdminOrganization?,
+        activeMembership: AdminMembership?,
+        roles: [AdminRole],
+        effectivePermissions: Set<String>,
+        authorityContext: AdminAuthorityContext? = nil
+    ) {
+        self.user = user
+        self.currentSession = currentSession
+        self.memberships = memberships
+        self.activeOrganization = activeOrganization
+        self.activeMembership = activeMembership
+        self.roles = roles
+        self.effectivePermissions = effectivePermissions
+        self.authorityContext = authorityContext
+    }
 }

@@ -123,6 +123,20 @@ struct MeMembershipResponseDTO: Decodable, Sendable {
     let roles: [RoleSummaryResponseDTO]
 }
 
+struct AdminAuthorityContextResponseDTO: Decodable, Sendable {
+    let organizationId: String
+    let organizationName: String
+    let entityId: String
+    let entityName: String
+    let branchId: String?
+    let branchName: String?
+    let activityId: String?
+    let activityName: String?
+    let profileCode: String?
+    let profileName: String?
+    let permissionCount: Int
+}
+
 struct MeResponseDTO: Decodable, Sendable {
     let user: UserResponseDTO
     let currentSession: CurrentSessionResponseDTO
@@ -131,6 +145,7 @@ struct MeResponseDTO: Decodable, Sendable {
     let activeMembership: OrganizationMembershipResponseDTO?
     let roles: [RoleSummaryResponseDTO]
     let effectivePermissions: Set<String>
+    let authorityContext: AdminAuthorityContextResponseDTO?
 }
 
 extension AuthTokenResponseDTO {
@@ -170,7 +185,26 @@ extension MeResponseDTO {
             activeOrganization: activeOrganization?.toDomain(),
             activeMembership: activeMembership?.toDomain(),
             roles: roles.map { $0.toDomain() },
-            effectivePermissions: effectivePermissions
+            effectivePermissions: effectivePermissions,
+            authorityContext: authorityContext?.toDomain()
+        )
+    }
+}
+
+private extension AdminAuthorityContextResponseDTO {
+    func toDomain() -> AdminAuthorityContext {
+        AdminAuthorityContext(
+            organizationId: organizationId,
+            organizationName: organizationName,
+            entityId: entityId,
+            entityName: entityName,
+            branchId: branchId,
+            branchName: branchName,
+            activityId: activityId,
+            activityName: activityName,
+            profileCode: profileCode,
+            profileName: profileName,
+            permissionCount: permissionCount
         )
     }
 }

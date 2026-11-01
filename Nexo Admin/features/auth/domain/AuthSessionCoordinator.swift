@@ -200,7 +200,8 @@ class AuthSessionCoordinator {
             activeOrganization: nil,
             activeMembership: nil,
             roles: [],
-            effectivePermissions: []
+            effectivePermissions: [],
+            authorityContext: nil
         )
     }
 }

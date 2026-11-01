@@ -31,3 +31,323 @@ class AdminFoundationMapperTests: XCTestCase {
         XCTAssertEqual(domain.activeBranch?.id, "br_1")
     }
 }
+
+import Foundation
+
+private func foundationControlSample(organization: String = "org") -> Data {
+    let items: [[String: Any]] = (1...11).map { i in
+        ["code": String(format: "F%02d", i), "canonicalOwner": "foundation.test", "contractVersion": 1,
+         "contractCurrent": true, "relations": [["relation": "foundation.test", "available": true,
+            "boundaryOnly": false, "count": 0, "truncated": false]], "controls": [], "controlHistoryTruncated": false]
+    }
+    return try! JSONSerialization.data(withJSONObject: ["schemaVersion": 1,"organizationId": organization,
+        "actorMembershipId": "mem","readOnly": true,"foundations": items])
+}
+@MainActor
+private final class FoundationControlTestRepository: AdminFoundationControlRepository {
+    var failure: AdminFoundationControlError?
+    var delayed = false
+    var pending: [CheckedContinuation<AdminFoundationControlWorkspace, Error>] = []
+    func load(organizationId: String) async throws -> AdminFoundationControlWorkspace {
+        if let failure { throw failure }
+        if delayed { return try await withCheckedThrowingContinuation { pending.append($0) } }
+        return try JSONDecoder().decode(AdminFoundationControlWorkspace.self, from: foundationControlSample(organization: organizationId))
+    }
+}
+private final class FoundationControlURLProtocol: URLProtocol, @unchecked Sendable {
+    @MainActor static var handler: ((URLRequest) throws -> (Int, Data, [String: String]))?
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        Task { @MainActor in
+            do {
+                let (status,body,headers) = try XCTUnwrap(Self.handler)(request)
+                let response = try XCTUnwrap(HTTPURLResponse(url: XCTUnwrap(request.url), statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers))
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: body); client?.urlProtocolDidFinishLoading(self)
+            } catch { client?.urlProtocol(self, didFailWithError: error) }
+        }
+    }
+    override func stopLoading() {}
+}
+@MainActor
+final class AdminFoundationControlTests: XCTestCase {
+    func testAllElevenDecodeAndEmptyStateDoesNotClaimConfiguration() throws {
+        let value = try JSONDecoder().decode(AdminFoundationControlWorkspace.self, from: foundationControlSample())
+        try value.validate(organization: "org")
+        XCTAssertEqual(value.foundations.count, 11)
+        XCTAssertTrue(value.foundations.allSatisfy { !$0.hasOrganizationRecords && $0.controls.isEmpty })
+        XCTAssertThrowsError(try value.validate(organization: "other"))
+    }
+    func testIncompleteDuplicateOrInflatedCountsAreRejected() throws {
+        let original = try XCTUnwrap(JSONSerialization.jsonObject(with: foundationControlSample()) as? [String: Any])
+        for mutation in 0...2 {
+            var object = original
+            var items = try XCTUnwrap(object["foundations"] as? [[String: Any]])
+            if mutation == 0 { items.removeLast() }
+            if mutation == 1 { items[1]["code"] = "F01" }
+            if mutation == 2 { items[0]["relations"] = [["relation": "foundation.test","available": true,"boundaryOnly": false,"count": 10001,"truncated": false]] }
+            object["foundations"] = items
+            let value = try JSONDecoder().decode(AdminFoundationControlWorkspace.self, from: JSONSerialization.data(withJSONObject: object))
+            XCTAssertThrowsError(try value.validate(organization: "org"))
+        }
+    }
+    func testReadPermissionReachesBusinessWithoutOrganizationOverview() {
+        let policy = AdminAuthorityPolicy(permissions: ["foundations.control.view"], roleCodes: [])
+        XCTAssertTrue(policy.canAccess(.business))
+        XCTAssertFalse(policy.canAccess(.fiscalSri))
+    }
+    func testRefreshDenialClearsDataAndCanRecover() async {
+        let repository = FoundationControlTestRepository()
+        let subject = AdminFoundationControlViewModel(repository: repository)
+        await subject.load(organizationId: "org"); XCTAssertNotNil(subject.workspace)
+        repository.failure = .rejected(403)
+        await subject.load(organizationId: "org")
+        XCTAssertNil(subject.workspace); XCTAssertFalse(subject.isLoading); XCTAssertNotNil(subject.message)
+        repository.failure = nil
+        await subject.load(organizationId: "org")
+        XCTAssertEqual(subject.workspace?.foundations.count, 11); XCTAssertFalse(subject.isLoading)
+    }
+    func testLateResponseCannotRestoreInvalidatedData() async throws {
+        let repository = FoundationControlTestRepository(); repository.delayed = true
+        let model = AdminFoundationControlViewModel(repository: repository)
+        let task = Task { await model.load(organizationId: "org") }
+        for _ in 0..<100 where repository.pending.isEmpty { await Task.yield() }
+        let continuation = try XCTUnwrap(repository.pending.first)
+        model.invalidate()
+        continuation.resume(returning: try JSONDecoder().decode(AdminFoundationControlWorkspace.self, from: foundationControlSample()))
+        await task.value
+        XCTAssertNil(model.workspace); XCTAssertFalse(model.isLoading)
+    }
+    private func tokens(session: String = "session") -> SessionTokens {
+        let expiry = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600))
+        return SessionTokens(accessToken: UUID().uuidString, accessTokenExpiresAt: expiry,
+            refreshToken: UUID().uuidString, refreshTokenExpiresAt: expiry, sessionId: session, userId: "actor", mustChangePassword: false)
+    }
+    func testNetworkUsesOrganizationAndNoMutationHeadersOrCache() async throws {
+        let t = tokens(), store = InMemoryAuthTokenStore(tokens: tokens())
+        try store.saveTokens(t)
+        let organization = InMemoryOrganizationSelectionStore(selectedOrganizationId: "org")
+        let repository = RemoteAdminFoundationControlRepository(baseURL: URL(string: "https://nexo.example.invalid")!, tokenStore: store,
+            organizationStore: organization, protocolClasses: [FoundationControlURLProtocol.self])
+        FoundationControlURLProtocol.handler = { request in
+            XCTAssertEqual(request.httpMethod, "GET"); XCTAssertEqual(request.url?.path, "/api/v1/admin/foundations/workspace")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer " + t.accessToken)
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Organization-Id"), "org")
+            XCTAssertNil(request.value(forHTTPHeaderField: "X-Branch-Id")); XCTAssertNil(request.value(forHTTPHeaderField: "Idempotency-Key"))
+            XCTAssertNil(request.httpBody); XCTAssertNil(request.url?.query); XCTAssertFalse(request.httpShouldHandleCookies)
+            return (200,foundationControlSample(),["Content-Type":"application/json","Cache-Control":"no-store"])
+        }
+        let value = try await repository.load(organizationId: "org"); XCTAssertEqual(value.foundations.count, 11)
+    }
+    func testChangedSessionAndWrongOrganizationResponsesAreRejected() async throws {
+        let store = InMemoryAuthTokenStore(tokens: tokens())
+        let organization = InMemoryOrganizationSelectionStore(selectedOrganizationId: "org")
+        let repository = RemoteAdminFoundationControlRepository(baseURL: URL(string: "https://nexo.example.invalid")!, tokenStore: store,
+            organizationStore: organization, protocolClasses: [FoundationControlURLProtocol.self])
+        FoundationControlURLProtocol.handler = { _ in
+            try store.saveTokens(self.tokens(session: "changed"))
+            return (200,foundationControlSample(),["Content-Type":"application/json","Cache-Control":"no-store"])
+        }
+        do { _ = try await repository.load(organizationId: "org"); XCTFail("Changed session accepted") }
+        catch { XCTAssertEqual(error as? AdminFoundationControlError, .contextChanged) }
+        FoundationControlURLProtocol.handler = { _ in
+            (200,foundationControlSample(organization: "other"),["Content-Type":"application/json","Cache-Control":"no-store"])
+        }
+        do { _ = try await repository.load(organizationId: "org"); XCTFail("Foreign organization accepted") }
+        catch { XCTAssertEqual(error as? AdminFoundationControlError, .invalidResponse) }
+    }
+}
+
+private func configurationProposal() -> AdminConfigurationProposal {
+    let formatter=ISO8601DateFormatter()
+    return AdminConfigurationProposal(kind:.unit,code:"SAMPLE_UNIT",expectedVersion:0,reason:"Configuration test",validFrom:formatter.string(from:Date().addingTimeInterval(-60)),validUntil:formatter.string(from:Date().addingTimeInterval(3600)),values:AdminConfigurationKind.unit.defaults)
+}
+private func configurationPreview(_ proposal:AdminConfigurationProposal,organization:String="org") -> AdminConfigurationPreview {
+    AdminConfigurationPreview(schemaVersion:1,organizationId:organization,previewId:UUID(),previewHash:String(repeating:"a",count:64),expiresAt:ISO8601DateFormatter().string(from:Date().addingTimeInterval(300)),
+        candidate:AdminConfigurationCandidate(kind:proposal.kind,code:proposal.code,reference:proposal.kind.rawValue+":"+proposal.code,owner:proposal.kind.owner,version:proposal.expectedVersion+1,effectiveFrom:proposal.validFrom,effectiveUntil:proposal.validUntil,values:proposal.values),configurationApplied:false)
+}
+private func configurationReceipt(_ preview:AdminConfigurationPreview,key:UUID) -> AdminConfigurationReceipt {
+    let target=UUID()
+    return AdminConfigurationReceipt(schemaVersion:1,organizationId:preview.organizationId,previewId:preview.previewId,previewHash:preview.previewHash,commandId:UUID(),requestKey:key,auditId:UUID(),snapshotId:UUID(),targetId:target,targetReference:target.uuidString.lowercased(),kind:preview.candidate.kind,code:preview.candidate.code,version:preview.candidate.version,configurationApplied:true)
+}
+@MainActor
+private final class ConfigurationTestRepository:AdminFoundationConfigurationRepository {
+    var current="org|actor|session"
+    var keys:[UUID]=[]
+    var failure=false
+    var afterPreview:(()->Void)?
+    var afterConfirm:(()->Void)?
+    func context(organizationId:String)throws->String { current }
+    func preview(organizationId:String,proposal:AdminConfigurationProposal)async throws->AdminConfigurationPreview {
+        if failure { throw AdminFoundationControlError.rejected(403) }
+        afterPreview?();return configurationPreview(proposal,organization:organizationId)
+    }
+    func confirm(organizationId:String,preview:AdminConfigurationPreview,key:UUID)async throws->AdminConfigurationReceipt {
+        keys.append(key)
+        if failure { throw AdminFoundationControlError.unavailable }
+        afterConfirm?();return configurationReceipt(preview,key:key)
+    }
+}
+@MainActor
+final class AdminFoundationConfigurationTests:XCTestCase {
+    private func storage()->URL { FileManager.default.temporaryDirectory.appendingPathComponent("NexoD322Tests-"+UUID().uuidString,isDirectory:true) }
+    func testTypedProposalAndPreviewRoundTripWithoutApplying() throws {
+        let proposal=configurationProposal();try proposal.validate()
+        let preview=configurationPreview(proposal)
+        let decoded=try JSONDecoder().decode(AdminConfigurationPreview.self,from:JSONEncoder().encode(preview))
+        try decoded.validate(organization:"org",proposal:proposal)
+        XCTAssertFalse(decoded.configurationApplied)
+        XCTAssertThrowsError(try decoded.validate(organization:"foreign",proposal:proposal))
+    }
+    func testChangedProposalAndMissingTypedFieldsAreRejected() throws {
+        let original=configurationProposal();let preview=configurationPreview(original)
+        var altered=original;altered.values["symbol"]="other"
+        XCTAssertThrowsError(try preview.validate(organization:"org",proposal:altered))
+        altered=original;altered.values["script"]="unexpected"
+        XCTAssertThrowsError(try altered.validate())
+        altered=original;altered.validUntil=altered.validFrom
+        XCTAssertThrowsError(try altered.validate())
+    }
+    func testReceiptMustMatchPreviewOrganizationAndFrozenKey() throws {
+        let preview=configurationPreview(configurationProposal());let key=UUID();let receipt=configurationReceipt(preview,key:key)
+        try receipt.validate(organization:"org",preview:preview,key:key)
+        XCTAssertThrowsError(try receipt.validate(organization:"foreign",preview:preview,key:key))
+        XCTAssertThrowsError(try receipt.validate(organization:"org",preview:preview,key:UUID()))
+        XCTAssertThrowsError(try receipt.validate(organization:"org",preview:configurationPreview(configurationProposal()),key:key))
+    }
+    func testCancelPreviewSendsNoConfigurationCommand() async {
+        let repository=ConfigurationTestRepository();let model=AdminFoundationConfigurationViewModel(repository:repository,journalDirectory:storage())
+        await model.prepare(organization:"org",proposal:configurationProposal());XCTAssertNotNil(model.preview)
+        model.cancelPreview();XCTAssertNil(model.preview);XCTAssertTrue(repository.keys.isEmpty)
+    }
+    func testUncertainConfirmationRetainsKeyAcrossViewRecreation() async throws {
+        let repository=ConfigurationTestRepository();let store=storage()
+        let model=AdminFoundationConfigurationViewModel(repository:repository,journalDirectory:store)
+        await model.prepare(organization:"org",proposal:configurationProposal());repository.failure=true
+        await model.confirm(organization:"org");let key=try XCTUnwrap(repository.keys.first);XCTAssertNotNil(model.pending)
+        let restored=AdminFoundationConfigurationViewModel(repository:repository,journalDirectory:store)
+        restored.restore(organization:"org");repository.failure=false;await restored.confirm(organization:"org")
+        XCTAssertEqual(repository.keys,[key,key]);XCTAssertNotNil(restored.receipt);XCTAssertNil(restored.pending)
+    }
+    func testChangedContextCannotPublishLatePreviewOrReceipt() async {
+        let repository=ConfigurationTestRepository();let model=AdminFoundationConfigurationViewModel(repository:repository,journalDirectory:storage())
+        repository.afterPreview={ repository.current="changed" }
+        await model.prepare(organization:"org",proposal:configurationProposal());XCTAssertNil(model.preview)
+        repository.current="org|actor|session";repository.afterPreview=nil
+        await model.prepare(organization:"org",proposal:configurationProposal())
+        repository.afterConfirm={ repository.current="changed" }
+        await model.confirm(organization:"org");XCTAssertNil(model.receipt);XCTAssertNotNil(model.pending)
+    }
+    func testCorruptJournalBlocksFreshCommands() async throws {
+        let repository=ConfigurationTestRepository();let store=storage()
+        try FileManager.default.createDirectory(at:store,withIntermediateDirectories:true)
+        try Data("invalid".utf8).write(to:AdminFoundationConfigurationJournal(root:store).file(repository.current))
+        let model=AdminFoundationConfigurationViewModel(repository:repository,journalDirectory:store);model.restore(organization:"org")
+        XCTAssertTrue(model.blocked)
+        await model.prepare(organization:"org",proposal:configurationProposal());XCTAssertNil(model.preview)
+        await model.confirm(organization:"org");XCTAssertTrue(repository.keys.isEmpty)
+    }
+    func testNetworkUsesExplicitPostFrozenKeyAndNoScopeOverrides() async throws {
+        let expiry=ISO8601DateFormatter().string(from:Date().addingTimeInterval(3600))
+        let tokens=SessionTokens(accessToken:"token",accessTokenExpiresAt:expiry,refreshToken:"refresh",refreshTokenExpiresAt:expiry,sessionId:"session",userId:"actor",mustChangePassword:false)
+        let store=InMemoryAuthTokenStore(tokens:tokens);let org=InMemoryOrganizationSelectionStore(selectedOrganizationId:"org")
+        let repository=RemoteAdminFoundationConfigurationRepository(baseURL:URL(string:"https://nexo.example.invalid")!,tokenStore:store,organizationStore:org,protocolClasses:[FoundationControlURLProtocol.self])
+        let proposal=configurationProposal();let preview=configurationPreview(proposal);let key=UUID()
+        defer { FoundationControlURLProtocol.handler=nil }
+        FoundationControlURLProtocol.handler={ request in
+            XCTAssertEqual(request.httpMethod,"POST");XCTAssertEqual(request.value(forHTTPHeaderField:"X-Organization-Id"),"org")
+            XCTAssertNil(request.value(forHTTPHeaderField:"X-Branch-Id"));XCTAssertNil(request.url?.query)
+            if request.url?.path.hasSuffix("previews")==true {
+                XCTAssertNil(request.value(forHTTPHeaderField:"Idempotency-Key"))
+                return (200,try JSONEncoder().encode(preview),["Content-Type":"application/json","Cache-Control":"no-store"])
+            }
+            XCTAssertEqual(request.value(forHTTPHeaderField:"Idempotency-Key"),key.uuidString.lowercased())
+            return (200,try JSONEncoder().encode(configurationReceipt(preview,key:key)),["Content-Type":"application/json","Cache-Control":"no-store"])
+        }
+        let read=try await repository.preview(organizationId:"org",proposal:proposal)
+        let result=try await repository.confirm(organizationId:"org",preview:read,key:key)
+        XCTAssertTrue(result.configurationApplied)
+        FoundationControlURLProtocol.handler=nil
+    }
+}
+
+private func policyProposal(_ kind:AdminConfigurationKind)->AdminConfigurationProposal {
+    var result=configurationProposal();result.kind=kind;result.code="POLICY_TEST";result.values=kind.defaults
+    if kind == .retention { result.values["jurisdictionPack"]="EC" }
+    return result
+}
+@MainActor
+final class AdminFoundationPolicyTests:XCTestCase {
+    private let kinds:[AdminConfigurationKind]=[.workflow,.lifecycle,.calendar,.retention]
+    private func storage()->URL { FileManager.default.temporaryDirectory.appendingPathComponent("NexoD323Tests-"+UUID().uuidString,isDirectory:true) }
+    func testFourPolicyKindsRoundTripAndValidateCanonicalOwner() throws {
+        for kind in kinds {
+            let proposal=policyProposal(kind);try proposal.validate()
+            let preview=configurationPreview(proposal)
+            let decoded=try JSONDecoder().decode(AdminConfigurationPreview.self,from:JSONEncoder().encode(preview))
+            try decoded.validate(organization:"org",proposal:proposal)
+            XCTAssertEqual(decoded.candidate.owner,kind.owner);XCTAssertEqual(kind.routeGroup,"policies")
+            let key=UUID();try configurationReceipt(preview,key:key).validate(organization:"org",preview:preview,key:key)
+        }
+        XCTAssertEqual(AdminConfigurationKind.unit.routeGroup,"configuration")
+    }
+    func testWorkflowRejectsRemovedSeparationAndUnsupportedQuorum() {
+        var p=policyProposal(.workflow);p.values["separation"]="false";XCTAssertThrowsError(try p.validate())
+        p=policyProposal(.workflow);p.values["completionPolicy"]="QUORUM";XCTAssertThrowsError(try p.validate())
+    }
+    func testLifecycleRejectsForcedConsumptionAndWrongAggregate() {
+        var p=policyProposal(.lifecycle);p.values["transition"]="CONSUME";XCTAssertThrowsError(try p.validate())
+        p=policyProposal(.lifecycle);p.values["aggregateType"]="COMMITMENT";p.values["transition"]="EXPIRE";XCTAssertThrowsError(try p.validate())
+    }
+    func testCalendarRejectsUnknownZoneDuplicateDaysAndInvalidCutoff() {
+        for change in [("timeZoneId","Not/A_Zone"),("workingDays","1,1,2"),("cutOffTime","25:00")] {
+            var p=policyProposal(.calendar);p.values[change.0]=change.1;XCTAssertThrowsError(try p.validate())
+        }
+    }
+    func testRetentionRejectsPurgeHistoryLossAndTruncatedReplay() {
+        for change in [("purgeAllowed","true"),("immutableHistory","false"),("retentionDays","10")] {
+            var p=policyProposal(.retention);p.values[change.0]=change.1;XCTAssertThrowsError(try p.validate())
+        }
+    }
+    func testPolicyCancelSendsNoCommand() async {
+        let repository=ConfigurationTestRepository()
+        let model=AdminFoundationConfigurationViewModel(repository:repository,journalDirectory:storage())
+        await model.prepare(organization:"org",proposal:policyProposal(.calendar));XCTAssertNotNil(model.preview)
+        model.cancelPreview();XCTAssertNil(model.preview);XCTAssertTrue(repository.keys.isEmpty)
+    }
+    func testPolicyUncertainConfirmationRetainsFrozenKey() async throws {
+        let repository=ConfigurationTestRepository();let directory=storage()
+        let model=AdminFoundationConfigurationViewModel(repository:repository,journalDirectory:directory)
+        await model.prepare(organization:"org",proposal:policyProposal(.retention));repository.failure=true
+        await model.confirm(organization:"org");let key=try XCTUnwrap(repository.keys.first)
+        let restored=AdminFoundationConfigurationViewModel(repository:repository,journalDirectory:directory)
+        restored.restore(organization:"org");repository.failure=false;await restored.confirm(organization:"org")
+        XCTAssertEqual(repository.keys,[key,key]);XCTAssertNotNil(restored.receipt);XCTAssertNil(restored.pending)
+    }
+    func testFourPolicyKindsUsePolicyRoutesAndExplicitFrozenKeys() async throws {
+        let expiry=ISO8601DateFormatter().string(from:Date().addingTimeInterval(3600))
+        let tokens=SessionTokens(accessToken:"token",accessTokenExpiresAt:expiry,refreshToken:"refresh",refreshTokenExpiresAt:expiry,sessionId:"session",userId:"actor",mustChangePassword:false)
+        let store=InMemoryAuthTokenStore(tokens:tokens);let organization=InMemoryOrganizationSelectionStore(selectedOrganizationId:"org")
+        let repository=RemoteAdminFoundationConfigurationRepository(baseURL:URL(string:"https://nexo.example.invalid")!,tokenStore:store,organizationStore:organization,protocolClasses:[FoundationControlURLProtocol.self])
+        defer { FoundationControlURLProtocol.handler=nil }
+        for kind in kinds {
+            let proposal=policyProposal(kind);let expected=configurationPreview(proposal);let key=UUID()
+            FoundationControlURLProtocol.handler={ request in
+                XCTAssertEqual(request.httpMethod,"POST");XCTAssertNil(request.url?.query)
+                XCTAssertEqual(request.value(forHTTPHeaderField:"X-Organization-Id"),"org")
+                XCTAssertNil(request.value(forHTTPHeaderField:"X-Branch-Id"))
+                if request.url?.path=="/api/v1/admin/foundations/policies/previews" {
+                    XCTAssertNil(request.value(forHTTPHeaderField:"Idempotency-Key"))
+                    return (200,try JSONEncoder().encode(expected),["Content-Type":"application/json","Cache-Control":"no-store"])
+                }
+                XCTAssertEqual(request.url?.path,"/api/v1/admin/foundations/policies/confirmations")
+                XCTAssertEqual(request.value(forHTTPHeaderField:"Idempotency-Key"),key.uuidString.lowercased())
+                return (200,try JSONEncoder().encode(configurationReceipt(expected,key:key)),["Content-Type":"application/json","Cache-Control":"no-store"])
+            }
+            let preview=try await repository.preview(organizationId:"org",proposal:proposal)
+            let receipt=try await repository.confirm(organizationId:"org",preview:preview,key:key)
+            XCTAssertEqual(receipt.kind,kind)
+        }
+    }
+}

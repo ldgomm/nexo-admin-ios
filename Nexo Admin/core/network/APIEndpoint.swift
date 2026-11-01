@@ -18,6 +18,7 @@ struct APIEndpoint: Sendable {
     var idempotencyKey: String?
     var catalogRevision: String?
     var correlationId: String?
+    var bodylessCommandContext: APICommandContext? = nil
     
     init(
         path: String,
