@@ -351,3 +351,94 @@ final class AdminFoundationPolicyTests:XCTestCase {
         }
     }
 }
+
+private func capabilityProposal(_ kind:AdminConfigurationKind = .capabilityState)->AdminConfigurationProposal {
+    var p=configurationProposal();p.kind=kind;p.code="test.capability";p.validUntil="";p.values=kind.defaults
+    if kind == .capabilityDependency { p.values["requiredCapabilityCode"]="test.required" }
+    return p
+}
+private func capabilityPreview(_ p:AdminConfigurationProposal,organization:String="org")->AdminConfigurationPreview {
+    var candidate=configurationPreview(p,organization:organization).candidate
+    candidate.control=AdminCapabilityCandidateControl(capabilityId:UUID(),currentStatus:"DRAFT",requestedStatus:p.values["requestedStatus"],requiredCapabilityId:p.kind == .capabilityDependency ? UUID() : nil,graphHash:String(repeating:"b",count:64))
+    return AdminConfigurationPreview(schemaVersion:1,organizationId:organization,previewId:UUID(),previewHash:String(repeating:"a",count:64),expiresAt:ISO8601DateFormatter().string(from:Date().addingTimeInterval(300)),candidate:candidate,configurationApplied:false)
+}
+private func capabilityReceipt(_ p:AdminConfigurationPreview,key:UUID)->AdminConfigurationReceipt {
+    var receipt=configurationReceipt(p,key:key);receipt.capabilityId=p.candidate.control?.capabilityId
+    receipt.resultingStatus=p.candidate.kind == .capabilityState ? p.candidate.control?.requestedStatus : p.candidate.control?.currentStatus
+    return receipt
+}
+@MainActor
+private final class CapabilityTestRepository:AdminFoundationConfigurationRepository {
+    var current="org|actor|session";var keys:[UUID]=[];var failure=false;var afterPreview:(()->Void)?
+    func context(organizationId:String)throws->String { current }
+    func preview(organizationId:String,proposal:AdminConfigurationProposal)async throws->AdminConfigurationPreview {
+        afterPreview?();return capabilityPreview(proposal,organization:organizationId)
+    }
+    func confirm(organizationId:String,preview:AdminConfigurationPreview,key:UUID)async throws->AdminConfigurationReceipt {
+        keys.append(key);if failure { throw AdminFoundationControlError.unavailable };return capabilityReceipt(preview,key:key)
+    }
+}
+@MainActor
+final class AdminFoundationCapabilityTests:XCTestCase {
+    private func storage()->URL { FileManager.default.temporaryDirectory.appendingPathComponent("NexoD324Tests-"+UUID().uuidString,isDirectory:true) }
+    func testBothKindsRoundTripBindOwnerGraphAndReceipt() throws {
+        for kind in [AdminConfigurationKind.capabilityState,.capabilityDependency] {
+            let p=capabilityProposal(kind);try p.validate();let preview=capabilityPreview(p)
+            let decoded=try JSONDecoder().decode(AdminConfigurationPreview.self,from:JSONEncoder().encode(preview))
+            try decoded.validate(organization:"org",proposal:p);XCTAssertEqual(kind.owner,"platform.capability_graph")
+            let key=UUID();try capabilityReceipt(decoded,key:key).validate(organization:"org",preview:decoded,key:key)
+        }
+    }
+    func testUnsupportedStatesAndSelfDependencyAreRejected() {
+        var p=capabilityProposal();p.values["requestedStatus"]="SUPERSEDED";XCTAssertThrowsError(try p.validate())
+        p=capabilityProposal(.capabilityDependency);p.values["requiredCapabilityCode"]=p.code;XCTAssertThrowsError(try p.validate())
+        p=capabilityProposal();p.validUntil=p.validFrom;XCTAssertThrowsError(try p.validate())
+    }
+    func testMissingAndMalformedGraphControlAreRejected() {
+        let p=capabilityProposal();XCTAssertThrowsError(try configurationPreview(p).validate(organization:"org",proposal:p))
+        var candidate=capabilityPreview(p).candidate
+        candidate.control=AdminCapabilityCandidateControl(capabilityId:UUID(),currentStatus:"DRAFT",requestedStatus:"READY",requiredCapabilityId:nil,graphHash:"invalid")
+        XCTAssertThrowsError(try candidate.validate(proposal:p))
+    }
+    func testReceiptCannotClaimAnotherCapabilityOrState() {
+        let preview=capabilityPreview(capabilityProposal());let key=UUID()
+        var receipt=capabilityReceipt(preview,key:key);receipt.capabilityId=UUID();XCTAssertThrowsError(try receipt.validate(organization:"org",preview:preview,key:key))
+        receipt=capabilityReceipt(preview,key:key);receipt.resultingStatus="ACTIVE";XCTAssertThrowsError(try receipt.validate(organization:"org",preview:preview,key:key))
+    }
+    func testCancelSendsNoCapabilityCommand() async {
+        let repository=CapabilityTestRepository();let model=AdminFoundationConfigurationViewModel(repository:repository,journalDirectory:storage())
+        await model.prepare(organization:"org",proposal:capabilityProposal());XCTAssertNotNil(model.preview)
+        model.cancelPreview();XCTAssertNil(model.preview);XCTAssertTrue(repository.keys.isEmpty)
+    }
+    func testUncertainCapabilityCommandRetainsFrozenKey() async throws {
+        let repository=CapabilityTestRepository();let directory=storage();let model=AdminFoundationConfigurationViewModel(repository:repository,journalDirectory:directory)
+        await model.prepare(organization:"org",proposal:capabilityProposal());repository.failure=true;await model.confirm(organization:"org")
+        let key=try XCTUnwrap(repository.keys.first);let restored=AdminFoundationConfigurationViewModel(repository:repository,journalDirectory:directory)
+        restored.restore(organization:"org");repository.failure=false;await restored.confirm(organization:"org")
+        XCTAssertEqual(repository.keys,[key,key]);XCTAssertNotNil(restored.receipt)
+    }
+    func testChangedContextCannotPublishCapabilityPreview() async {
+        let repository=CapabilityTestRepository();let model=AdminFoundationConfigurationViewModel(repository:repository,journalDirectory:storage())
+        repository.afterPreview={repository.current="changed"};await model.prepare(organization:"org",proposal:capabilityProposal());XCTAssertNil(model.preview)
+    }
+    func testCapabilityRoutesPreserveExplicitConfirmationKey() async throws {
+        let expiry=ISO8601DateFormatter().string(from:Date().addingTimeInterval(3600))
+        let tokens=SessionTokens(accessToken:"token",accessTokenExpiresAt:expiry,refreshToken:"refresh",refreshTokenExpiresAt:expiry,sessionId:"session",userId:"actor",mustChangePassword:false)
+        let repository=RemoteAdminFoundationConfigurationRepository(baseURL:URL(string:"https://nexo.example.invalid")!,tokenStore:InMemoryAuthTokenStore(tokens:tokens),organizationStore:InMemoryOrganizationSelectionStore(selectedOrganizationId:"org"),protocolClasses:[FoundationControlURLProtocol.self])
+        defer { FoundationControlURLProtocol.handler=nil }
+        for kind in [AdminConfigurationKind.capabilityState,.capabilityDependency] {
+            let proposal=capabilityProposal(kind);let expected=capabilityPreview(proposal);let key=UUID()
+            FoundationControlURLProtocol.handler={ request in
+                XCTAssertEqual(request.httpMethod,"POST");XCTAssertNil(request.url?.query)
+                if request.url?.path=="/api/v1/admin/foundations/capabilities/previews" {
+                    XCTAssertNil(request.value(forHTTPHeaderField:"Idempotency-Key"));return (200,try JSONEncoder().encode(expected),["Content-Type":"application/json","Cache-Control":"no-store"])
+                }
+                XCTAssertEqual(request.url?.path,"/api/v1/admin/foundations/capabilities/confirmations")
+                XCTAssertEqual(request.value(forHTTPHeaderField:"Idempotency-Key"),key.uuidString.lowercased())
+                return (200,try JSONEncoder().encode(capabilityReceipt(expected,key:key)),["Content-Type":"application/json","Cache-Control":"no-store"])
+            }
+            let preview=try await repository.preview(organizationId:"org",proposal:proposal)
+            let receipt=try await repository.confirm(organizationId:"org",preview:preview,key:key);XCTAssertEqual(receipt.kind,kind)
+        }
+    }
+}
