@@ -881,3 +881,129 @@ final class AdminFoundationArchiveTests:XCTestCase {
         }
     }
 }
+
+private let evidenceSource=UUID(uuidString:"10000000-0000-0000-0000-000000000011")!
+private let evidenceNote=UUID(uuidString:"10000000-0000-0000-0000-000000000012")!
+private let evidenceRef=UUID(uuidString:"10000000-0000-0000-0000-000000000013")!
+private func evidenceProposal(_ kind:AdminConfigurationKind = .evidencePolicy)->AdminConfigurationProposal {
+    var p=configurationProposal();p.kind=kind;p.values=kind.defaults
+    p.code=kind == .evidencePolicy ? "ADMIN_CONFIGURATION" : (kind == .evidenceNoteEdit ? evidenceNote : evidenceSource).uuidString.lowercased()
+    if kind.evidenceImmediate { p.validUntil="" }
+    if kind == .evidenceNoteAdd || kind == .evidenceNoteEdit { p.values["body"]="Revisión con Ñ, acentos y MAYÚSCULAS." }
+    if kind == .evidenceNoteEdit { p.values["sourceId"]=evidenceSource.uuidString.lowercased() }
+    if kind == .evidenceAttachment { p.values["evidenceRefId"]=evidenceRef.uuidString.lowercased() }
+    return p
+}
+private func evidencePreview(_ p:AdminConfigurationProposal,organization:String="org")->AdminConfigurationPreview {
+    var candidate=configurationPreview(p,organization:organization).candidate
+    let policy=p.kind == .evidencePolicy
+    candidate.evidence=AdminEvidenceCandidateControl(sourceId:policy ? nil : evidenceSource,sourceVersion:policy ? nil : 1,threadId:policy ? nil : UUID(),policyId:policy ? nil : UUID(),policyVersion:policy ? nil : 2,commentId:p.kind == .evidenceNoteEdit ? evidenceNote : nil,evidenceRefId:p.kind == .evidenceAttachment ? evidenceRef : nil,contentHash:policy ? nil : p.kind == .evidenceAttachment ? String(repeating:"b",count:64) : SHA256.hash(data:Data(p.values["body"]!.utf8)).map { String(format:"%02x",$0) }.joined(),resultVersion:policy ? p.expectedVersion+1 : p.kind == .evidenceNoteEdit ? 2 : 1,historyPreserved:true,sourceHash:String(repeating:"c",count:64))
+    return AdminConfigurationPreview(schemaVersion:1,organizationId:organization,previewId:UUID(),previewHash:String(repeating:"a",count:64),expiresAt:ISO8601DateFormatter().string(from:Date().addingTimeInterval(300)),candidate:candidate,configurationApplied:false)
+}
+private func evidenceReceipt(_ preview:AdminConfigurationPreview,key:UUID)->AdminConfigurationReceipt {
+    let base=configurationReceipt(preview,key:key),kind=preview.candidate.kind
+    let target=kind == .evidenceNoteEdit ? evidenceNote : base.targetId!
+    var result=AdminConfigurationReceipt(schemaVersion:1,organizationId:preview.organizationId,previewId:preview.previewId,previewHash:preview.previewHash,commandId:base.commandId,requestKey:key,auditId:base.auditId,snapshotId:base.snapshotId,targetId:target,targetReference:target.uuidString.lowercased(),kind:kind,code:preview.candidate.code,version:preview.candidate.version,configurationApplied:true)
+    result.evidenceControl=preview.candidate.evidence;return result
+}
+@MainActor
+private final class EvidenceTestRepository:AdminFoundationConfigurationRepository {
+    var current="org|actor|session";var keys:[UUID]=[];var failure=false;var denied=false;var afterPreview:(()->Void)?
+    func context(organizationId:String)throws->String { current }
+    func preview(organizationId:String,proposal:AdminConfigurationProposal)async throws->AdminConfigurationPreview {
+        if denied { throw AdminFoundationControlError.rejected(403) };afterPreview?();return evidencePreview(proposal,organization:organizationId)
+    }
+    func confirm(organizationId:String,preview:AdminConfigurationPreview,key:UUID)async throws->AdminConfigurationReceipt {
+        keys.append(key);if failure { throw AdminFoundationControlError.unavailable };return evidenceReceipt(preview,key:key)
+    }
+}
+@MainActor
+final class AdminFoundationEvidenceTests:XCTestCase {
+    let kinds:[AdminConfigurationKind]=[.evidencePolicy,.evidenceNoteAdd,.evidenceNoteEdit,.evidenceAttachment]
+    private func storage()->URL { FileManager.default.temporaryDirectory.appendingPathComponent("NexoD329-"+UUID().uuidString,isDirectory:true) }
+    private func tokens()->SessionTokens {
+        let expiry=ISO8601DateFormatter().string(from:Date().addingTimeInterval(3600))
+        return SessionTokens(accessToken:"token",accessTokenExpiresAt:expiry,refreshToken:"refresh",refreshTokenExpiresAt:expiry,sessionId:"session",userId:"actor",mustChangePassword:false)
+    }
+    func testAllFourCommandsBindSourcePolicyAndReceipt() throws {
+        for kind in kinds {
+            let p=evidenceProposal(kind);try p.validate();let preview=evidencePreview(p)
+            let decoded=try JSONDecoder().decode(AdminConfigurationPreview.self,from:JSONEncoder().encode(preview))
+            try decoded.validate(organization:"org",proposal:p);let key=UUID();try evidenceReceipt(decoded,key:key).validate(organization:"org",preview:decoded,key:key)
+            XCTAssertEqual(kind.routeGroup,"evidence");XCTAssertEqual(kind.owner,"foundation.evidence")
+        }
+    }
+    func testPolicyBoundsAndExactFieldsRejectUnsafeOptions() {
+        for changes in [["maxNoteCharacters":"2001"],["maxAttachmentBytes":"104857601"],["allowNotes":"1"],["allowedMediaTypes":"text/plain,text/plain"],["allowedMediaTypes":"text/plain,application/pdf"],["allowedMediaTypes":"application/x-executable"],["deleteHistory":"true"]] {
+            var p=evidenceProposal();p.values.merge(changes) { _,n in n };XCTAssertThrowsError(try p.validate())
+        }
+        var p=evidenceProposal();p.code="OTHER_OWNER";XCTAssertThrowsError(try p.validate())
+    }
+    func testNotesPreserveCaseUTF8AndAllowMoreThanLegacy160Characters() throws {
+        var p=evidenceProposal(.evidenceNoteAdd);p.values["body"]=String(repeating:"Ñá ABC ",count:90)
+        try p.validate();let preview=evidencePreview(p);try preview.validate(organization:"org",proposal:p)
+        let roundtrip=try JSONDecoder().decode(AdminConfigurationProposal.self,from:JSONEncoder().encode(p))
+        XCTAssertEqual(roundtrip.values["body"],p.values["body"])
+        p.values["body"]=String(repeating:"x",count:2001);XCTAssertThrowsError(try p.validate())
+    }
+    func testSecretMaterialBlankNotesAndInvalidIdentifiersAreRejected() {
+        for text in ["  ","Bearer "+String(repeating:"a",count:20),"-----BEGIN PRIVATE KEY-----"] {
+            var p=evidenceProposal(.evidenceNoteAdd);p.values["body"]=text;XCTAssertThrowsError(try p.validate())
+        }
+        var p=evidenceProposal(.evidenceAttachment);p.values["evidenceRefId"]="https://untrusted.invalid";XCTAssertThrowsError(try p.validate())
+        p=evidenceProposal(.evidenceNoteEdit);p.values["commentVersion"]="0";XCTAssertThrowsError(try p.validate())
+    }
+    func testMissingControlAndContentHashTamperingAreRejected() {
+        let p=evidenceProposal(.evidenceNoteAdd),preview=evidencePreview(p)
+        XCTAssertThrowsError(try configurationPreview(p).validate(organization:"org",proposal:p))
+        var changed=preview.candidate.evidence!;changed.contentHash=String(repeating:"0",count:64)
+        XCTAssertThrowsError(try changed.validate(proposal:p));changed=preview.candidate.evidence!;changed.sourceId=UUID()
+        XCTAssertThrowsError(try changed.validate(proposal:p));changed=preview.candidate.evidence!;changed.historyPreserved=false
+        XCTAssertThrowsError(try changed.validate(proposal:p))
+    }
+    func testReceiptCannotChangeHistorySourcePolicyOrReference() {
+        for kind in kinds {
+            let p=evidencePreview(evidenceProposal(kind)),key=UUID();var receipt=evidenceReceipt(p,key:key)
+            receipt.evidenceControl?.sourceHash=String(repeating:"0",count:64);XCTAssertThrowsError(try receipt.validate(organization:"org",preview:p,key:key))
+            receipt=evidenceReceipt(p,key:key);receipt.evidenceControl=nil;XCTAssertThrowsError(try receipt.validate(organization:"org",preview:p,key:key))
+        }
+    }
+    func testCancelNeverSubmitsEvidenceMutation() async {
+        let repo=EvidenceTestRepository(),dir=storage();defer { try? FileManager.default.removeItem(at:dir) }
+        let model=AdminFoundationConfigurationViewModel(repository:repo,journalDirectory:dir)
+        await model.prepare(organization:"org",proposal:evidenceProposal(.evidenceNoteAdd));XCTAssertNotNil(model.preview)
+        model.cancelPreview();XCTAssertNil(model.preview);XCTAssertTrue(repo.keys.isEmpty)
+    }
+    func testUncertainConfirmationKeepsExactKeyAfterReload() async throws {
+        let repo=EvidenceTestRepository(),dir=storage();defer { try? FileManager.default.removeItem(at:dir) }
+        let model=AdminFoundationConfigurationViewModel(repository:repo,journalDirectory:dir)
+        await model.prepare(organization:"org",proposal:evidenceProposal(.evidenceAttachment));repo.failure=true;await model.confirm(organization:"org")
+        let key=try XCTUnwrap(repo.keys.first),restored=AdminFoundationConfigurationViewModel(repository:repo,journalDirectory:dir)
+        restored.restore(organization:"org");repo.failure=false;await restored.confirm(organization:"org")
+        XCTAssertEqual(repo.keys,[key,key]);XCTAssertTrue(restored.receipt?.evidenceControl?.historyPreserved==true)
+    }
+    func testSessionChangeAndDenialDoNotPublishStalePreview() async {
+        let repo=EvidenceTestRepository(),dir=storage();defer { try? FileManager.default.removeItem(at:dir) }
+        let model=AdminFoundationConfigurationViewModel(repository:repo,journalDirectory:dir)
+        repo.afterPreview={repo.current="other-session"};await model.prepare(organization:"org",proposal:evidenceProposal());XCTAssertNil(model.preview)
+        repo.afterPreview=nil;repo.denied=true;await model.prepare(organization:"org",proposal:evidenceProposal());XCTAssertNil(model.preview)
+    }
+    func testRemoteRoutesAllKindsAndRequiresExplicitConfirmationKey() async throws {
+        let repo=RemoteAdminFoundationConfigurationRepository(baseURL:URL(string:"https://nexo.example.invalid")!,tokenStore:InMemoryAuthTokenStore(tokens:tokens()),organizationStore:InMemoryOrganizationSelectionStore(selectedOrganizationId:"org"),protocolClasses:[FoundationControlURLProtocol.self])
+        defer { FoundationControlURLProtocol.handler=nil }
+        for kind in kinds {
+            let p=evidenceProposal(kind),expected=evidencePreview(p),key=UUID()
+            FoundationControlURLProtocol.handler={ request in
+                XCTAssertEqual(request.httpMethod,"POST");XCTAssertNil(request.url?.query)
+                if request.url?.path=="/api/v1/admin/foundations/evidence/previews" {
+                    XCTAssertNil(request.value(forHTTPHeaderField:"Idempotency-Key"));return (200,try JSONEncoder().encode(expected),["Content-Type":"application/json","Cache-Control":"no-store"])
+                }
+                XCTAssertEqual(request.url?.path,"/api/v1/admin/foundations/evidence/confirmations")
+                XCTAssertEqual(request.value(forHTTPHeaderField:"Idempotency-Key"),key.uuidString.lowercased())
+                return (200,try JSONEncoder().encode(evidenceReceipt(expected,key:key)),["Content-Type":"application/json","Cache-Control":"no-store"])
+            }
+            let actual=try await repo.preview(organizationId:"org",proposal:p);XCTAssertEqual(actual,expected)
+            let receipt=try await repo.confirm(organizationId:"org",preview:actual,key:key);XCTAssertEqual(receipt.evidenceControl,actual.candidate.evidence)
+        }
+    }
+}

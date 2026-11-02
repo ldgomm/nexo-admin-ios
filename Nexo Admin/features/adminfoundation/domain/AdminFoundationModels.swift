@@ -306,6 +306,10 @@ enum AdminConfigurationKind: String, Codable, CaseIterable, Identifiable, Sendab
     case workflowApprover = "WORKFLOW_APPROVER", workflowApproverRevoke = "WORKFLOW_APPROVER_REVOKE"
     case workflowDelegate = "WORKFLOW_DELEGATE", workflowDelegateRevoke = "WORKFLOW_DELEGATE_REVOKE", workflowEscalate = "WORKFLOW_ESCALATE"
     case archivePolicy="ARCHIVE_POLICY",configurationArchive="CONFIGURATION_ARCHIVE",legalHoldPlace="LEGAL_HOLD_PLACE",legalHoldRelease="LEGAL_HOLD_RELEASE",archiveRestore="ARCHIVE_RESTORE"
+    case evidencePolicy="EVIDENCE_POLICY",evidenceNoteAdd="EVIDENCE_NOTE_ADD",evidenceNoteEdit="EVIDENCE_NOTE_EDIT",evidenceAttachment="EVIDENCE_ATTACHMENT"
+    var isEvidence:Bool { [.evidencePolicy,.evidenceNoteAdd,.evidenceNoteEdit,.evidenceAttachment].contains(self) }
+    var evidenceImmediate:Bool { isEvidence && self != .evidencePolicy }
+    var evidenceCodeLabel:String { self == .evidencePolicy ? "Código: ADMIN_CONFIGURATION" : self == .evidenceNoteEdit ? "Identificador de la nota" : "Identificador de la versión de configuración" }
     var isArchive:Bool { [.archivePolicy,.configurationArchive,.legalHoldPlace,.legalHoldRelease,.archiveRestore].contains(self) }
     var archiveImmediate:Bool { isArchive && self != .archivePolicy }
     var archiveCodeLabel:String { self == .archivePolicy ? "Código de la política de archivo" : self == .configurationArchive ? "Identificador de la versión guardada" : self == .legalHoldRelease ? "Identificador de la retención legal" : "Identificador del archivo sellado" }
@@ -314,11 +318,15 @@ enum AdminConfigurationKind: String, Codable, CaseIterable, Identifiable, Sendab
     var workflowCodeLabel:String { switch self { case .workflowApprover:return "Identificador de la política de aprobación";case .workflowDelegateRevoke:return "Identificador de la delegación";case .workflowEscalate:return "Identificador de la escalación pendiente";default:return "Identificador de la concesión de aprobación" } }
     var isRecovery:Bool { self == .jobRetry || self == .eventReplay }
     var isCapability:Bool { self == .capabilityState || self == .capabilityDependency }
-    var routeGroup:String { switch self { case .archivePolicy,.configurationArchive,.legalHoldPlace,.legalHoldRelease,.archiveRestore:return "archives"; case .workflowApprover,.workflowApproverRevoke,.workflowDelegate,.workflowDelegateRevoke,.workflowEscalate:return "workflows"; case .jobRetry,.eventReplay:return "recoveries"; case .capabilityState,.capabilityDependency:return "capabilities";case .workflow,.lifecycle,.calendar,.retention: return "policies";default:return "configuration" } }
+    var routeGroup:String { switch self { case .evidencePolicy,.evidenceNoteAdd,.evidenceNoteEdit,.evidenceAttachment:return "evidence"; case .archivePolicy,.configurationArchive,.legalHoldPlace,.legalHoldRelease,.archiveRestore:return "archives"; case .workflowApprover,.workflowApproverRevoke,.workflowDelegate,.workflowDelegateRevoke,.workflowEscalate:return "workflows"; case .jobRetry,.eventReplay:return "recoveries"; case .capabilityState,.capabilityDependency:return "capabilities";case .workflow,.lifecycle,.calendar,.retention: return "policies";default:return "configuration" } }
     var id: String { rawValue }
-    var title: String { switch self { case .archivePolicy:return "Política de archivo";case .configurationArchive:return "Archivar una copia de configuración";case .legalHoldPlace:return "Establecer retención legal";case .legalHoldRelease:return "Liberar retención legal";case .archiveRestore:return "Recuperar copia archivada"; case .workflowApprover:return "Asignar aprobador";case .workflowApproverRevoke:return "Revocar aprobador";case .workflowDelegate:return "Delegar aprobación";case .workflowDelegateRevoke:return "Revocar delegación";case .workflowEscalate:return "Escalar aprobación pendiente"; case .jobRetry:return "Reintentar una tarea";case .eventReplay:return "Preparar replay de eventos"; case .unit: return "Unidad"; case .conversion: return "Conversión"; case .sequence: return "Numeración operativa"; case .field: return "Campo personalizado";case .workflow:return "Política de aprobación";case .lifecycle:return "Política de estados";case .calendar:return "Calendario laboral";case .retention:return "Política de conservación";case .capabilityState:return "Estado de una capacidad";case .capabilityDependency:return "Dependencia de una capacidad" } }
-    var owner: String { switch self { case .archivePolicy,.configurationArchive,.legalHoldPlace,.legalHoldRelease,.archiveRestore:return "foundation.retention"; case .workflowApprover,.workflowApproverRevoke,.workflowDelegate,.workflowDelegateRevoke,.workflowEscalate:return "foundation.workflow"; case .jobRetry:return "foundation.scheduler";case .eventReplay:return "integration"; case .unit, .conversion: return "foundation.quantity"; case .sequence: return "integration"; case .field: return "foundation.custom_fields";case .workflow:return "foundation.workflow";case .lifecycle:return "foundation.lifecycle";case .calendar:return "foundation.scheduler";case .retention:return "foundation.retention";case .capabilityState,.capabilityDependency:return "platform.capability_graph" } }
+    var title: String { switch self { case .evidencePolicy:return "Política de notas y evidencia";case .evidenceNoteAdd:return "Añadir nota de revisión";case .evidenceNoteEdit:return "Corregir nota conservando historial";case .evidenceAttachment:return "Vincular evidencia validada"; case .archivePolicy:return "Política de archivo";case .configurationArchive:return "Archivar una copia de configuración";case .legalHoldPlace:return "Establecer retención legal";case .legalHoldRelease:return "Liberar retención legal";case .archiveRestore:return "Recuperar copia archivada"; case .workflowApprover:return "Asignar aprobador";case .workflowApproverRevoke:return "Revocar aprobador";case .workflowDelegate:return "Delegar aprobación";case .workflowDelegateRevoke:return "Revocar delegación";case .workflowEscalate:return "Escalar aprobación pendiente"; case .jobRetry:return "Reintentar una tarea";case .eventReplay:return "Preparar replay de eventos"; case .unit: return "Unidad"; case .conversion: return "Conversión"; case .sequence: return "Numeración operativa"; case .field: return "Campo personalizado";case .workflow:return "Política de aprobación";case .lifecycle:return "Política de estados";case .calendar:return "Calendario laboral";case .retention:return "Política de conservación";case .capabilityState:return "Estado de una capacidad";case .capabilityDependency:return "Dependencia de una capacidad" } }
+    var owner: String { switch self { case .evidencePolicy,.evidenceNoteAdd,.evidenceNoteEdit,.evidenceAttachment:return "foundation.evidence"; case .archivePolicy,.configurationArchive,.legalHoldPlace,.legalHoldRelease,.archiveRestore:return "foundation.retention"; case .workflowApprover,.workflowApproverRevoke,.workflowDelegate,.workflowDelegateRevoke,.workflowEscalate:return "foundation.workflow"; case .jobRetry:return "foundation.scheduler";case .eventReplay:return "integration"; case .unit, .conversion: return "foundation.quantity"; case .sequence: return "integration"; case .field: return "foundation.custom_fields";case .workflow:return "foundation.workflow";case .lifecycle:return "foundation.lifecycle";case .calendar:return "foundation.scheduler";case .retention:return "foundation.retention";case .capabilityState,.capabilityDependency:return "platform.capability_graph" } }
     var defaults: [String:String] { switch self {
+        case .evidencePolicy:return ["allowNotes":"true","allowAttachments":"true","maxNoteCharacters":"2000","maxAttachmentBytes":"1048576","allowedMediaTypes":"application/pdf,text/plain"]
+        case .evidenceNoteAdd:return ["body":"","sourceVersion":"1"]
+        case .evidenceNoteEdit:return ["body":"","commentVersion":"1","sourceId":""]
+        case .evidenceAttachment:return ["evidenceRefId":"","sourceVersion":"1"]
         case .archivePolicy:return ["retentionPolicyId":"","archiveAfterDays":"0","restoreSlaHours":"24"]
         case .configurationArchive:return ["archivePolicyId":""]
         case .legalHoldPlace,.legalHoldRelease,.archiveRestore:return [:]
@@ -347,11 +355,11 @@ struct AdminConfigurationProposal: Codable, Equatable, Sendable {
     var validUntil: String
     var values: [String:String]
     func validate() throws {
-        guard code.range(of:(kind == .jobRetry || kind.isWorkflowControl || kind.archiveImmediate) ? "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" : kind == .eventReplay ? "^[a-z][a-z0-9_.:-]{2,191}$" : kind.isCapability ? "^[A-Za-z][A-Za-z0-9_.-]{0,79}$" : "^[A-Z][A-Z0-9_]{0,31}$", options:.regularExpression) != nil,
+        guard code.range(of:(kind == .jobRetry || kind.isWorkflowControl || kind.archiveImmediate || kind.evidenceImmediate) ? "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" : kind == .eventReplay ? "^[a-z][a-z0-9_.:-]{2,191}$" : kind.isCapability ? "^[A-Za-z][A-Za-z0-9_.-]{0,79}$" : "^[A-Z][A-Z0-9_]{0,31}$", options:.regularExpression) != nil,
               (0...999999999).contains(expectedVersion), (8...500).contains(reason.trimmingCharacters(in:.whitespacesAndNewlines).count),
-              Set(values.keys) == Set(kind.defaults.keys), values.values.allSatisfy({ !$0.isEmpty && $0.count <= 160 }),
+              Set(values.keys) == Set(kind.defaults.keys), values.values.allSatisfy({ !$0.isEmpty && $0.count <= (kind.isEvidence ? 2000 : 160) }),
               Self.date(validFrom) != nil,
-              ((kind == .sequence || kind.isCapability || kind.isRecovery || kind.workflowImmediate || kind.archiveImmediate) ? validUntil.isEmpty : (Self.date(validUntil).map { $0 > Self.date(validFrom)! } ?? false))
+              ((kind == .sequence || kind.isCapability || kind.isRecovery || kind.workflowImmediate || kind.archiveImmediate || kind.evidenceImmediate) ? validUntil.isEmpty : (Self.date(validUntil).map { $0 > Self.date(validFrom)! } ?? false))
         else { throw AdminFoundationControlError.invalidResponse }
         if kind == .conversion { guard code == (values["fromCode"] ?? "") + "_TO_" + (values["toCode"] ?? "") else { throw AdminFoundationControlError.invalidResponse } }
         try validatePolicyValues()
@@ -359,6 +367,24 @@ struct AdminConfigurationProposal: Codable, Equatable, Sendable {
     private func validatePolicyValues() throws {
         let domains=["commerce","procurement","inventory","finance","hr","production","logistics"]
         switch kind {
+        case .evidencePolicy:
+            let media=(values["allowedMediaTypes"] ?? "").components(separatedBy:",")
+            let allowed=Set(["application/json","application/pdf","application/xml","image/jpeg","image/png","text/csv","text/plain","text/xml"])
+            guard code=="ADMIN_CONFIGURATION",["true","false"].contains(values["allowNotes"] ?? ""),["true","false"].contains(values["allowAttachments"] ?? ""),
+                let count=Int(values["maxNoteCharacters"] ?? ""),(1...2000).contains(count),String(count)==values["maxNoteCharacters"],
+                let bytes=Int(values["maxAttachmentBytes"] ?? ""),(1...104857600).contains(bytes),String(bytes)==values["maxAttachmentBytes"],
+                (1...8).contains(media.count),media==Array(Set(media)).sorted(),Set(media).isSubset(of:allowed) else { throw AdminFoundationControlError.invalidResponse }
+        case .evidenceNoteAdd,.evidenceNoteEdit,.evidenceAttachment:
+            let key=kind == .evidenceNoteEdit ? "commentVersion" : "sourceVersion"
+            guard let version=Int(values[key] ?? ""),(1...999999999).contains(version),String(version)==values[key] else { throw AdminFoundationControlError.invalidResponse }
+            if kind == .evidenceNoteEdit || kind == .evidenceAttachment {
+                let idKey=kind == .evidenceNoteEdit ? "sourceId" : "evidenceRefId"
+                guard (values[idKey] ?? "").range(of:"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",options:.regularExpression) != nil else { throw AdminFoundationControlError.invalidResponse }
+            }
+            if kind != .evidenceAttachment {
+                guard let body=values["body"],!body.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+                    body.range(of:"(-----BEGIN[\\s].*PRIVATE KEY|Bearer[\\s]+[A-Za-z0-9._-]{16,}|gh[pousr]_[A-Za-z0-9]{30,}|AKIA[A-Z0-9]{16})",options:[.regularExpression,.caseInsensitive])==nil else { throw AdminFoundationControlError.invalidResponse }
+            }
         case .archivePolicy:
             guard UUID(uuidString:values["retentionPolicyId"] ?? "") != nil,
                 let days=Int(values["archiveAfterDays"] ?? ""),(0...999999).contains(days),String(days)==values["archiveAfterDays"],
@@ -529,6 +555,41 @@ struct AdminArchiveExport:Codable,Equatable,Sendable {
     }
 }
 
+struct AdminEvidenceCandidateControl:Codable,Equatable,Sendable {
+    var sourceId:UUID?
+    var sourceVersion:Int?
+    var threadId:UUID?
+    var policyId:UUID?
+    var policyVersion:Int?
+    var commentId:UUID?
+    var evidenceRefId:UUID?
+    var contentHash:String?
+    var resultVersion:Int
+    var historyPreserved:Bool
+    var sourceHash:String
+    func validate(proposal:AdminConfigurationProposal) throws {
+        guard historyPreserved,resultVersion>0,sourceHash.range(of:"^[0-9a-f]{64}$",options:.regularExpression) != nil else { throw AdminFoundationControlError.invalidResponse }
+        if proposal.kind == .evidencePolicy {
+            guard sourceId==nil,sourceVersion==nil,threadId==nil,policyId==nil,policyVersion==nil,commentId==nil,evidenceRefId==nil,contentHash==nil,
+                resultVersion==proposal.expectedVersion+1 else { throw AdminFoundationControlError.invalidResponse }
+        } else {
+            guard sourceId != nil,(sourceVersion ?? 0)>0,threadId != nil,policyId != nil,(policyVersion ?? 0)>0,
+                contentHash?.range(of:"^[0-9a-f]{64}$",options:.regularExpression) != nil else { throw AdminFoundationControlError.invalidResponse }
+            if proposal.kind == .evidenceNoteEdit {
+                guard commentId==UUID(uuidString:proposal.code),sourceId==UUID(uuidString:proposal.values["sourceId"] ?? ""),
+                    resultVersion==(Int(proposal.values["commentVersion"] ?? "") ?? 0)+1 else { throw AdminFoundationControlError.invalidResponse }
+            } else {
+                guard sourceId==UUID(uuidString:proposal.code),sourceVersion==Int(proposal.values["sourceVersion"] ?? ""),commentId==nil,resultVersion==1 else { throw AdminFoundationControlError.invalidResponse }
+            }
+            if proposal.kind == .evidenceAttachment {
+                guard evidenceRefId==UUID(uuidString:proposal.values["evidenceRefId"] ?? "") else { throw AdminFoundationControlError.invalidResponse }
+            } else {
+                guard evidenceRefId==nil,contentHash==SHA256.hash(data:Data((proposal.values["body"] ?? "").utf8)).map({String(format:"%02x",$0)}).joined() else { throw AdminFoundationControlError.invalidResponse }
+            }
+        }
+    }
+}
+
 struct AdminConfigurationCandidate: Codable, Equatable, Sendable {
     let kind: AdminConfigurationKind
     let code: String
@@ -543,8 +604,11 @@ struct AdminConfigurationCandidate: Codable, Equatable, Sendable {
     var workflow:AdminWorkflowCandidateControl? = nil
     var resolved:AdminConfigurationResolved? = nil
     var archive:AdminArchiveCandidateControl? = nil
+    var evidence:AdminEvidenceCandidateControl? = nil
     func validate(proposal: AdminConfigurationProposal,allowHistoricalLifecycle:Bool=false) throws {
         try proposal.validate()
+        if kind.isEvidence { guard let evidence else { throw AdminFoundationControlError.invalidResponse };try evidence.validate(proposal:proposal) }
+        else if evidence != nil { throw AdminFoundationControlError.invalidResponse }
         if kind.isArchive { guard let archive else { throw AdminFoundationControlError.invalidResponse };try archive.validate(proposal:proposal) }
         else if archive != nil { throw AdminFoundationControlError.invalidResponse }
         if kind == .lifecycle {
@@ -617,7 +681,12 @@ struct AdminConfigurationReceipt: Codable, Equatable, Sendable {
     var archiveStatus:String? = nil
     var archiveContentHash:String? = nil
     var copyOnly:Bool? = nil
+    var evidenceControl:AdminEvidenceCandidateControl? = nil
     func validate(organization: String, preview: AdminConfigurationPreview, key: UUID) throws {
+        if kind.isEvidence {
+            guard let evidenceControl,evidenceControl==preview.candidate.evidence,
+                (kind != .evidenceNoteEdit || targetId==evidenceControl.commentId) else { throw AdminFoundationControlError.invalidResponse }
+        } else if evidenceControl != nil { throw AdminFoundationControlError.invalidResponse }
         if kind.isArchive {
             guard let archive=preview.candidate.archive,archiveSourceId==archive.sourceId,archiveStatus==archive.resultingStatus,
                 archiveContentHash==archive.contentHash,copyOnly==true,archiveSourceVersion==archive.sourceVersion,
