@@ -308,6 +308,8 @@ enum AdminConfigurationKind: String, Codable, CaseIterable, Identifiable, Sendab
     case archivePolicy="ARCHIVE_POLICY",configurationArchive="CONFIGURATION_ARCHIVE",legalHoldPlace="LEGAL_HOLD_PLACE",legalHoldRelease="LEGAL_HOLD_RELEASE",archiveRestore="ARCHIVE_RESTORE"
     case evidencePolicy="EVIDENCE_POLICY",evidenceNoteAdd="EVIDENCE_NOTE_ADD",evidenceNoteEdit="EVIDENCE_NOTE_EDIT",evidenceAttachment="EVIDENCE_ATTACHMENT"
     case jobSchedule="JOB_SCHEDULE",jobExecute="JOB_EXECUTE",jobCancel="JOB_CANCEL",eventConsume="EVENT_CONSUME",eventReplayExecute="EVENT_REPLAY_EXECUTE"
+    case packagingLevel="PACKAGING_LEVEL",scopedSequence="SCOPED_SEQUENCE",scopedField="SCOPED_FIELD_DEFINITION",tagDefinition="TAG_DEFINITION"
+    var isDefinition:Bool { [.packagingLevel,.scopedSequence,.scopedField,.tagDefinition].contains(self) }
     var isExecution:Bool { [.jobSchedule,.jobExecute,.jobCancel,.eventConsume,.eventReplayExecute].contains(self) }
     var executionCodeLabel:String { switch self { case .jobSchedule:return "Código del plan";case .jobExecute:return "Identificador de la tarea";case .jobCancel:return "Identificador del plan";case .eventConsume:return "Identificador de la entrega";default:return "Identificador del replay aprobado" } }
     var isEvidence:Bool { [.evidencePolicy,.evidenceNoteAdd,.evidenceNoteEdit,.evidenceAttachment].contains(self) }
@@ -321,11 +323,15 @@ enum AdminConfigurationKind: String, Codable, CaseIterable, Identifiable, Sendab
     var workflowCodeLabel:String { switch self { case .workflowApprover:return "Identificador de la política de aprobación";case .workflowDelegateRevoke:return "Identificador de la delegación";case .workflowEscalate:return "Identificador de la escalación pendiente";default:return "Identificador de la concesión de aprobación" } }
     var isRecovery:Bool { self == .jobRetry || self == .eventReplay }
     var isCapability:Bool { self == .capabilityState || self == .capabilityDependency }
-    var routeGroup:String { switch self { case .jobSchedule,.jobExecute,.jobCancel,.eventConsume,.eventReplayExecute:return "executions"; case .evidencePolicy,.evidenceNoteAdd,.evidenceNoteEdit,.evidenceAttachment:return "evidence"; case .archivePolicy,.configurationArchive,.legalHoldPlace,.legalHoldRelease,.archiveRestore:return "archives"; case .workflowApprover,.workflowApproverRevoke,.workflowDelegate,.workflowDelegateRevoke,.workflowEscalate:return "workflows"; case .jobRetry,.eventReplay:return "recoveries"; case .capabilityState,.capabilityDependency:return "capabilities";case .workflow,.lifecycle,.calendar,.retention: return "policies";default:return "configuration" } }
+    var routeGroup:String { switch self { case .packagingLevel,.scopedSequence,.scopedField,.tagDefinition:return "definitions"; case .jobSchedule,.jobExecute,.jobCancel,.eventConsume,.eventReplayExecute:return "executions"; case .evidencePolicy,.evidenceNoteAdd,.evidenceNoteEdit,.evidenceAttachment:return "evidence"; case .archivePolicy,.configurationArchive,.legalHoldPlace,.legalHoldRelease,.archiveRestore:return "archives"; case .workflowApprover,.workflowApproverRevoke,.workflowDelegate,.workflowDelegateRevoke,.workflowEscalate:return "workflows"; case .jobRetry,.eventReplay:return "recoveries"; case .capabilityState,.capabilityDependency:return "capabilities";case .workflow,.lifecycle,.calendar,.retention: return "policies";default:return "configuration" } }
     var id: String { rawValue }
-    var title: String { switch self { case .jobSchedule:return "Programar revisión de configuración";case .jobExecute:return "Ejecutar revisión pendiente";case .jobCancel:return "Cancelar tareas pendientes del plan";case .eventConsume:return "Procesar resultado de revisión";case .eventReplayExecute:return "Ejecutar replay aprobado"; case .evidencePolicy:return "Política de notas y evidencia";case .evidenceNoteAdd:return "Añadir nota de revisión";case .evidenceNoteEdit:return "Corregir nota conservando historial";case .evidenceAttachment:return "Vincular evidencia validada"; case .archivePolicy:return "Política de archivo";case .configurationArchive:return "Archivar una copia de configuración";case .legalHoldPlace:return "Establecer retención legal";case .legalHoldRelease:return "Liberar retención legal";case .archiveRestore:return "Recuperar copia archivada"; case .workflowApprover:return "Asignar aprobador";case .workflowApproverRevoke:return "Revocar aprobador";case .workflowDelegate:return "Delegar aprobación";case .workflowDelegateRevoke:return "Revocar delegación";case .workflowEscalate:return "Escalar aprobación pendiente"; case .jobRetry:return "Reintentar una tarea";case .eventReplay:return "Preparar replay de eventos"; case .unit: return "Unidad"; case .conversion: return "Conversión"; case .sequence: return "Numeración operativa"; case .field: return "Campo personalizado";case .workflow:return "Política de aprobación";case .lifecycle:return "Política de estados";case .calendar:return "Calendario laboral";case .retention:return "Política de conservación";case .capabilityState:return "Estado de una capacidad";case .capabilityDependency:return "Dependencia de una capacidad" } }
-    var owner: String { switch self { case .jobSchedule,.jobExecute,.jobCancel:return "foundation.scheduler";case .eventConsume,.eventReplayExecute:return "integration"; case .evidencePolicy,.evidenceNoteAdd,.evidenceNoteEdit,.evidenceAttachment:return "foundation.evidence"; case .archivePolicy,.configurationArchive,.legalHoldPlace,.legalHoldRelease,.archiveRestore:return "foundation.retention"; case .workflowApprover,.workflowApproverRevoke,.workflowDelegate,.workflowDelegateRevoke,.workflowEscalate:return "foundation.workflow"; case .jobRetry:return "foundation.scheduler";case .eventReplay:return "integration"; case .unit, .conversion: return "foundation.quantity"; case .sequence: return "integration"; case .field: return "foundation.custom_fields";case .workflow:return "foundation.workflow";case .lifecycle:return "foundation.lifecycle";case .calendar:return "foundation.scheduler";case .retention:return "foundation.retention";case .capabilityState,.capabilityDependency:return "platform.capability_graph" } }
+    var title: String { switch self { case .packagingLevel:return "Empaque de producto";case .scopedSequence:return "Numeración por ámbito";case .scopedField:return "Campo con permiso de consulta";case .tagDefinition:return "Etiqueta"; case .jobSchedule:return "Programar revisión de configuración";case .jobExecute:return "Ejecutar revisión pendiente";case .jobCancel:return "Cancelar tareas pendientes del plan";case .eventConsume:return "Procesar resultado de revisión";case .eventReplayExecute:return "Ejecutar replay aprobado"; case .evidencePolicy:return "Política de notas y evidencia";case .evidenceNoteAdd:return "Añadir nota de revisión";case .evidenceNoteEdit:return "Corregir nota conservando historial";case .evidenceAttachment:return "Vincular evidencia validada"; case .archivePolicy:return "Política de archivo";case .configurationArchive:return "Archivar una copia de configuración";case .legalHoldPlace:return "Establecer retención legal";case .legalHoldRelease:return "Liberar retención legal";case .archiveRestore:return "Recuperar copia archivada"; case .workflowApprover:return "Asignar aprobador";case .workflowApproverRevoke:return "Revocar aprobador";case .workflowDelegate:return "Delegar aprobación";case .workflowDelegateRevoke:return "Revocar delegación";case .workflowEscalate:return "Escalar aprobación pendiente"; case .jobRetry:return "Reintentar una tarea";case .eventReplay:return "Preparar replay de eventos"; case .unit: return "Unidad"; case .conversion: return "Conversión"; case .sequence: return "Numeración operativa"; case .field: return "Campo personalizado";case .workflow:return "Política de aprobación";case .lifecycle:return "Política de estados";case .calendar:return "Calendario laboral";case .retention:return "Política de conservación";case .capabilityState:return "Estado de una capacidad";case .capabilityDependency:return "Dependencia de una capacidad" } }
+    var owner: String { switch self { case .packagingLevel:return "foundation.quantity";case .scopedSequence:return "integration";case .scopedField,.tagDefinition:return "foundation.custom_fields"; case .jobSchedule,.jobExecute,.jobCancel:return "foundation.scheduler";case .eventConsume,.eventReplayExecute:return "integration"; case .evidencePolicy,.evidenceNoteAdd,.evidenceNoteEdit,.evidenceAttachment:return "foundation.evidence"; case .archivePolicy,.configurationArchive,.legalHoldPlace,.legalHoldRelease,.archiveRestore:return "foundation.retention"; case .workflowApprover,.workflowApproverRevoke,.workflowDelegate,.workflowDelegateRevoke,.workflowEscalate:return "foundation.workflow"; case .jobRetry:return "foundation.scheduler";case .eventReplay:return "integration"; case .unit, .conversion: return "foundation.quantity"; case .sequence: return "integration"; case .field: return "foundation.custom_fields";case .workflow:return "foundation.workflow";case .lifecycle:return "foundation.lifecycle";case .calendar:return "foundation.scheduler";case .retention:return "foundation.retention";case .capabilityState,.capabilityDependency:return "platform.capability_graph" } }
     var defaults: [String:String] { switch self {
+        case .packagingLevel:return ["productId":"","packagingUnitId":"","containedUnitId":"","containedQuantity":"1","barcode":""]
+        case .scopedSequence:return ["scopeType":"ORGANIZATION","scopeId":"","ownerType":"PURCHASE_ORDER","period":"NONE","prefix":"PO","padding":"6","initialValue":"1"]
+        case .scopedField:return ["ownerType":"PRODUCT","valueType":"text","required":"false","indexPolicy":"NONE","permissionScope":"business.catalog.view","enumValues":""]
+        case .tagDefinition:return ["displayName":"","ownerTypes":"PRODUCT"]
         case .jobSchedule:return ["sourceSnapshotId":"","calendarId":"","localDate":"","localTime":"09:00","recurrence":"ONCE","occurrenceLimit":"1","maxAttempts":"3"]
         case .jobExecute:return ["jobVersion":"1"]
         case .jobCancel:return ["scheduleVersion":"1"]
@@ -361,12 +367,20 @@ struct AdminConfigurationProposal: Codable, Equatable, Sendable {
     var validFrom: String
     var validUntil: String
     var values: [String:String]
+    static let sequenceOwners=["QUOTATION","SALES_ORDER","PURCHASE_ORDER","RECEIPT","STOCK_MOVEMENT","PAYROLL_RUN","PRODUCTION_ORDER","SHIPMENT","IMPORT_BATCH","SERVICE_ORDER"]
+    static let fieldPermissions=["PRODUCT":"business.catalog.view","CUSTOMER":"business.customers.view","SUPPLIER":"suppliers.view","PURCHASE_ORDER":"purchase_orders.view","SALES_ORDER":"business.sales.view"]
+    static let fieldTypes=["text","long_text","integer","exact_decimal","boolean","date","instant","enum","party_reference","product_reference","document_reference"]
+    static func lowerUUID(_ value:String)->Bool { value.range(of:"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",options:.regularExpression) != nil }
+    var definitionReference:String {
+        if kind == .scopedSequence { return kind.rawValue+":"+["scopeType","scopeId","ownerType","period"].map({values[$0] ?? ""}).joined(separator:":")+":"+code }
+        return kind.rawValue+":"+(kind == .scopedField ? (values["ownerType"] ?? "")+":" : "")+code
+    }
     func validate() throws {
         guard code.range(of:(kind == .jobRetry || kind.isWorkflowControl || kind.archiveImmediate || kind.evidenceImmediate || (kind.isExecution && kind != .jobSchedule)) ? "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" : kind == .jobSchedule ? "^[A-Z][A-Z0-9_]{2,47}$" : kind == .eventReplay ? "^[a-z][a-z0-9_.:-]{2,191}$" : kind.isCapability ? "^[A-Za-z][A-Za-z0-9_.-]{0,79}$" : "^[A-Z][A-Z0-9_]{0,31}$", options:.regularExpression) != nil,
               (0...999999999).contains(expectedVersion), (8...500).contains(reason.trimmingCharacters(in:.whitespacesAndNewlines).count),
-              Set(values.keys) == Set(kind.defaults.keys), values.values.allSatisfy({ !$0.isEmpty && $0.count <= (kind.isEvidence ? 2000 : 160) }),
+              Set(values.keys) == Set(kind.defaults.keys), values.allSatisfy({ pair in (!pair.value.isEmpty || (kind == .packagingLevel && pair.key == "barcode") || (kind == .scopedSequence && pair.key == "scopeId") || (kind == .scopedField && pair.key == "enumValues")) && pair.value.count <= (kind.isEvidence ? 2000 : kind.isDefinition ? 1200 : 160) }),
               Self.date(validFrom) != nil,
-              ((kind == .sequence || kind.isCapability || kind.isRecovery || kind.workflowImmediate || kind.archiveImmediate || kind.evidenceImmediate || kind.isExecution) ? validUntil.isEmpty : (Self.date(validUntil).map { $0 > Self.date(validFrom)! } ?? false))
+              ((kind == .sequence || kind == .scopedSequence || kind.isCapability || kind.isRecovery || kind.workflowImmediate || kind.archiveImmediate || kind.evidenceImmediate || kind.isExecution) ? validUntil.isEmpty : (Self.date(validUntil).map { $0 > Self.date(validFrom)! } ?? false))
         else { throw AdminFoundationControlError.invalidResponse }
         if kind == .conversion { guard code == (values["fromCode"] ?? "") + "_TO_" + (values["toCode"] ?? "") else { throw AdminFoundationControlError.invalidResponse } }
         try validatePolicyValues()
@@ -374,6 +388,36 @@ struct AdminConfigurationProposal: Codable, Equatable, Sendable {
     private func validatePolicyValues() throws {
         let domains=["commerce","procurement","inventory","finance","hr","production","logistics"]
         switch kind {
+        case .packagingLevel:
+            guard ["productId","packagingUnitId","containedUnitId"].allSatisfy({ Self.lowerUUID(values[$0] ?? "") }),values["packagingUnitId"] != values["containedUnitId"],
+                let quantity=values["containedQuantity"],quantity.range(of:"^[0-9]{1,18}([.][0-9]{1,12})?$",options:.regularExpression) != nil,
+                let number=Decimal(string:quantity,locale:Locale(identifier:"en_US_POSIX")),number>0,
+                values["barcode"] == "" || values["barcode"]?.range(of:"^[0-9]{8,14}$",options:.regularExpression) != nil else { throw AdminFoundationControlError.invalidResponse }
+        case .scopedSequence:
+            guard let scope=values["scopeType"],["ORGANIZATION","LEGAL_ENTITY","BRANCH"].contains(scope),
+                (scope == "ORGANIZATION" ? values["scopeId"] == "" : Self.lowerUUID(values["scopeId"] ?? "")),
+                Self.sequenceOwners.contains(values["ownerType"] ?? ""),
+                values["period"] == "NONE" || values["period"]?.range(of:"^[2-9][0-9]{3}$",options:.regularExpression) != nil,
+                let prefix=values["prefix"],prefix.range(of:"^[A-Z][A-Z0-9-]{0,15}$",options:.regularExpression) != nil,
+                (code+" "+prefix).range(of:"FISCAL|SRI|INVOICE|TAX|FACTURA",options:.regularExpression)==nil,
+                let padding=Int(values["padding"] ?? ""),(1...18).contains(padding),String(padding)==values["padding"],
+                let initial=Int64(values["initialValue"] ?? ""),initial>0,initial<=999999999999999999,String(initial)==values["initialValue"],expectedVersion==0 else { throw AdminFoundationControlError.invalidResponse }
+        case .scopedField:
+            guard let owner=values["ownerType"],let permission=Self.fieldPermissions[owner],
+                let valueType=values["valueType"],Self.fieldTypes.contains(valueType),
+                ["true","false"].contains(values["required"] ?? ""),["NONE","EXACT","RANGE"].contains(values["indexPolicy"] ?? ""),
+                [permission,"foundations.configuration.manage"].contains(values["permissionScope"] ?? ""),
+                (values["indexPolicy"] != "RANGE" || ["integer","exact_decimal","date","instant"].contains(valueType)),
+                (valueType != "long_text" || values["indexPolicy"] == "NONE"),
+                code.range(of:"TAX|FISCAL|PRICE|PERMISSION|BALANCE|STOCK|ACCOUNT|PAYROLL|SALARY",options:.regularExpression)==nil else { throw AdminFoundationControlError.invalidResponse }
+            let choices=(values["enumValues"] ?? "").components(separatedBy:"|")
+            if valueType == "enum" {
+                guard (1...32).contains(choices.count),Set(choices).count==choices.count,choices.allSatisfy({$0.range(of:"^[A-Z][A-Z0-9_]{0,31}$",options:.regularExpression) != nil}) else { throw AdminFoundationControlError.invalidResponse }
+            } else if values["enumValues"] != "" { throw AdminFoundationControlError.invalidResponse }
+        case .tagDefinition:
+            let owners=(values["ownerTypes"] ?? "").components(separatedBy:"|")
+            guard let name=values["displayName"],!name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,name.count<=80,
+                (1...5).contains(owners.count),Set(owners).count==owners.count,owners.allSatisfy({Self.fieldPermissions[$0] != nil}) else { throw AdminFoundationControlError.invalidResponse }
         case .jobSchedule:
             guard ["sourceSnapshotId","calendarId"].allSatisfy({ (values[$0] ?? "").range(of:"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",options:.regularExpression) != nil }),
                 (values["localDate"] ?? "").range(of:"^\\d{4}-\\d{2}-\\d{2}$",options:.regularExpression) != nil,
@@ -685,6 +729,31 @@ struct AdminExecutionResult:Codable,Equatable,Sendable {
     }
 }
 
+struct AdminDefinitionControl:Codable,Equatable,Sendable {
+    var sourceHash:String
+    var historyPreserved:Bool
+    var productId:UUID? = nil
+    var packagingUnitId:UUID? = nil
+    var containedUnitId:UUID? = nil
+    var scopeId:UUID? = nil
+    var sequenceName:String? = nil
+    var permissionScope:String? = nil
+    var enumValues:[String]? = nil
+    func validate(proposal:AdminConfigurationProposal) throws {
+        guard sourceHash.range(of:"^[0-9a-f]{64}$",options:.regularExpression) != nil,historyPreserved else { throw AdminFoundationControlError.invalidResponse }
+        let v=proposal.values
+        if proposal.kind == .packagingLevel {
+            guard productId==UUID(uuidString:v["productId"] ?? ""),packagingUnitId==UUID(uuidString:v["packagingUnitId"] ?? ""),containedUnitId==UUID(uuidString:v["containedUnitId"] ?? ""),productId != nil,packagingUnitId != nil,containedUnitId != nil else { throw AdminFoundationControlError.invalidResponse }
+        } else if productId != nil || packagingUnitId != nil || containedUnitId != nil { throw AdminFoundationControlError.invalidResponse }
+        if proposal.kind == .scopedSequence {
+            guard scopeId != nil,(v["scopeType"] == "ORGANIZATION" || scopeId==UUID(uuidString:v["scopeId"] ?? "")),sequenceName?.range(of:"^admin[.]scoped[.][0-9a-f]{64}$",options:.regularExpression) != nil else { throw AdminFoundationControlError.invalidResponse }
+        } else if scopeId != nil || sequenceName != nil { throw AdminFoundationControlError.invalidResponse }
+        if proposal.kind == .scopedField {
+            guard permissionScope==v["permissionScope"],enumValues==(v["valueType"] == "enum" ? v["enumValues"]?.components(separatedBy:"|") : nil) else { throw AdminFoundationControlError.invalidResponse }
+        } else if permissionScope != nil || enumValues != nil { throw AdminFoundationControlError.invalidResponse }
+    }
+}
+
 struct AdminConfigurationCandidate: Codable, Equatable, Sendable {
     let kind: AdminConfigurationKind
     let code: String
@@ -701,8 +770,11 @@ struct AdminConfigurationCandidate: Codable, Equatable, Sendable {
     var archive:AdminArchiveCandidateControl? = nil
     var evidence:AdminEvidenceCandidateControl? = nil
     var execution:AdminExecutionCandidateControl? = nil
+    var definition:AdminDefinitionControl? = nil
     func validate(proposal: AdminConfigurationProposal,allowHistoricalLifecycle:Bool=false) throws {
         try proposal.validate()
+        if kind.isDefinition { guard let definition else { throw AdminFoundationControlError.invalidResponse };try definition.validate(proposal:proposal) }
+        else if definition != nil { throw AdminFoundationControlError.invalidResponse }
         if kind.isExecution { guard let execution else { throw AdminFoundationControlError.invalidResponse };try execution.validate(proposal:proposal) }
         else if execution != nil { throw AdminFoundationControlError.invalidResponse }
         if kind.isEvidence { guard let evidence else { throw AdminFoundationControlError.invalidResponse };try evidence.validate(proposal:proposal) }
@@ -729,7 +801,7 @@ struct AdminConfigurationCandidate: Codable, Equatable, Sendable {
             try control.validate(proposal:proposal)
         } else if control != nil { throw AdminFoundationControlError.invalidResponse }
         guard kind == proposal.kind, code == proposal.code, owner == kind.owner, version == proposal.expectedVersion + 1,
-              values == proposal.values, reference == kind.rawValue + ":" + (kind == .field ? (values["ownerType"] ?? "") + ":" : "") + code,
+              values == proposal.values, reference == (kind.isDefinition ? proposal.definitionReference : kind.rawValue + ":" + (kind == .field ? (values["ownerType"] ?? "") + ":" : "") + code),
               AdminConfigurationProposal.date(effectiveFrom) == AdminConfigurationProposal.date(proposal.validFrom),
               effectiveUntil.flatMap(AdminConfigurationProposal.date) == AdminConfigurationProposal.date(proposal.validUntil)
         else { throw AdminFoundationControlError.invalidResponse }
@@ -782,7 +854,14 @@ struct AdminConfigurationReceipt: Codable, Equatable, Sendable {
     var evidenceControl:AdminEvidenceCandidateControl? = nil
     var executionControl:AdminExecutionCandidateControl? = nil
     var executionResult:AdminExecutionResult? = nil
+    var definitionControl:AdminDefinitionControl? = nil
+    var packagingConversionId:UUID? = nil
     func validate(organization: String, preview: AdminConfigurationPreview, key: UUID) throws {
+        if kind.isDefinition {
+            guard let definitionControl,definitionControl==preview.candidate.definition else { throw AdminFoundationControlError.invalidResponse }
+            if kind == .packagingLevel { guard let packagingConversionId,packagingConversionId != targetId else { throw AdminFoundationControlError.invalidResponse } }
+            else if packagingConversionId != nil { throw AdminFoundationControlError.invalidResponse }
+        } else if definitionControl != nil || packagingConversionId != nil { throw AdminFoundationControlError.invalidResponse }
         if kind.isExecution {
             guard let executionControl,executionControl==preview.candidate.execution,let executionResult else { throw AdminFoundationControlError.invalidResponse }
             try executionResult.validate(control:executionControl,kind:kind,target:targetId)

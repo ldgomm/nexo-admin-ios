@@ -1085,3 +1085,91 @@ final class AdminFoundationExecutionTests:XCTestCase {
         XCTAssertThrowsError(try r.validate(control:c,kind:.jobCancel,target:id))
     }
 }
+
+@MainActor
+final class AdminFoundationDefinitionTests:XCTestCase {
+    let a="11111111-1111-4111-8111-111111111111",b="22222222-2222-4222-8222-222222222222",c="33333333-3333-4333-8333-333333333333"
+    private func proposal(_ kind:AdminConfigurationKind = .packagingLevel)->AdminConfigurationProposal {
+        var values=kind.defaults
+        if kind == .packagingLevel { values["productId"]=a;values["packagingUnitId"]=b;values["containedUnitId"]=c;values["containedQuantity"]="12.50" }
+        if kind == .tagDefinition { values["displayName"]="Revisado" }
+        return AdminConfigurationProposal(kind:kind,code:"TEST_DEFINITION",expectedVersion:0,reason:"Revisión autorizada del registro",validFrom:"2026-11-02T12:00:00Z",validUntil:kind == .scopedSequence ? "" : "2026-11-03T12:00:00Z",values:values)
+    }
+    private func control(_ kind:AdminConfigurationKind = .packagingLevel)->AdminDefinitionControl {
+        var result=AdminDefinitionControl(sourceHash:String(repeating:"a",count:64),historyPreserved:true)
+        switch kind {
+        case .packagingLevel: result.productId=UUID(uuidString:a);result.packagingUnitId=UUID(uuidString:b);result.containedUnitId=UUID(uuidString:c)
+        case .scopedSequence:result.scopeId=UUID(uuidString:a);result.sequenceName="admin.scoped."+String(repeating:"b",count:64)
+        case .scopedField:result.permissionScope="business.catalog.view"
+        default:break
+        };return result
+    }
+    func testAllDefinitionsUseTheirRouteAndAcceptOnlyTheirFields() throws {
+        for kind:AdminConfigurationKind in [.packagingLevel,.scopedSequence,.scopedField,.tagDefinition] {
+            var p=proposal(kind);try p.validate();XCTAssertEqual(kind.routeGroup,"definitions");XCTAssertTrue(kind.isDefinition)
+            p.values["script"]="x";XCTAssertThrowsError(try p.validate())
+        }
+    }
+    func testPackagingRejectsInvalidQuantitiesUnitsAndBarcode() {
+        for (key,value) in [("containedQuantity","0"),("containedQuantity","1e3"),("containedQuantity","1.1234567890123"),("packagingUnitId",c),("productId","invalid"),("barcode","invalid")] {
+            var p=proposal();p.values[key]=value;XCTAssertThrowsError(try p.validate())
+        }
+    }
+    func testPackagingControlBindsProductUnitsAndHistory() throws {
+        try control().validate(proposal:proposal())
+        var d=control();d.productId=UUID();XCTAssertThrowsError(try d.validate(proposal:proposal()))
+        d=control();d.historyPreserved=false;XCTAssertThrowsError(try d.validate(proposal:proposal()))
+        d=control();d.sourceHash="bad";XCTAssertThrowsError(try d.validate(proposal:proposal()))
+    }
+    func testScopedSequenceRejectsFiscalResetAndAmbiguousScope() {
+        for (key,value) in [("ownerType","INVOICE"),("prefix","TAX"),("scopeId",a),("padding","19"),("initialValue","1.5"),("period","today")] {
+            var p=proposal(.scopedSequence);p.values[key]=value;XCTAssertThrowsError(try p.validate())
+        }
+        var p=proposal(.scopedSequence);p.expectedVersion=1;XCTAssertThrowsError(try p.validate())
+    }
+    func testSequenceReferenceIncludesScopeOwnerAndPeriod() throws {
+        var p=proposal(.scopedSequence);p.values["scopeType"]="BRANCH";p.values["scopeId"]=a;try p.validate()
+        XCTAssertEqual(p.definitionReference,"SCOPED_SEQUENCE:BRANCH:"+a+":PURCHASE_ORDER:NONE:TEST_DEFINITION")
+        var d=control(.scopedSequence);try d.validate(proposal:p);d.scopeId=UUID();XCTAssertThrowsError(try d.validate(proposal:p))
+    }
+    func testEveryTypedFieldSupportsExplicitPermission() throws {
+        for type in AdminConfigurationProposal.fieldTypes {
+            var p=proposal(.scopedField);p.values["valueType"]=type;p.values["enumValues"]=type == "enum" ? "SMALL|LARGE" : "";try p.validate()
+        }
+    }
+    func testFieldRejectsDuplicateEnumWrongPermissionAndExecutableValues() {
+        for (key,value) in [("permissionScope","suppliers.view"),("valueType","script"),("enumValues","A"),("indexPolicy","RANGE")] {
+            var p=proposal(.scopedField);p.values[key]=value;XCTAssertThrowsError(try p.validate())
+        }
+        var p=proposal(.scopedField);p.values["valueType"]="enum";p.values["enumValues"]="A|A";XCTAssertThrowsError(try p.validate())
+        p=proposal(.scopedField);p.code="TAX_RATE";XCTAssertThrowsError(try p.validate())
+    }
+    func testFieldReceiptCannotChangeEnumOrderOrPermission() throws {
+        var p=proposal(.scopedField);p.values["valueType"]="enum";p.values["enumValues"]="SMALL|LARGE"
+        var d=control(.scopedField);d.enumValues=["SMALL","LARGE"];try d.validate(proposal:p)
+        d.enumValues=["LARGE","SMALL"];XCTAssertThrowsError(try d.validate(proposal:p))
+    }
+    func testTagsRejectUnknownDuplicateOwnersAndEmptyNames() {
+        for (key,value) in [("ownerTypes","PRODUCT|PRODUCT"),("ownerTypes","TAX"),("displayName"," ")] {
+            var p=proposal(.tagDefinition);p.values[key]=value;XCTAssertThrowsError(try p.validate())
+        }
+    }
+    func testDefinitionControlRejectsFieldsFromAnotherKind() {
+        var d=control(.tagDefinition);d.scopeId=UUID();XCTAssertThrowsError(try d.validate(proposal:proposal(.tagDefinition)))
+        d=control(.scopedField);d.productId=UUID();XCTAssertThrowsError(try d.validate(proposal:proposal(.scopedField)))
+    }
+    func testCandidateMustBindExactDefinitionAndScopeReference() throws {
+        let p=proposal(.scopedSequence)
+        var candidate=AdminConfigurationCandidate(kind:p.kind,code:p.code,reference:p.definitionReference,owner:p.kind.owner,version:1,effectiveFrom:p.validFrom,effectiveUntil:nil,values:p.values)
+        candidate.definition=control(.scopedSequence);try candidate.validate(proposal:p)
+        candidate.definition=nil;XCTAssertThrowsError(try candidate.validate(proposal:p))
+    }
+    func testPackagingReceiptRequiresConversionAndMatchingControl() throws {
+        let p=proposal();var candidate=AdminConfigurationCandidate(kind:p.kind,code:p.code,reference:p.definitionReference,owner:p.kind.owner,version:1,effectiveFrom:p.validFrom,effectiveUntil:p.validUntil,values:p.values)
+        candidate.definition=control();let preview=AdminConfigurationPreview(schemaVersion:1,organizationId:"org_test",previewId:UUID(),previewHash:String(repeating:"a",count:64),expiresAt:"2099-01-01T00:00:00Z",candidate:candidate,configurationApplied:false)
+        let key=UUID(),target=UUID()
+        var receipt=AdminConfigurationReceipt(schemaVersion:1,organizationId:"org_test",previewId:preview.previewId,previewHash:preview.previewHash,commandId:UUID(),requestKey:key,auditId:UUID(),snapshotId:UUID(),targetId:target,targetReference:target.uuidString.lowercased(),kind:p.kind,code:p.code,version:1,configurationApplied:true)
+        receipt.definitionControl=control();receipt.packagingConversionId=UUID();try receipt.validate(organization:"org_test",preview:preview,key:key)
+        receipt.packagingConversionId=nil;XCTAssertThrowsError(try receipt.validate(organization:"org_test",preview:preview,key:key))
+    }
+}
