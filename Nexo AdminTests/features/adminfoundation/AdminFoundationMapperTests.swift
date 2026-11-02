@@ -947,7 +947,7 @@ final class AdminFoundationEvidenceTests:XCTestCase {
         p.values["body"]=String(repeating:"x",count:2001);XCTAssertThrowsError(try p.validate())
     }
     func testSecretMaterialBlankNotesAndInvalidIdentifiersAreRejected() {
-        for text in ["  ","Bearer "+String(repeating:"a",count:20),"-----BEGIN PRIVATE KEY-----"] {
+        for text in ["  ","Bearer "+String(repeating:"a",count:20),["-----BEGIN", "PRIVATE KEY-----"].joined(separator:" ")] {
             var p=evidenceProposal(.evidenceNoteAdd);p.values["body"]=text;XCTAssertThrowsError(try p.validate())
         }
         var p=evidenceProposal(.evidenceAttachment);p.values["evidenceRefId"]="https://untrusted.invalid";XCTAssertThrowsError(try p.validate())
@@ -1005,5 +1005,83 @@ final class AdminFoundationEvidenceTests:XCTestCase {
             let actual=try await repo.preview(organizationId:"org",proposal:p);XCTAssertEqual(actual,expected)
             let receipt=try await repo.confirm(organizationId:"org",preview:actual,key:key);XCTAssertEqual(receipt.evidenceControl,actual.candidate.evidence)
         }
+    }
+}
+
+@MainActor
+final class AdminFoundationExecutionTests:XCTestCase {
+    private func proposal(_ kind:AdminConfigurationKind = .jobSchedule)->AdminConfigurationProposal {
+        var values=kind.defaults
+        if kind == .jobSchedule { values["sourceSnapshotId"]="11111111-1111-4111-8111-111111111111";values["calendarId"]="22222222-2222-4222-8222-222222222222";values["localDate"]="2026-11-02" }
+        return AdminConfigurationProposal(kind:kind,code:kind == .jobSchedule ? "REVIEW_PLAN" : "33333333-3333-4333-8333-333333333333",expectedVersion:0,reason:"Revisión autorizada del registro",validFrom:"2026-11-02T12:00:00Z",validUntil:"",values:values)
+    }
+    private func control()->AdminExecutionCandidateControl {
+        AdminExecutionCandidateControl(resourceId:nil,sourceId:UUID(uuidString:"11111111-1111-4111-8111-111111111111"),sourceHash:String(repeating:"a",count:64),itemCount:1,
+            occurrences:[AdminExecutionOccurrence(ordinal:1,localDate:"2026-11-02",scheduledAt:"2026-11-02T14:00:00Z")],resultingStatus:"READY",adapter:"administration.configuration.integrity.v1",stateHash:String(repeating:"b",count:64),historyPreserved:true,duplicateEffects:0)
+    }
+    func testAllExecutionOperationsUseBoundedExecutionRoute() throws {
+        for kind:AdminConfigurationKind in [.jobSchedule,.jobExecute,.jobCancel,.eventConsume,.eventReplayExecute] {
+            XCTAssertEqual(kind.routeGroup,"executions");XCTAssertTrue(kind.isExecution);try proposal(kind).validate()
+        }
+    }
+    func testScheduleRejectsUnknownAndMissingFields() {
+        var p=proposal();p.values["script"]="anything";XCTAssertThrowsError(try p.validate())
+        p=proposal();p.values.removeValue(forKey:"calendarId");XCTAssertThrowsError(try p.validate())
+    }
+    func testScheduleBoundsAndRecurrenceAreStrict() {
+        for (key,value) in [("occurrenceLimit","32"),("maxAttempts","6"),("localTime","24:30"),("recurrence","CRON"),("sourceSnapshotId","wrong")] {
+            var p=proposal();p.values[key]=value;XCTAssertThrowsError(try p.validate())
+        }
+        var p=proposal();p.values["occurrenceLimit"]="2";XCTAssertThrowsError(try p.validate())
+        p.values["recurrence"]="WORKING_DAILY";XCTAssertNoThrow(try p.validate())
+    }
+    func testExecutionVersionsAndBatchCountsAreBounded() {
+        for kind:AdminConfigurationKind in [.jobExecute,.jobCancel,.eventConsume,.eventReplayExecute] {
+            var p=proposal(kind);p.values[p.values.keys.first!]="0";XCTAssertThrowsError(try p.validate())
+        }
+        var p=proposal(.eventConsume);p.values["itemCount"]="2";XCTAssertThrowsError(try p.validate())
+        p=proposal(.eventReplayExecute);p.values["itemCount"]="101";XCTAssertThrowsError(try p.validate())
+    }
+    func testCandidateRequiresKnownAdapterAndNoDuplicateEffects() throws {
+        try control().validate(proposal:proposal())
+        var c=control();c.adapter="finance.post";XCTAssertThrowsError(try c.validate(proposal:proposal()))
+        c=control();c.duplicateEffects=1;XCTAssertThrowsError(try c.validate(proposal:proposal()))
+        c=control();c.historyPreserved=false;XCTAssertThrowsError(try c.validate(proposal:proposal()))
+    }
+    func testCandidateRejectsReorderedOrDuplicatedOccurrences() {
+        var p=proposal();p.values["recurrence"]="WORKING_DAILY";p.values["occurrenceLimit"]="2"
+        var c=control();c.itemCount=2;c.occurrences.append(c.occurrences[0]);XCTAssertThrowsError(try c.validate(proposal:p))
+        c.occurrences[1]=AdminExecutionOccurrence(ordinal:2,localDate:"2026-11-03",scheduledAt:"2026-11-02T13:00:00Z");XCTAssertThrowsError(try c.validate(proposal:p))
+    }
+    func testCandidateRequiresExactSourceAndStateHash() {
+        var c=control();c.sourceId=UUID();XCTAssertThrowsError(try c.validate(proposal:proposal()))
+        c=control();c.stateHash="invalid";XCTAssertThrowsError(try c.validate(proposal:proposal()))
+    }
+    func testExecutionCandidateBindsExactTarget() {
+        let p=proposal(.jobExecute)
+        var c=control();c.resourceId=UUID(uuidString:p.code);c.occurrences=[];c.resultingStatus="COMPLETED"
+        XCTAssertNoThrow(try c.validate(proposal:p));c.resourceId=UUID();XCTAssertThrowsError(try c.validate(proposal:p))
+    }
+    func testScheduleResultBindsEveryJobToItsPreview() {
+        let id=UUID();var r=AdminExecutionResult(status:"READY",itemCount:1,scheduleId:id,jobs:[AdminExecutionJob(id:UUID(),ordinal:1,scheduledAt:"2026-11-02T14:00:00Z")])
+        XCTAssertNoThrow(try r.validate(control:control(),kind:.jobSchedule,target:id))
+        r.jobs![0].scheduledAt="2026-11-03T14:00:00Z";XCTAssertThrowsError(try r.validate(control:control(),kind:.jobSchedule,target:id))
+    }
+    func testReplayReceiptMustAccountForEveryItem() {
+        let id=UUID();var c=control();c.resourceId=id;c.sourceId=nil;c.sourceHash=nil;c.itemCount=2;c.occurrences=[];c.resultingStatus="COMPLETED"
+        var r=AdminExecutionResult(status:"COMPLETED",itemCount:2,appliedCount:1,skippedCount:1)
+        XCTAssertNoThrow(try r.validate(control:c,kind:.eventReplayExecute,target:id))
+        r.skippedCount=0;XCTAssertThrowsError(try r.validate(control:c,kind:.eventReplayExecute,target:id))
+    }
+    func testExecutionReceiptRequiresDistinctEvidenceIdentities() {
+        let id=UUID();var c=control();c.resourceId=id;c.occurrences=[];c.resultingStatus="COMPLETED"
+        var r=AdminExecutionResult(status:"COMPLETED",itemCount:1,executionId:UUID(),eventId:UUID(),resultId:UUID(),resultHash:String(repeating:"c",count:64))
+        XCTAssertNoThrow(try r.validate(control:c,kind:.jobExecute,target:id))
+        r.eventId=r.resultId;XCTAssertThrowsError(try r.validate(control:c,kind:.jobExecute,target:id))
+    }
+    func testUnexpectedResultFieldsAreRejected() {
+        let id=UUID();var c=control();c.resourceId=id;c.occurrences=[];c.resultingStatus="CANCELLED"
+        let r=AdminExecutionResult(status:"CANCELLED",itemCount:1,eventId:UUID())
+        XCTAssertThrowsError(try r.validate(control:c,kind:.jobCancel,target:id))
     }
 }

@@ -307,6 +307,9 @@ enum AdminConfigurationKind: String, Codable, CaseIterable, Identifiable, Sendab
     case workflowDelegate = "WORKFLOW_DELEGATE", workflowDelegateRevoke = "WORKFLOW_DELEGATE_REVOKE", workflowEscalate = "WORKFLOW_ESCALATE"
     case archivePolicy="ARCHIVE_POLICY",configurationArchive="CONFIGURATION_ARCHIVE",legalHoldPlace="LEGAL_HOLD_PLACE",legalHoldRelease="LEGAL_HOLD_RELEASE",archiveRestore="ARCHIVE_RESTORE"
     case evidencePolicy="EVIDENCE_POLICY",evidenceNoteAdd="EVIDENCE_NOTE_ADD",evidenceNoteEdit="EVIDENCE_NOTE_EDIT",evidenceAttachment="EVIDENCE_ATTACHMENT"
+    case jobSchedule="JOB_SCHEDULE",jobExecute="JOB_EXECUTE",jobCancel="JOB_CANCEL",eventConsume="EVENT_CONSUME",eventReplayExecute="EVENT_REPLAY_EXECUTE"
+    var isExecution:Bool { [.jobSchedule,.jobExecute,.jobCancel,.eventConsume,.eventReplayExecute].contains(self) }
+    var executionCodeLabel:String { switch self { case .jobSchedule:return "Código del plan";case .jobExecute:return "Identificador de la tarea";case .jobCancel:return "Identificador del plan";case .eventConsume:return "Identificador de la entrega";default:return "Identificador del replay aprobado" } }
     var isEvidence:Bool { [.evidencePolicy,.evidenceNoteAdd,.evidenceNoteEdit,.evidenceAttachment].contains(self) }
     var evidenceImmediate:Bool { isEvidence && self != .evidencePolicy }
     var evidenceCodeLabel:String { self == .evidencePolicy ? "Código: ADMIN_CONFIGURATION" : self == .evidenceNoteEdit ? "Identificador de la nota" : "Identificador de la versión de configuración" }
@@ -318,11 +321,15 @@ enum AdminConfigurationKind: String, Codable, CaseIterable, Identifiable, Sendab
     var workflowCodeLabel:String { switch self { case .workflowApprover:return "Identificador de la política de aprobación";case .workflowDelegateRevoke:return "Identificador de la delegación";case .workflowEscalate:return "Identificador de la escalación pendiente";default:return "Identificador de la concesión de aprobación" } }
     var isRecovery:Bool { self == .jobRetry || self == .eventReplay }
     var isCapability:Bool { self == .capabilityState || self == .capabilityDependency }
-    var routeGroup:String { switch self { case .evidencePolicy,.evidenceNoteAdd,.evidenceNoteEdit,.evidenceAttachment:return "evidence"; case .archivePolicy,.configurationArchive,.legalHoldPlace,.legalHoldRelease,.archiveRestore:return "archives"; case .workflowApprover,.workflowApproverRevoke,.workflowDelegate,.workflowDelegateRevoke,.workflowEscalate:return "workflows"; case .jobRetry,.eventReplay:return "recoveries"; case .capabilityState,.capabilityDependency:return "capabilities";case .workflow,.lifecycle,.calendar,.retention: return "policies";default:return "configuration" } }
+    var routeGroup:String { switch self { case .jobSchedule,.jobExecute,.jobCancel,.eventConsume,.eventReplayExecute:return "executions"; case .evidencePolicy,.evidenceNoteAdd,.evidenceNoteEdit,.evidenceAttachment:return "evidence"; case .archivePolicy,.configurationArchive,.legalHoldPlace,.legalHoldRelease,.archiveRestore:return "archives"; case .workflowApprover,.workflowApproverRevoke,.workflowDelegate,.workflowDelegateRevoke,.workflowEscalate:return "workflows"; case .jobRetry,.eventReplay:return "recoveries"; case .capabilityState,.capabilityDependency:return "capabilities";case .workflow,.lifecycle,.calendar,.retention: return "policies";default:return "configuration" } }
     var id: String { rawValue }
-    var title: String { switch self { case .evidencePolicy:return "Política de notas y evidencia";case .evidenceNoteAdd:return "Añadir nota de revisión";case .evidenceNoteEdit:return "Corregir nota conservando historial";case .evidenceAttachment:return "Vincular evidencia validada"; case .archivePolicy:return "Política de archivo";case .configurationArchive:return "Archivar una copia de configuración";case .legalHoldPlace:return "Establecer retención legal";case .legalHoldRelease:return "Liberar retención legal";case .archiveRestore:return "Recuperar copia archivada"; case .workflowApprover:return "Asignar aprobador";case .workflowApproverRevoke:return "Revocar aprobador";case .workflowDelegate:return "Delegar aprobación";case .workflowDelegateRevoke:return "Revocar delegación";case .workflowEscalate:return "Escalar aprobación pendiente"; case .jobRetry:return "Reintentar una tarea";case .eventReplay:return "Preparar replay de eventos"; case .unit: return "Unidad"; case .conversion: return "Conversión"; case .sequence: return "Numeración operativa"; case .field: return "Campo personalizado";case .workflow:return "Política de aprobación";case .lifecycle:return "Política de estados";case .calendar:return "Calendario laboral";case .retention:return "Política de conservación";case .capabilityState:return "Estado de una capacidad";case .capabilityDependency:return "Dependencia de una capacidad" } }
-    var owner: String { switch self { case .evidencePolicy,.evidenceNoteAdd,.evidenceNoteEdit,.evidenceAttachment:return "foundation.evidence"; case .archivePolicy,.configurationArchive,.legalHoldPlace,.legalHoldRelease,.archiveRestore:return "foundation.retention"; case .workflowApprover,.workflowApproverRevoke,.workflowDelegate,.workflowDelegateRevoke,.workflowEscalate:return "foundation.workflow"; case .jobRetry:return "foundation.scheduler";case .eventReplay:return "integration"; case .unit, .conversion: return "foundation.quantity"; case .sequence: return "integration"; case .field: return "foundation.custom_fields";case .workflow:return "foundation.workflow";case .lifecycle:return "foundation.lifecycle";case .calendar:return "foundation.scheduler";case .retention:return "foundation.retention";case .capabilityState,.capabilityDependency:return "platform.capability_graph" } }
+    var title: String { switch self { case .jobSchedule:return "Programar revisión de configuración";case .jobExecute:return "Ejecutar revisión pendiente";case .jobCancel:return "Cancelar tareas pendientes del plan";case .eventConsume:return "Procesar resultado de revisión";case .eventReplayExecute:return "Ejecutar replay aprobado"; case .evidencePolicy:return "Política de notas y evidencia";case .evidenceNoteAdd:return "Añadir nota de revisión";case .evidenceNoteEdit:return "Corregir nota conservando historial";case .evidenceAttachment:return "Vincular evidencia validada"; case .archivePolicy:return "Política de archivo";case .configurationArchive:return "Archivar una copia de configuración";case .legalHoldPlace:return "Establecer retención legal";case .legalHoldRelease:return "Liberar retención legal";case .archiveRestore:return "Recuperar copia archivada"; case .workflowApprover:return "Asignar aprobador";case .workflowApproverRevoke:return "Revocar aprobador";case .workflowDelegate:return "Delegar aprobación";case .workflowDelegateRevoke:return "Revocar delegación";case .workflowEscalate:return "Escalar aprobación pendiente"; case .jobRetry:return "Reintentar una tarea";case .eventReplay:return "Preparar replay de eventos"; case .unit: return "Unidad"; case .conversion: return "Conversión"; case .sequence: return "Numeración operativa"; case .field: return "Campo personalizado";case .workflow:return "Política de aprobación";case .lifecycle:return "Política de estados";case .calendar:return "Calendario laboral";case .retention:return "Política de conservación";case .capabilityState:return "Estado de una capacidad";case .capabilityDependency:return "Dependencia de una capacidad" } }
+    var owner: String { switch self { case .jobSchedule,.jobExecute,.jobCancel:return "foundation.scheduler";case .eventConsume,.eventReplayExecute:return "integration"; case .evidencePolicy,.evidenceNoteAdd,.evidenceNoteEdit,.evidenceAttachment:return "foundation.evidence"; case .archivePolicy,.configurationArchive,.legalHoldPlace,.legalHoldRelease,.archiveRestore:return "foundation.retention"; case .workflowApprover,.workflowApproverRevoke,.workflowDelegate,.workflowDelegateRevoke,.workflowEscalate:return "foundation.workflow"; case .jobRetry:return "foundation.scheduler";case .eventReplay:return "integration"; case .unit, .conversion: return "foundation.quantity"; case .sequence: return "integration"; case .field: return "foundation.custom_fields";case .workflow:return "foundation.workflow";case .lifecycle:return "foundation.lifecycle";case .calendar:return "foundation.scheduler";case .retention:return "foundation.retention";case .capabilityState,.capabilityDependency:return "platform.capability_graph" } }
     var defaults: [String:String] { switch self {
+        case .jobSchedule:return ["sourceSnapshotId":"","calendarId":"","localDate":"","localTime":"09:00","recurrence":"ONCE","occurrenceLimit":"1","maxAttempts":"3"]
+        case .jobExecute:return ["jobVersion":"1"]
+        case .jobCancel:return ["scheduleVersion":"1"]
+        case .eventConsume,.eventReplayExecute:return ["itemCount":"1"]
         case .evidencePolicy:return ["allowNotes":"true","allowAttachments":"true","maxNoteCharacters":"2000","maxAttachmentBytes":"1048576","allowedMediaTypes":"application/pdf,text/plain"]
         case .evidenceNoteAdd:return ["body":"","sourceVersion":"1"]
         case .evidenceNoteEdit:return ["body":"","commentVersion":"1","sourceId":""]
@@ -355,11 +362,11 @@ struct AdminConfigurationProposal: Codable, Equatable, Sendable {
     var validUntil: String
     var values: [String:String]
     func validate() throws {
-        guard code.range(of:(kind == .jobRetry || kind.isWorkflowControl || kind.archiveImmediate || kind.evidenceImmediate) ? "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" : kind == .eventReplay ? "^[a-z][a-z0-9_.:-]{2,191}$" : kind.isCapability ? "^[A-Za-z][A-Za-z0-9_.-]{0,79}$" : "^[A-Z][A-Z0-9_]{0,31}$", options:.regularExpression) != nil,
+        guard code.range(of:(kind == .jobRetry || kind.isWorkflowControl || kind.archiveImmediate || kind.evidenceImmediate || (kind.isExecution && kind != .jobSchedule)) ? "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" : kind == .jobSchedule ? "^[A-Z][A-Z0-9_]{2,47}$" : kind == .eventReplay ? "^[a-z][a-z0-9_.:-]{2,191}$" : kind.isCapability ? "^[A-Za-z][A-Za-z0-9_.-]{0,79}$" : "^[A-Z][A-Z0-9_]{0,31}$", options:.regularExpression) != nil,
               (0...999999999).contains(expectedVersion), (8...500).contains(reason.trimmingCharacters(in:.whitespacesAndNewlines).count),
               Set(values.keys) == Set(kind.defaults.keys), values.values.allSatisfy({ !$0.isEmpty && $0.count <= (kind.isEvidence ? 2000 : 160) }),
               Self.date(validFrom) != nil,
-              ((kind == .sequence || kind.isCapability || kind.isRecovery || kind.workflowImmediate || kind.archiveImmediate || kind.evidenceImmediate) ? validUntil.isEmpty : (Self.date(validUntil).map { $0 > Self.date(validFrom)! } ?? false))
+              ((kind == .sequence || kind.isCapability || kind.isRecovery || kind.workflowImmediate || kind.archiveImmediate || kind.evidenceImmediate || kind.isExecution) ? validUntil.isEmpty : (Self.date(validUntil).map { $0 > Self.date(validFrom)! } ?? false))
         else { throw AdminFoundationControlError.invalidResponse }
         if kind == .conversion { guard code == (values["fromCode"] ?? "") + "_TO_" + (values["toCode"] ?? "") else { throw AdminFoundationControlError.invalidResponse } }
         try validatePolicyValues()
@@ -367,6 +374,16 @@ struct AdminConfigurationProposal: Codable, Equatable, Sendable {
     private func validatePolicyValues() throws {
         let domains=["commerce","procurement","inventory","finance","hr","production","logistics"]
         switch kind {
+        case .jobSchedule:
+            guard ["sourceSnapshotId","calendarId"].allSatisfy({ (values[$0] ?? "").range(of:"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",options:.regularExpression) != nil }),
+                (values["localDate"] ?? "").range(of:"^\\d{4}-\\d{2}-\\d{2}$",options:.regularExpression) != nil,
+                (values["localTime"] ?? "").range(of:"^([01][0-9]|2[0-3]):[0-5][0-9]$",options:.regularExpression) != nil,
+                ["ONCE","WORKING_DAILY"].contains(values["recurrence"] ?? ""),let count=Int(values["occurrenceLimit"] ?? ""),(1...31).contains(count),String(count)==values["occurrenceLimit"],
+                (values["recurrence"] != "ONCE" || count==1),let attempts=Int(values["maxAttempts"] ?? ""),(1...5).contains(attempts),String(attempts)==values["maxAttempts"] else { throw AdminFoundationControlError.invalidResponse }
+        case .jobExecute,.jobCancel,.eventConsume,.eventReplayExecute:
+            let key=kind == .jobExecute ? "jobVersion" : kind == .jobCancel ? "scheduleVersion" : "itemCount"
+            let limit=kind == .eventConsume ? 1 : kind == .eventReplayExecute ? 100 : 999999999
+            guard let number=Int(values[key] ?? ""),(1...limit).contains(number),String(number)==values[key] else { throw AdminFoundationControlError.invalidResponse }
         case .evidencePolicy:
             let media=(values["allowedMediaTypes"] ?? "").components(separatedBy:",")
             let allowed=Set(["application/json","application/pdf","application/xml","image/jpeg","image/png","text/csv","text/plain","text/xml"])
@@ -590,6 +607,84 @@ struct AdminEvidenceCandidateControl:Codable,Equatable,Sendable {
     }
 }
 
+struct AdminExecutionOccurrence:Codable,Equatable,Sendable {
+    var ordinal:Int
+    var localDate:String
+    var scheduledAt:String
+}
+struct AdminExecutionJob:Codable,Equatable,Sendable {
+    var id:UUID
+    var ordinal:Int
+    var scheduledAt:String
+}
+struct AdminExecutionCandidateControl:Codable,Equatable,Sendable {
+    var resourceId:UUID?
+    var sourceId:UUID?
+    var sourceHash:String?
+    var itemCount:Int
+    var occurrences:[AdminExecutionOccurrence]
+    var resultingStatus:String
+    var adapter:String
+    var stateHash:String
+    var historyPreserved:Bool
+    var duplicateEffects:Int
+    func validate(proposal:AdminConfigurationProposal) throws {
+        let states:[AdminConfigurationKind:String]=[.jobSchedule:"READY",.jobExecute:"COMPLETED",.jobCancel:"CANCELLED",.eventConsume:"DELIVERED",.eventReplayExecute:"COMPLETED"]
+        guard adapter=="administration.configuration.integrity.v1",historyPreserved,duplicateEffects==0,
+            stateHash.range(of:"^[0-9a-f]{64}$",options:.regularExpression) != nil,
+            resultingStatus==states[proposal.kind],(1...100).contains(itemCount) else { throw AdminFoundationControlError.invalidResponse }
+        if [.jobSchedule,.jobExecute,.jobCancel].contains(proposal.kind) {
+            guard sourceId != nil,sourceHash?.range(of:"^[0-9a-f]{64}$",options:.regularExpression) != nil else { throw AdminFoundationControlError.invalidResponse }
+        } else { guard sourceId==nil,sourceHash==nil else { throw AdminFoundationControlError.invalidResponse } }
+        if proposal.kind == .jobSchedule {
+            guard resourceId==nil,sourceId==UUID(uuidString:proposal.values["sourceSnapshotId"] ?? ""),itemCount==Int(proposal.values["occurrenceLimit"] ?? ""),occurrences.count==itemCount,
+                occurrences.map(\.ordinal)==Array(1...itemCount),Set(occurrences.map(\.localDate)).count==itemCount else { throw AdminFoundationControlError.invalidResponse }
+            var previous:Date?=nil
+            for occurrence in occurrences {
+                guard occurrence.localDate.range(of:"^\\d{4}-\\d{2}-\\d{2}$",options:.regularExpression) != nil,let instant=AdminConfigurationProposal.date(occurrence.scheduledAt),previous.map({instant>$0}) ?? true else { throw AdminFoundationControlError.invalidResponse }
+                previous=instant
+            }
+        } else {
+            guard resourceId==UUID(uuidString:proposal.code),occurrences.isEmpty else { throw AdminFoundationControlError.invalidResponse }
+            if proposal.kind == .jobExecute || proposal.kind == .eventConsume { guard itemCount==1 else { throw AdminFoundationControlError.invalidResponse } }
+            if proposal.kind == .eventReplayExecute { guard itemCount==Int(proposal.values["itemCount"] ?? "") else { throw AdminFoundationControlError.invalidResponse } }
+        }
+    }
+}
+struct AdminExecutionResult:Codable,Equatable,Sendable {
+    var status:String
+    var itemCount:Int
+    var scheduleId:UUID?
+    var jobs:[AdminExecutionJob]?
+    var executionId:UUID?
+    var eventId:UUID?
+    var resultId:UUID?
+    var resultHash:String?
+    var appliedCount:Int?
+    var skippedCount:Int?
+    func validate(control:AdminExecutionCandidateControl,kind:AdminConfigurationKind,target:UUID?) throws {
+        guard status==control.resultingStatus,itemCount==control.itemCount,target != nil else { throw AdminFoundationControlError.invalidResponse }
+        switch kind {
+        case .jobSchedule:
+            guard scheduleId==target,let jobs,jobs.count==itemCount,Set(jobs.map(\.id)).count==itemCount,
+                jobs.map(\.ordinal)==control.occurrences.map(\.ordinal),jobs.map({AdminConfigurationProposal.date($0.scheduledAt)})==control.occurrences.map({AdminConfigurationProposal.date($0.scheduledAt)}),executionId==nil,eventId==nil,resultId==nil,resultHash==nil,appliedCount==nil,skippedCount==nil else { throw AdminFoundationControlError.invalidResponse }
+        case .jobExecute:
+            guard target==control.resourceId,executionId != nil,eventId != nil,resultId != nil,Set([target,executionId,eventId,resultId].compactMap({$0})).count==4,
+                resultHash?.range(of:"^[0-9a-f]{64}$",options:.regularExpression) != nil,
+                scheduleId==nil,jobs==nil,appliedCount==nil,skippedCount==nil else { throw AdminFoundationControlError.invalidResponse }
+        case .eventConsume:
+            guard target==control.resourceId,eventId != nil,resultHash?.range(of:"^[0-9a-f]{64}$",options:.regularExpression) != nil,
+                scheduleId==nil,jobs==nil,executionId==nil,resultId==nil,appliedCount==nil,skippedCount==nil else { throw AdminFoundationControlError.invalidResponse }
+        case .eventReplayExecute:
+            guard target==control.resourceId,let appliedCount,let skippedCount,appliedCount>=0,skippedCount>=0,appliedCount+skippedCount==itemCount,
+                scheduleId==nil,jobs==nil,executionId==nil,eventId==nil,resultId==nil,resultHash==nil else { throw AdminFoundationControlError.invalidResponse }
+        case .jobCancel:
+            guard target==control.resourceId,scheduleId==nil,jobs==nil,executionId==nil,eventId==nil,resultId==nil,resultHash==nil,appliedCount==nil,skippedCount==nil else { throw AdminFoundationControlError.invalidResponse }
+        default:throw AdminFoundationControlError.invalidResponse
+        }
+    }
+}
+
 struct AdminConfigurationCandidate: Codable, Equatable, Sendable {
     let kind: AdminConfigurationKind
     let code: String
@@ -605,8 +700,11 @@ struct AdminConfigurationCandidate: Codable, Equatable, Sendable {
     var resolved:AdminConfigurationResolved? = nil
     var archive:AdminArchiveCandidateControl? = nil
     var evidence:AdminEvidenceCandidateControl? = nil
+    var execution:AdminExecutionCandidateControl? = nil
     func validate(proposal: AdminConfigurationProposal,allowHistoricalLifecycle:Bool=false) throws {
         try proposal.validate()
+        if kind.isExecution { guard let execution else { throw AdminFoundationControlError.invalidResponse };try execution.validate(proposal:proposal) }
+        else if execution != nil { throw AdminFoundationControlError.invalidResponse }
         if kind.isEvidence { guard let evidence else { throw AdminFoundationControlError.invalidResponse };try evidence.validate(proposal:proposal) }
         else if evidence != nil { throw AdminFoundationControlError.invalidResponse }
         if kind.isArchive { guard let archive else { throw AdminFoundationControlError.invalidResponse };try archive.validate(proposal:proposal) }
@@ -682,7 +780,13 @@ struct AdminConfigurationReceipt: Codable, Equatable, Sendable {
     var archiveContentHash:String? = nil
     var copyOnly:Bool? = nil
     var evidenceControl:AdminEvidenceCandidateControl? = nil
+    var executionControl:AdminExecutionCandidateControl? = nil
+    var executionResult:AdminExecutionResult? = nil
     func validate(organization: String, preview: AdminConfigurationPreview, key: UUID) throws {
+        if kind.isExecution {
+            guard let executionControl,executionControl==preview.candidate.execution,let executionResult else { throw AdminFoundationControlError.invalidResponse }
+            try executionResult.validate(control:executionControl,kind:kind,target:targetId)
+        } else if executionControl != nil || executionResult != nil { throw AdminFoundationControlError.invalidResponse }
         if kind.isEvidence {
             guard let evidenceControl,evidenceControl==preview.candidate.evidence,
                 (kind != .evidenceNoteEdit || targetId==evidenceControl.commentId) else { throw AdminFoundationControlError.invalidResponse }
