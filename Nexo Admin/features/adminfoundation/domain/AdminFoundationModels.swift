@@ -1004,3 +1004,108 @@ protocol AdminFoundationConfigurationRepository {
 protocol AdminFoundationArchiveRepository {
     func restoreExport(organizationId:String,receipt:AdminConfigurationReceipt) async throws -> AdminArchiveExport
 }
+
+// D333_WIRE_BEGIN
+enum AdminFoundationSection: String, CaseIterable, Identifiable, Sendable {
+    case approvals = "F01", units = "F02", lifecycle = "F03", calendar = "F04"
+    case events = "F05", imports = "F06", sequences = "F07", evidence = "F08"
+    case fields = "F09", capabilities = "F10", retention = "F11"
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .approvals: return "Aprobaciones"
+        case .units: return "Unidades y empaques"
+        case .lifecycle: return "Estados y reservas"
+        case .calendar: return "Calendarios y tareas"
+        case .events: return "Eventos y reintentos"
+        case .imports: return "Importaciones revisadas"
+        case .sequences: return "Numeración operativa"
+        case .evidence: return "Notas y evidencias"
+        case .fields: return "Campos y etiquetas"
+        case .capabilities: return "Capacidades y dependencias"
+        case .retention: return "Conservación y archivo"
+        }
+    }
+    var kinds: [AdminConfigurationKind] {
+        AdminConfigurationKind.allCases.filter { $0.foundationSection == self }
+    }
+}
+
+extension AdminConfigurationKind {
+    var foundationSection: AdminFoundationSection {
+        switch self {
+        case .workflow, .workflowApprover, .workflowApproverRevoke, .workflowDelegate,
+             .workflowDelegateRevoke, .workflowEscalate: return .approvals
+        case .unit, .conversion, .packagingLevel: return .units
+        case .lifecycle: return .lifecycle
+        case .calendar, .jobRetry, .jobSchedule, .jobExecute, .jobCancel: return .calendar
+        case .eventReplay, .eventConsume, .eventReplayExecute: return .events
+        case .importStage, .importApply, .importReject: return .imports
+        case .sequence, .scopedSequence: return .sequences
+        case .evidencePolicy, .evidenceNoteAdd, .evidenceNoteEdit, .evidenceAttachment: return .evidence
+        case .field, .scopedField, .tagDefinition: return .fields
+        case .capabilityState, .capabilityDependency: return .capabilities
+        case .retention, .archivePolicy, .configurationArchive, .legalHoldPlace,
+             .legalHoldRelease, .archiveRestore: return .retention
+        }
+    }
+}
+
+struct AdminFoundationHistoryEntry: Decodable, Equatable, Identifiable, Sendable {
+    let snapshotId: UUID
+    let kind: AdminConfigurationKind
+    let code: String
+    let version: Int
+    let effectiveFrom: String
+    let effectiveUntil: String?
+    let createdAt: String
+    let checksumSha256: String
+    var id: UUID { snapshotId }
+    func validate(section: AdminFoundationSection) throws {
+        guard kind.foundationSection == section, !code.isEmpty, code.utf8.count <= 200,
+              version > 0, let start = AdminConfigurationProposal.date(effectiveFrom),
+              AdminConfigurationProposal.date(createdAt) != nil,
+              createdAt.range(of: "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{6}Z$", options: .regularExpression) != nil,
+              checksumSha256.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else {
+            throw AdminFoundationControlError.invalidResponse
+        }
+        if let end = effectiveUntil {
+            guard let date = AdminConfigurationProposal.date(end), date > start else {
+                throw AdminFoundationControlError.invalidResponse
+            }
+        }
+    }
+}
+
+struct AdminFoundationHistoryPage: Decodable, Equatable, Sendable {
+    let schemaVersion: Int
+    let organizationId: String
+    let actorMembershipId: String
+    let foundationCode: String
+    let readOnly: Bool
+    let items: [AdminFoundationHistoryEntry]
+    let hasMore: Bool
+    let nextCursor: UUID?
+    func validate(organization: String, section: AdminFoundationSection, after: UUID? = nil) throws {
+        guard schemaVersion == 1, readOnly, !organization.isEmpty, organizationId == organization,
+              !actorMembershipId.isEmpty, foundationCode == section.rawValue, items.count <= 10,
+              Set(items.map(\.id)).count == items.count,
+              !items.contains(where: { $0.id == after }),
+              hasMore ? (items.count == 10 && nextCursor == items.last?.id && nextCursor != after) : nextCursor == nil else {
+            throw AdminFoundationControlError.invalidResponse
+        }
+        for entry in items { try entry.validate(section: section) }
+        for (earlier, later) in zip(items, items.dropFirst()) {
+            guard earlier.createdAt > later.createdAt || (earlier.createdAt == later.createdAt && earlier.id.uuidString > later.id.uuidString) else {
+                throw AdminFoundationControlError.invalidResponse
+            }
+        }
+    }
+}
+// D333_WIRE_END
+
+@MainActor
+protocol AdminFoundationHistoryRepository {
+    func context(organizationId: String) throws -> String
+    func history(organizationId: String, section: AdminFoundationSection, after: UUID?) async throws -> AdminFoundationHistoryPage
+}

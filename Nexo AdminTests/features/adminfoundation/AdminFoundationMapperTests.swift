@@ -1206,3 +1206,154 @@ final class AdminFoundationImportTests:XCTestCase {
     }
     func testReceiptCannotChangeBatchIdentity() { let c=control(proposal());let result=AdminImportResult(batchId:UUID(),fileHash:c.fileHash,status:"REVIEW_REQUIRED",rowCount:1,errorCount:0,canonicalWrites:0,aliasLinks:0,sourceRetained:true,allOrNothing:true);XCTAssertThrowsError(try result.validate(control:c,kind:.importStage,target:UUID())) }
 }
+
+private func historySample(count: Int = 1, more: Bool = false, organization: String = "org", start: Int = 100) throws -> Data {
+    let rows: [[String: Any]] = (0..<count).map { offset in
+        let n = start - offset
+        return ["snapshotId": String(format: "00000000-0000-4000-8000-%012d", n),
+                "kind": "UNIT_DEFINITION", "code": "UNIT_\(n)", "version": 1,
+                "effectiveFrom": "2026-11-01T00:00:00Z", "effectiveUntil": NSNull(),
+                "createdAt": "2026-11-03T10:00:00." + String(format: "%06d", n) + "Z",
+                "checksumSha256": String(repeating: "a", count: 64)]
+    }
+    return try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "organizationId": organization,
+        "actorMembershipId": "mem", "foundationCode": "F02", "readOnly": true, "items": rows,
+        "hasMore": more, "nextCursor": more ? (rows.last?["snapshotId"] ?? NSNull()) : NSNull()])
+}
+
+@MainActor
+private final class HistoryTestRepository: AdminFoundationHistoryRepository {
+    var current = "org|actor|session"
+    var fail: AdminFoundationControlError?
+    var data = try! historySample()
+    var delayed = false
+    var pending: [CheckedContinuation<AdminFoundationHistoryPage, Error>] = []
+    func context(organizationId: String) throws -> String { current }
+    func history(organizationId: String, section: AdminFoundationSection, after: UUID?) async throws -> AdminFoundationHistoryPage {
+        if let fail { throw fail }
+        if delayed { return try await withCheckedThrowingContinuation { pending.append($0) } }
+        return try JSONDecoder().decode(AdminFoundationHistoryPage.self, from: data)
+    }
+}
+
+@MainActor
+final class AdminFoundationHistoryTests: XCTestCase {
+    private func page(_ data: Data) throws -> AdminFoundationHistoryPage {
+        try JSONDecoder().decode(AdminFoundationHistoryPage.self, from: data)
+    }
+    private func changed(_ key: String, _ value: Any) throws -> AdminFoundationHistoryPage {
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: historySample()) as? [String: Any])
+        object[key] = value
+        return try page(JSONSerialization.data(withJSONObject: object))
+    }
+    func testAllOperationsBelongToExactlyOneOfElevenSections() {
+        let grouped = AdminFoundationSection.allCases.flatMap(\.kinds)
+        XCTAssertEqual(Set(grouped), Set(AdminConfigurationKind.allCases))
+        XCTAssertEqual(grouped.count, AdminConfigurationKind.allCases.count)
+        XCTAssertTrue(AdminFoundationSection.allCases.allSatisfy { !$0.kinds.isEmpty })
+        XCTAssertEqual(AdminConfigurationKind.importApply.foundationSection, .imports)
+        XCTAssertEqual(AdminConfigurationKind.jobRetry.foundationSection, .calendar)
+    }
+    func testHistoryDecodesAndKeepsExactSnapshotIdentity() throws {
+        let value = try page(historySample())
+        try value.validate(organization: "org", section: .units)
+        XCTAssertEqual(value.items.first?.code, "UNIT_100")
+        XCTAssertTrue(value.readOnly); XCTAssertNil(value.nextCursor)
+    }
+    func testForeignOrganizationAndFoundationRejected() throws {
+        XCTAssertThrowsError(try page(historySample()).validate(organization: "other", section: .units))
+        XCTAssertThrowsError(try page(historySample()).validate(organization: "org", section: .fields))
+        XCTAssertThrowsError(try changed("foundationCode", "F09").validate(organization: "org", section: .fields))
+    }
+    func testUnknownSchemaAndMutationFlagRejected() throws {
+        XCTAssertThrowsError(try changed("schemaVersion", 2).validate(organization: "org", section: .units))
+        XCTAssertThrowsError(try changed("readOnly", false).validate(organization: "org", section: .units))
+    }
+    func testMoreRequiresFullPageAndMatchingLastCursor() throws {
+        try page(historySample(count: 10, more: true)).validate(organization: "org", section: .units)
+        XCTAssertThrowsError(try changed("hasMore", true).validate(organization: "org", section: .units))
+        XCTAssertThrowsError(try page(historySample(count: 11)).validate(organization: "org", section: .units))
+        XCTAssertThrowsError(try changed("nextCursor", UUID().uuidString).validate(organization: "org", section: .units))
+    }
+    func testMicrosecondOrderingDoesNotCollapseToMilliseconds() throws {
+        let value = try page(historySample(count: 3))
+        try value.validate(organization: "org", section: .units)
+        XCTAssertEqual(value.items.map(\.code), ["UNIT_100", "UNIT_99", "UNIT_98"])
+    }
+    func testDuplicateIdsAndRepeatedCursorRejected() throws {
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: historySample()) as? [String: Any])
+        let rows = try XCTUnwrap(object["items"] as? [[String: Any]])
+        object["items"] = rows + rows
+        XCTAssertThrowsError(try page(JSONSerialization.data(withJSONObject: object)).validate(organization: "org", section: .units))
+        let value = try page(historySample())
+        XCTAssertThrowsError(try value.validate(organization: "org", section: .units, after: value.items[0].id))
+    }
+    func testModelClearsPrivilegedHistoryOnAuthorizationFailure() async throws {
+        let repository = HistoryTestRepository(); let model = AdminFoundationHistoryViewModel(repository: repository)
+        await model.load(organization: "org", section: .units); XCTAssertEqual(model.entries.count, 1)
+        repository.fail = .rejected(403)
+        await model.load(organization: "org", section: .units)
+        XCTAssertTrue(model.entries.isEmpty); XCTAssertFalse(model.verified); XCTAssertNotNil(model.message)
+    }
+    func testPaginationAppendsDisjointRows() async throws {
+        let repository = HistoryTestRepository(); repository.data = try historySample(count: 10, more: true)
+        let model = AdminFoundationHistoryViewModel(repository: repository)
+        await model.load(organization: "org", section: .units)
+        repository.data = try historySample(count: 1, start: 90)
+        await model.load(organization: "org", section: .units, more: true)
+        XCTAssertEqual(model.entries.count, 11); XCTAssertNil(model.nextCursor)
+    }
+    func testPaginationRejectsContextChangeAndClearsOldRows() async throws {
+        let repository = HistoryTestRepository(); repository.data = try historySample(count: 10, more: true)
+        let model = AdminFoundationHistoryViewModel(repository: repository)
+        await model.load(organization: "org", section: .units)
+        repository.current = "org|other|session"
+        await model.load(organization: "org", section: .units, more: true)
+        XCTAssertTrue(model.entries.isEmpty); XCTAssertFalse(model.verified)
+    }
+    func testLateResponseCannotRepopulateAfterLeavingScreen() async throws {
+        let repository = HistoryTestRepository(); repository.delayed = true
+        let model = AdminFoundationHistoryViewModel(repository: repository)
+        let task = Task { await model.load(organization: "org", section: .units) }
+        while repository.pending.isEmpty { await Task.yield() }
+        model.invalidate()
+        repository.pending.removeFirst().resume(returning: try page(historySample()))
+        await task.value
+        XCTAssertTrue(model.entries.isEmpty); XCTAssertFalse(model.verified)
+    }
+    func testTransportUsesFrozenTenantGetAndNoScopeOverrides() async throws {
+        let expiry = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600))
+        let tokens = SessionTokens(accessToken: "token", accessTokenExpiresAt: expiry, refreshToken: "refresh", refreshTokenExpiresAt: expiry, sessionId: "session", userId: "actor", mustChangePassword: false)
+        let repo = RemoteAdminFoundationConfigurationRepository(baseURL: URL(string: "https://nexo.example.invalid")!, tokenStore: InMemoryAuthTokenStore(tokens: tokens), organizationStore: InMemoryOrganizationSelectionStore(selectedOrganizationId: "org"), protocolClasses: [FoundationControlURLProtocol.self])
+        defer { FoundationControlURLProtocol.handler = nil }
+        FoundationControlURLProtocol.handler = { request in
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertEqual(request.url?.path, "/api/v1/admin/foundations/history/F02")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Organization-Id"), "org")
+            XCTAssertNil(request.value(forHTTPHeaderField: "X-Branch-Id")); XCTAssertNil(request.httpBody)
+            XCTAssertNil(request.url?.query); XCTAssertFalse(request.httpShouldHandleCookies)
+            return (200, try historySample(), ["Content-Type": "application/json", "Cache-Control": "no-store"])
+        }
+        _ = try await repo.history(organizationId: "org", section: .units, after: nil)
+    }
+    func testImportLargerThanEightKiBReachesServerWithinDeclaredLimit() async throws {
+        let expiry = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600))
+        let tokens = SessionTokens(accessToken: "token", accessTokenExpiresAt: expiry, refreshToken: "refresh", refreshTokenExpiresAt: expiry, sessionId: "session", userId: "actor", mustChangePassword: false)
+        let repo = RemoteAdminFoundationConfigurationRepository(baseURL: URL(string: "https://nexo.example.invalid")!, tokenStore: InMemoryAuthTokenStore(tokens: tokens), organizationStore: InMemoryOrganizationSelectionStore(selectedOrganizationId: "org"), protocolClasses: [FoundationControlURLProtocol.self])
+        let source = "{\"schemaVersion\":1,\"rows\":[{\"sourceIdentifier\":\"kg\",\"code\":\"KG\",\"category\":\"MASS\",\"symbol\":\"kg\",\"decimalScale\":\"3\",\"rounding\":\"HALF_EVEN\"}]}" + String(repeating: " ", count: 20000)
+        let proposal = AdminConfigurationProposal(kind: .importStage, code: "IMPORT_LARGE", expectedVersion: 0, reason: "Validar archivo dentro del límite", validFrom: ISO8601DateFormatter().string(from: Date().addingTimeInterval(-60)), validUntil: expiry, values: ["sourceName": "units.json", "locale": "es-EC", "timeZone": "America/Guayaquil", "sourceJson": source])
+        try proposal.validate()
+        var called = false
+        defer { FoundationControlURLProtocol.handler = nil }
+        FoundationControlURLProtocol.handler = { request in
+            called = true
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(request.url?.path, "/api/v1/admin/foundations/imports/previews")
+            return (403, Data("{}".utf8), ["Content-Type": "application/json", "Cache-Control": "no-store"])
+        }
+        do { _ = try await repo.preview(organizationId: "org", proposal: proposal); XCTFail("Expected the simulated server denial") }
+        catch { XCTAssertEqual(error as? AdminFoundationControlError, .rejected(403)) }
+        XCTAssertTrue(called)
+    }
+
+}

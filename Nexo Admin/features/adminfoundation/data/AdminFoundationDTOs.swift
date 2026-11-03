@@ -155,7 +155,7 @@ final class RemoteAdminFoundationControlRepository: AdminFoundationControlReposi
 }
 
 @MainActor
-final class RemoteAdminFoundationConfigurationRepository: AdminFoundationConfigurationRepository,AdminFoundationArchiveRepository {
+final class RemoteAdminFoundationConfigurationRepository: AdminFoundationConfigurationRepository,AdminFoundationArchiveRepository,AdminFoundationHistoryRepository {
     private let baseURL: URL
     private let tokenStore: AuthTokenStorage
     private let organizationStore: OrganizationSelectionStoring
@@ -182,7 +182,7 @@ final class RemoteAdminFoundationConfigurationRepository: AdminFoundationConfigu
         let frozen=try context(organizationId:organizationId)
         guard let parts=URLComponents(url:baseURL,resolvingAgainstBaseURL:false), parts.user == nil,parts.password == nil,parts.query == nil,parts.fragment == nil,
               parts.scheme == "https" || (parts.scheme == "http" && ["localhost","127.0.0.1","::1","[::1]"].contains(parts.host ?? "")),
-              let tokens=try tokenStore.readTokens(),body.count<=8192 else { throw AdminFoundationControlError.contextChanged }
+              let tokens=try tokenStore.readTokens(),body.count <= (kind.isImport ? 131072 : 8192) else { throw AdminFoundationControlError.contextChanged }
         var request=URLRequest(url:baseURL.appendingNexoPath("/api/v1/admin/foundations/"+kind.routeGroup+"/"+path),cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:20)
         request.httpMethod="POST";request.httpBody=body;request.httpShouldHandleCookies=false
         request.setValue("Bearer "+tokens.accessToken,forHTTPHeaderField:"Authorization")
@@ -197,7 +197,7 @@ final class RemoteAdminFoundationConfigurationRepository: AdminFoundationConfigu
         guard try context(organizationId:organizationId)==frozen,!Task.isCancelled else { throw AdminFoundationControlError.contextChanged }
         guard let http=response as? HTTPURLResponse else { throw AdminFoundationControlError.invalidResponse }
         guard http.statusCode==200 else { throw AdminFoundationControlError.rejected(http.statusCode) }
-        guard data.count<=32768,http.mimeType=="application/json",http.value(forHTTPHeaderField:"Cache-Control")?.contains("no-store")==true,
+        guard data.count <= (kind.isImport ? 262144 : 32768),http.mimeType=="application/json",http.value(forHTTPHeaderField:"Cache-Control")?.contains("no-store")==true,
               let decoded=try? JSONDecoder().decode(T.self,from:data) else { throw AdminFoundationControlError.invalidResponse }
         return decoded
     }
@@ -224,6 +224,38 @@ final class RemoteAdminFoundationConfigurationRepository: AdminFoundationConfigu
         let exported=try JSONDecoder().decode(AdminArchiveExport.self,from:bytes)
         _=try exported.validatedData(organization:organizationId,restore:restoreId,expectedSource:source,expectedVersion:version,expectedManifest:manifest,expectedHash:checksum)
         return exported
+    }
+
+    func history(organizationId: String, section: AdminFoundationSection, after: UUID?) async throws -> AdminFoundationHistoryPage {
+        let frozen = try context(organizationId: organizationId)
+        guard let parts = URLComponents(url: baseURL, resolvingAgainstBaseURL: false),
+              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
+              parts.scheme == "https" || (parts.scheme == "http" && ["localhost","127.0.0.1","::1","[::1]"].contains(parts.host ?? "")),
+              let tokens = try tokenStore.readTokens() else { throw AdminFoundationControlError.contextChanged }
+        let suffix = after.map { "/" + $0.uuidString.lowercased() } ?? ""
+        var request = URLRequest(url: baseURL.appendingNexoPath("/api/v1/admin/foundations/history/" + section.rawValue + suffix),
+                                 cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        request.httpMethod = "GET"; request.httpShouldHandleCookies = false
+        request.setValue("Bearer " + tokens.accessToken, forHTTPHeaderField: "Authorization")
+        request.setValue(organizationId, forHTTPHeaderField: "X-Organization-Id")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        let data: Data; let response: URLResponse
+        do { (data, response) = try await session.data(for: request, delegate: APICommandRedirectPolicy()) }
+        catch {
+            guard try context(organizationId: organizationId) == frozen else { throw AdminFoundationControlError.contextChanged }
+            throw AdminFoundationControlError.unavailable
+        }
+        guard try context(organizationId: organizationId) == frozen, !Task.isCancelled else { throw AdminFoundationControlError.contextChanged }
+        guard let http = response as? HTTPURLResponse else { throw AdminFoundationControlError.invalidResponse }
+        guard http.statusCode == 200 else { throw AdminFoundationControlError.rejected(http.statusCode) }
+        guard data.count <= 131072, http.mimeType == "application/json",
+              http.value(forHTTPHeaderField: "Cache-Control")?.contains("no-store") == true,
+              let page = try? JSONDecoder().decode(AdminFoundationHistoryPage.self, from: data) else {
+            throw AdminFoundationControlError.invalidResponse
+        }
+        try page.validate(organization: organizationId, section: section, after: after)
+        return page
     }
 
     func preview(organizationId: String, proposal: AdminConfigurationProposal) async throws -> AdminConfigurationPreview {

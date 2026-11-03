@@ -910,7 +910,7 @@ struct AdminFoundationControlView: View {
             Section {
                 if canConfigure, let configurationRepository {
                     NavigationLink("Configurar fundamentos") {
-                        AdminFoundationConfigurationView(repository: configurationRepository, organizationId: organizationId)
+                        AdminFoundationConfigurationCatalogView(repository: configurationRepository, organizationId: organizationId)
                     }
                 }
                 Text("Consulta el estado y el historial de los fundamentos de tu organización.")
@@ -1116,7 +1116,10 @@ struct AdminFoundationConfigurationView: View {
     @State private var ends=Date().addingTimeInterval(86400*365)
     @State private var values=AdminConfigurationKind.unit.defaults
     @Environment(\.scenePhase) private var scenePhase
-    init(repository:any AdminFoundationConfigurationRepository,organizationId:String) {
+    init(repository:any AdminFoundationConfigurationRepository,organizationId:String,initialKind:AdminConfigurationKind = .unit) {
+        _kind = State(initialValue: initialKind)
+        _values = State(initialValue: initialKind.defaults)
+        _code = State(initialValue: initialKind.isImport ? "IMPORT_" + String(UUID().uuidString.replacingOccurrences(of:"-",with:"").prefix(16)) : initialKind == .evidencePolicy ? "ADMIN_CONFIGURATION" : "")
         self.organizationId=organizationId
         _model=StateObject(wrappedValue:AdminFoundationConfigurationViewModel(repository:repository))
     }
@@ -1129,7 +1132,7 @@ struct AdminFoundationConfigurationView: View {
     var body:some View {
         Form {
             Section("Configuración") {
-                Picker("Tipo",selection:$kind) { ForEach(AdminConfigurationKind.allCases) { Text($0.title).tag($0) } }
+                Picker("Tipo",selection:$kind) { ForEach(kind.foundationSection.kinds) { Text($0.title).tag($0) } }
                 TextField(kind.isExecution ? kind.executionCodeLabel : kind.isEvidence ? kind.evidenceCodeLabel : kind.isArchive ? kind.archiveCodeLabel : kind.isWorkflowControl ? kind.workflowCodeLabel : kind == .jobRetry ? "Identificador de la tarea" : kind == .eventReplay ? "Código del consumidor registrado" : kind.isCapability ? "Código de la capacidad existente" : "Código",text:$code).textInputAutocapitalization((kind.isCapability || kind.isRecovery || kind.isWorkflowControl || kind.archiveImmediate || kind.evidenceImmediate || (kind.isExecution && kind != .jobSchedule)) ? .never : .characters).autocorrectionDisabled()
                 TextField((kind.isCapability || kind.isRecovery || kind.isWorkflowControl || kind.archiveImmediate || kind.evidenceImmediate || kind.isExecution) ? "Revisión de control actual (0 para la primera)" : "Versión actual (0 para crear)",text:$version).keyboardType(.numberPad)
                 TextField("Motivo del cambio",text:$reason,axis:.vertical)
@@ -1402,4 +1405,168 @@ struct AdminArchiveDocument:FileDocument {
         self.data=data
     }
     func fileWrapper(configuration:WriteConfiguration) throws -> FileWrapper { FileWrapper(regularFileWithContents:data) }
+}
+
+@MainActor
+final class AdminFoundationHistoryViewModel: ObservableObject {
+    @Published private(set) var entries: [AdminFoundationHistoryEntry] = []
+    @Published private(set) var isLoading = false
+    @Published private(set) var message: String?
+    @Published private(set) var verified = false
+    @Published private(set) var nextCursor: UUID?
+    private let repository: any AdminFoundationHistoryRepository
+    private var generation = 0
+    private var frozenContext: String?
+    private var membership: String?
+    init(repository: any AdminFoundationHistoryRepository) { self.repository = repository }
+    func invalidate() {
+        generation += 1; entries = []; nextCursor = nil; message = nil
+        isLoading = false; verified = false; frozenContext = nil; membership = nil
+    }
+    func load(organization: String, section: AdminFoundationSection, more: Bool = false) async {
+        if more && (isLoading || nextCursor == nil) { return }
+        let cursor = more ? nextCursor : nil
+        if !more { invalidate() }
+        generation += 1; let request = generation
+        isLoading = true; message = nil
+        defer { if generation == request { isLoading = false } }
+        do {
+            let context = try repository.context(organizationId: organization)
+            if more && frozenContext != context { throw AdminFoundationControlError.contextChanged }
+            let page = try await repository.history(organizationId: organization, section: section, after: cursor)
+            try page.validate(organization: organization, section: section, after: cursor)
+            guard generation == request, !Task.isCancelled else { return }
+            guard try repository.context(organizationId: organization) == context,
+                  !more || membership == page.actorMembershipId else { throw AdminFoundationControlError.contextChanged }
+            if more {
+                let current = Set(entries.map(\.id))
+                guard current.isDisjoint(with: page.items.map(\.id)) else { throw AdminFoundationControlError.invalidResponse }
+                if let last = entries.last, let first = page.items.first {
+                    guard last.createdAt > first.createdAt || (last.createdAt == first.createdAt && last.id.uuidString > first.id.uuidString) else {
+                        throw AdminFoundationControlError.invalidResponse
+                    }
+                }
+                entries += page.items
+            } else { entries = page.items }
+            frozenContext = context; membership = page.actorMembershipId
+            nextCursor = page.nextCursor; verified = true
+        } catch {
+            guard generation == request, !Task.isCancelled else { return }
+            // A failed authorization or response cannot leave previously privileged rows visible.
+            entries = []; nextCursor = nil; verified = false; frozenContext = nil; membership = nil
+            message = (error as? AdminFoundationControlError)?.errorDescription ?? AdminFoundationControlError.unavailable.errorDescription
+        }
+    }
+}
+
+struct AdminFoundationConfigurationCatalogView: View {
+    let repository: any AdminFoundationConfigurationRepository
+    let organizationId: String
+    var body: some View {
+        List {
+            Section {
+                Text("Elige el área y la operación. Los cambios se preparan en una vista previa y se aplican solo al confirmar.")
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(AdminFoundationSection.allCases) { section in
+                Section(section.title) {
+                    if let historyRepository = repository as? any AdminFoundationHistoryRepository {
+                        NavigationLink {
+                            AdminFoundationHistoryView(repository: historyRepository, organizationId: organizationId, section: section)
+                        } label: { Label("Consultar historial", systemImage: "clock.arrow.circlepath") }
+                    }
+                    ForEach(section.kinds) { kind in
+                        NavigationLink(kind.title) {
+                            AdminFoundationConfigurationView(repository: repository, organizationId: organizationId, initialKind: kind)
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("Configurar fundamentos")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+struct AdminFoundationHistoryView: View {
+    let organizationId: String
+    let section: AdminFoundationSection
+    @StateObject private var model: AdminFoundationHistoryViewModel
+    @Environment(\.scenePhase) private var scenePhase
+    init(repository: any AdminFoundationHistoryRepository, organizationId: String, section: AdminFoundationSection) {
+        self.organizationId = organizationId; self.section = section
+        _model = StateObject(wrappedValue: AdminFoundationHistoryViewModel(repository: repository))
+    }
+    var body: some View {
+        List {
+            Section {
+                Text("Versiones confirmadas. La vigencia guardada pertenece a cada versión; el estado operativo actual se consulta en su módulo.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Button("Actualizar historial") { Task { await model.load(organization: organizationId, section: section) } }
+                    .disabled(model.isLoading)
+                if model.isLoading { ProgressView("Consultando historial") }
+                if let message = model.message { Text(message).foregroundStyle(.red) }
+                if model.verified && model.entries.isEmpty {
+                    Text("Todavía no hay configuraciones confirmadas en esta área.").foregroundStyle(.secondary)
+                }
+            }
+            ForEach(model.entries) { entry in
+                Section {
+                    DisclosureGroup {
+                        AdminFoundationHistoryDetailView(entry: entry)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(entry.kind.title).font(.headline)
+                            Text(entry.code).lineLimit(2)
+                            Text("Versión \(entry.version)").font(.caption).foregroundStyle(.secondary)
+                            if let date = AdminConfigurationProposal.date(entry.createdAt) {
+                                Text(date, format: .dateTime.day().month().year().hour().minute()).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+            if model.nextCursor != nil {
+                Button("Cargar versiones anteriores") { Task { await model.load(organization: organizationId, section: section, more: true) } }
+                    .disabled(model.isLoading)
+            }
+        }
+        .navigationTitle(section.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .task(id: organizationId) { await model.load(organization: organizationId, section: section) }
+        .refreshable { await model.load(organization: organizationId, section: section) }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { Task { await model.load(organization: organizationId, section: section) } }
+            else { model.invalidate() }
+        }
+        .onDisappear { model.invalidate() }
+    }
+}
+
+private struct AdminFoundationHistoryDetailView: View {
+    let entry: AdminFoundationHistoryEntry
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Group {
+                LabeledContent("Configuración", value: entry.kind.title)
+                LabeledContent("Código", value: entry.code)
+                LabeledContent("Versión", value: String(entry.version))
+                dateRow("Confirmada", entry.createdAt)
+                dateRow("Vigencia desde", entry.effectiveFrom)
+                if let end = entry.effectiveUntil { dateRow("Vigencia hasta", end) }
+                else { Text("Sin fecha final guardada") }
+            }
+            Group {
+                Text("El historial es de consulta. Esta pantalla no modifica ni vuelve a activar una configuración.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+    }
+    private func dateRow(_ title: String, _ value: String) -> some View {
+        LabeledContent(title) {
+            if let date = AdminConfigurationProposal.date(value) {
+                Text(date, format: .dateTime.day().month().year().hour().minute())
+            }
+        }
+    }
 }
