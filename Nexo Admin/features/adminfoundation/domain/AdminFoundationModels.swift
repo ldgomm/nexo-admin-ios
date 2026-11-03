@@ -309,6 +309,8 @@ enum AdminConfigurationKind: String, Codable, CaseIterable, Identifiable, Sendab
     case evidencePolicy="EVIDENCE_POLICY",evidenceNoteAdd="EVIDENCE_NOTE_ADD",evidenceNoteEdit="EVIDENCE_NOTE_EDIT",evidenceAttachment="EVIDENCE_ATTACHMENT"
     case jobSchedule="JOB_SCHEDULE",jobExecute="JOB_EXECUTE",jobCancel="JOB_CANCEL",eventConsume="EVENT_CONSUME",eventReplayExecute="EVENT_REPLAY_EXECUTE"
     case packagingLevel="PACKAGING_LEVEL",scopedSequence="SCOPED_SEQUENCE",scopedField="SCOPED_FIELD_DEFINITION",tagDefinition="TAG_DEFINITION"
+    case importStage="UNIT_IMPORT_STAGE",importApply="UNIT_IMPORT_APPLY",importReject="UNIT_IMPORT_REJECT"
+    var isImport:Bool { [.importStage,.importApply,.importReject].contains(self) }
     var isDefinition:Bool { [.packagingLevel,.scopedSequence,.scopedField,.tagDefinition].contains(self) }
     var isExecution:Bool { [.jobSchedule,.jobExecute,.jobCancel,.eventConsume,.eventReplayExecute].contains(self) }
     var executionCodeLabel:String { switch self { case .jobSchedule:return "Código del plan";case .jobExecute:return "Identificador de la tarea";case .jobCancel:return "Identificador del plan";case .eventConsume:return "Identificador de la entrega";default:return "Identificador del replay aprobado" } }
@@ -323,11 +325,13 @@ enum AdminConfigurationKind: String, Codable, CaseIterable, Identifiable, Sendab
     var workflowCodeLabel:String { switch self { case .workflowApprover:return "Identificador de la política de aprobación";case .workflowDelegateRevoke:return "Identificador de la delegación";case .workflowEscalate:return "Identificador de la escalación pendiente";default:return "Identificador de la concesión de aprobación" } }
     var isRecovery:Bool { self == .jobRetry || self == .eventReplay }
     var isCapability:Bool { self == .capabilityState || self == .capabilityDependency }
-    var routeGroup:String { switch self { case .packagingLevel,.scopedSequence,.scopedField,.tagDefinition:return "definitions"; case .jobSchedule,.jobExecute,.jobCancel,.eventConsume,.eventReplayExecute:return "executions"; case .evidencePolicy,.evidenceNoteAdd,.evidenceNoteEdit,.evidenceAttachment:return "evidence"; case .archivePolicy,.configurationArchive,.legalHoldPlace,.legalHoldRelease,.archiveRestore:return "archives"; case .workflowApprover,.workflowApproverRevoke,.workflowDelegate,.workflowDelegateRevoke,.workflowEscalate:return "workflows"; case .jobRetry,.eventReplay:return "recoveries"; case .capabilityState,.capabilityDependency:return "capabilities";case .workflow,.lifecycle,.calendar,.retention: return "policies";default:return "configuration" } }
+    var routeGroup:String { switch self { case .importStage,.importApply,.importReject:return "imports"; case .packagingLevel,.scopedSequence,.scopedField,.tagDefinition:return "definitions"; case .jobSchedule,.jobExecute,.jobCancel,.eventConsume,.eventReplayExecute:return "executions"; case .evidencePolicy,.evidenceNoteAdd,.evidenceNoteEdit,.evidenceAttachment:return "evidence"; case .archivePolicy,.configurationArchive,.legalHoldPlace,.legalHoldRelease,.archiveRestore:return "archives"; case .workflowApprover,.workflowApproverRevoke,.workflowDelegate,.workflowDelegateRevoke,.workflowEscalate:return "workflows"; case .jobRetry,.eventReplay:return "recoveries"; case .capabilityState,.capabilityDependency:return "capabilities";case .workflow,.lifecycle,.calendar,.retention: return "policies";default:return "configuration" } }
     var id: String { rawValue }
-    var title: String { switch self { case .packagingLevel:return "Empaque de producto";case .scopedSequence:return "Numeración por ámbito";case .scopedField:return "Campo con permiso de consulta";case .tagDefinition:return "Etiqueta"; case .jobSchedule:return "Programar revisión de configuración";case .jobExecute:return "Ejecutar revisión pendiente";case .jobCancel:return "Cancelar tareas pendientes del plan";case .eventConsume:return "Procesar resultado de revisión";case .eventReplayExecute:return "Ejecutar replay aprobado"; case .evidencePolicy:return "Política de notas y evidencia";case .evidenceNoteAdd:return "Añadir nota de revisión";case .evidenceNoteEdit:return "Corregir nota conservando historial";case .evidenceAttachment:return "Vincular evidencia validada"; case .archivePolicy:return "Política de archivo";case .configurationArchive:return "Archivar una copia de configuración";case .legalHoldPlace:return "Establecer retención legal";case .legalHoldRelease:return "Liberar retención legal";case .archiveRestore:return "Recuperar copia archivada"; case .workflowApprover:return "Asignar aprobador";case .workflowApproverRevoke:return "Revocar aprobador";case .workflowDelegate:return "Delegar aprobación";case .workflowDelegateRevoke:return "Revocar delegación";case .workflowEscalate:return "Escalar aprobación pendiente"; case .jobRetry:return "Reintentar una tarea";case .eventReplay:return "Preparar replay de eventos"; case .unit: return "Unidad"; case .conversion: return "Conversión"; case .sequence: return "Numeración operativa"; case .field: return "Campo personalizado";case .workflow:return "Política de aprobación";case .lifecycle:return "Política de estados";case .calendar:return "Calendario laboral";case .retention:return "Política de conservación";case .capabilityState:return "Estado de una capacidad";case .capabilityDependency:return "Dependencia de una capacidad" } }
-    var owner: String { switch self { case .packagingLevel:return "foundation.quantity";case .scopedSequence:return "integration";case .scopedField,.tagDefinition:return "foundation.custom_fields"; case .jobSchedule,.jobExecute,.jobCancel:return "foundation.scheduler";case .eventConsume,.eventReplayExecute:return "integration"; case .evidencePolicy,.evidenceNoteAdd,.evidenceNoteEdit,.evidenceAttachment:return "foundation.evidence"; case .archivePolicy,.configurationArchive,.legalHoldPlace,.legalHoldRelease,.archiveRestore:return "foundation.retention"; case .workflowApprover,.workflowApproverRevoke,.workflowDelegate,.workflowDelegateRevoke,.workflowEscalate:return "foundation.workflow"; case .jobRetry:return "foundation.scheduler";case .eventReplay:return "integration"; case .unit, .conversion: return "foundation.quantity"; case .sequence: return "integration"; case .field: return "foundation.custom_fields";case .workflow:return "foundation.workflow";case .lifecycle:return "foundation.lifecycle";case .calendar:return "foundation.scheduler";case .retention:return "foundation.retention";case .capabilityState,.capabilityDependency:return "platform.capability_graph" } }
+    var title: String { switch self { case .importStage:return "Importar unidades para revisión";case .importApply:return "Aplicar importación revisada";case .importReject:return "Rechazar importación"; case .packagingLevel:return "Empaque de producto";case .scopedSequence:return "Numeración por ámbito";case .scopedField:return "Campo con permiso de consulta";case .tagDefinition:return "Etiqueta"; case .jobSchedule:return "Programar revisión de configuración";case .jobExecute:return "Ejecutar revisión pendiente";case .jobCancel:return "Cancelar tareas pendientes del plan";case .eventConsume:return "Procesar resultado de revisión";case .eventReplayExecute:return "Ejecutar replay aprobado"; case .evidencePolicy:return "Política de notas y evidencia";case .evidenceNoteAdd:return "Añadir nota de revisión";case .evidenceNoteEdit:return "Corregir nota conservando historial";case .evidenceAttachment:return "Vincular evidencia validada"; case .archivePolicy:return "Política de archivo";case .configurationArchive:return "Archivar una copia de configuración";case .legalHoldPlace:return "Establecer retención legal";case .legalHoldRelease:return "Liberar retención legal";case .archiveRestore:return "Recuperar copia archivada"; case .workflowApprover:return "Asignar aprobador";case .workflowApproverRevoke:return "Revocar aprobador";case .workflowDelegate:return "Delegar aprobación";case .workflowDelegateRevoke:return "Revocar delegación";case .workflowEscalate:return "Escalar aprobación pendiente"; case .jobRetry:return "Reintentar una tarea";case .eventReplay:return "Preparar replay de eventos"; case .unit: return "Unidad"; case .conversion: return "Conversión"; case .sequence: return "Numeración operativa"; case .field: return "Campo personalizado";case .workflow:return "Política de aprobación";case .lifecycle:return "Política de estados";case .calendar:return "Calendario laboral";case .retention:return "Política de conservación";case .capabilityState:return "Estado de una capacidad";case .capabilityDependency:return "Dependencia de una capacidad" } }
+    var owner: String { switch self { case .importStage,.importApply,.importReject:return "foundation.data_quality"; case .packagingLevel:return "foundation.quantity";case .scopedSequence:return "integration";case .scopedField,.tagDefinition:return "foundation.custom_fields"; case .jobSchedule,.jobExecute,.jobCancel:return "foundation.scheduler";case .eventConsume,.eventReplayExecute:return "integration"; case .evidencePolicy,.evidenceNoteAdd,.evidenceNoteEdit,.evidenceAttachment:return "foundation.evidence"; case .archivePolicy,.configurationArchive,.legalHoldPlace,.legalHoldRelease,.archiveRestore:return "foundation.retention"; case .workflowApprover,.workflowApproverRevoke,.workflowDelegate,.workflowDelegateRevoke,.workflowEscalate:return "foundation.workflow"; case .jobRetry:return "foundation.scheduler";case .eventReplay:return "integration"; case .unit, .conversion: return "foundation.quantity"; case .sequence: return "integration"; case .field: return "foundation.custom_fields";case .workflow:return "foundation.workflow";case .lifecycle:return "foundation.lifecycle";case .calendar:return "foundation.scheduler";case .retention:return "foundation.retention";case .capabilityState,.capabilityDependency:return "platform.capability_graph" } }
     var defaults: [String:String] { switch self {
+        case .importStage:return ["sourceName":"","locale":"","timeZone":"","sourceJson":""]
+        case .importApply,.importReject:return ["batchId":"","duplicatePolicy":"REQUIRE_REVIEW"]
         case .packagingLevel:return ["productId":"","packagingUnitId":"","containedUnitId":"","containedQuantity":"1","barcode":""]
         case .scopedSequence:return ["scopeType":"ORGANIZATION","scopeId":"","ownerType":"PURCHASE_ORDER","period":"NONE","prefix":"PO","padding":"6","initialValue":"1"]
         case .scopedField:return ["ownerType":"PRODUCT","valueType":"text","required":"false","indexPolicy":"NONE","permissionScope":"business.catalog.view","enumValues":""]
@@ -378,7 +382,7 @@ struct AdminConfigurationProposal: Codable, Equatable, Sendable {
     func validate() throws {
         guard code.range(of:(kind == .jobRetry || kind.isWorkflowControl || kind.archiveImmediate || kind.evidenceImmediate || (kind.isExecution && kind != .jobSchedule)) ? "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" : kind == .jobSchedule ? "^[A-Z][A-Z0-9_]{2,47}$" : kind == .eventReplay ? "^[a-z][a-z0-9_.:-]{2,191}$" : kind.isCapability ? "^[A-Za-z][A-Za-z0-9_.-]{0,79}$" : "^[A-Z][A-Z0-9_]{0,31}$", options:.regularExpression) != nil,
               (0...999999999).contains(expectedVersion), (8...500).contains(reason.trimmingCharacters(in:.whitespacesAndNewlines).count),
-              Set(values.keys) == Set(kind.defaults.keys), values.allSatisfy({ pair in (!pair.value.isEmpty || (kind == .packagingLevel && pair.key == "barcode") || (kind == .scopedSequence && pair.key == "scopeId") || (kind == .scopedField && pair.key == "enumValues")) && pair.value.count <= (kind.isEvidence ? 2000 : kind.isDefinition ? 1200 : 160) }),
+              Set(values.keys) == Set(kind.defaults.keys), values.allSatisfy({ pair in (!pair.value.isEmpty || (kind == .packagingLevel && pair.key == "barcode") || (kind == .scopedSequence && pair.key == "scopeId") || (kind == .scopedField && pair.key == "enumValues")) && pair.value.utf8.count <= (kind.isImport ? 32768 : kind.isEvidence ? 2000 : kind.isDefinition ? 1200 : 160) }),
               Self.date(validFrom) != nil,
               ((kind == .sequence || kind == .scopedSequence || kind.isCapability || kind.isRecovery || kind.workflowImmediate || kind.archiveImmediate || kind.evidenceImmediate || kind.isExecution) ? validUntil.isEmpty : (Self.date(validUntil).map { $0 > Self.date(validFrom)! } ?? false))
         else { throw AdminFoundationControlError.invalidResponse }
@@ -388,6 +392,17 @@ struct AdminConfigurationProposal: Codable, Equatable, Sendable {
     private func validatePolicyValues() throws {
         let domains=["commerce","procurement","inventory","finance","hr","production","logistics"]
         switch kind {
+        case .importStage:
+            guard expectedVersion==0,let name=values["sourceName"],name.range(of:"^[A-Za-z0-9][A-Za-z0-9._ -]{0,79}$",options:.regularExpression) != nil,
+                let locale=values["locale"],locale.range(of:"^[a-z]{2,3}-[A-Z]{2}$",options:.regularExpression) != nil,
+                TimeZone(identifier:values["timeZone"] ?? "") != nil,
+                let bytes=values["sourceJson"]?.data(using:.utf8),bytes.count<=32768,
+                let document=(try? JSONSerialization.jsonObject(with:bytes)) as? [String:Any],
+                Set(document.keys)==Set(["schemaVersion","rows"]),document["schemaVersion"] as? Int == 1,
+                let rows=document["rows"] as? [Any],(1...50).contains(rows.count)
+            else { throw AdminFoundationControlError.invalidResponse }
+        case .importApply,.importReject:
+            guard expectedVersion==0,Self.lowerUUID(values["batchId"] ?? ""),["REQUIRE_REVIEW","LINK_IDENTICAL"].contains(values["duplicatePolicy"] ?? "") else { throw AdminFoundationControlError.invalidResponse }
         case .packagingLevel:
             guard ["productId","packagingUnitId","containedUnitId"].allSatisfy({ Self.lowerUUID(values[$0] ?? "") }),values["packagingUnitId"] != values["containedUnitId"],
                 let quantity=values["containedQuantity"],quantity.range(of:"^[0-9]{1,18}([.][0-9]{1,12})?$",options:.regularExpression) != nil,
@@ -754,6 +769,71 @@ struct AdminDefinitionControl:Codable,Equatable,Sendable {
     }
 }
 
+struct AdminImportRow: Codable,Equatable,Sendable,Identifiable {
+    let rowNumber:Int
+    let sourceIdentifier:String
+    let code:String
+    let decision:String
+    let error:String?
+    let targetId:UUID?
+    var id:Int { rowNumber }
+    var summary:String {
+        switch decision { case "CREATE":return "Crear unidad";case "LINK_IDENTICAL":return "Vincular con la unidad existente";default:return error ?? "Fila rechazada" }
+    }
+}
+struct AdminImportControl: Codable,Equatable,Sendable {
+    let batchId:UUID?
+    let fileHash:String
+    let duplicatePolicy:String
+    let rowCount:Int
+    let createCount:Int
+    let matchCount:Int
+    let errorCount:Int
+    let sourceRetained:Bool
+    let allOrNothing:Bool
+    let canonicalOwner:String
+    let masterUpdatesAllowed:Bool
+    let rows:[AdminImportRow]
+    func validate(proposal:AdminConfigurationProposal) throws {
+        guard (1...50).contains(rowCount),rows.count==rowCount,createCount>=0,matchCount>=0,errorCount>=0,
+            createCount+matchCount+errorCount==rowCount,sourceRetained,allOrNothing,!masterUpdatesAllowed,canonicalOwner=="foundation.quantity",
+            fileHash.range(of:"^[0-9a-f]{64}$",options:.regularExpression) != nil,
+            rows.map(\.rowNumber)==Array(1...rowCount),
+            rows.filter({$0.decision=="CREATE"}).count==createCount,
+            rows.filter({$0.decision=="LINK_IDENTICAL"}).count==matchCount,
+            rows.filter({$0.decision=="REJECT"}).count==errorCount,
+            rows.allSatisfy({["CREATE","LINK_IDENTICAL","REJECT"].contains($0.decision) && ($0.decision=="REJECT") == ($0.error != nil) && ($0.decision != "LINK_IDENTICAL" || $0.targetId != nil)})
+        else { throw AdminFoundationControlError.invalidResponse }
+        if proposal.kind == .importStage {
+            let original=Data((proposal.values["sourceJson"] ?? "").utf8)
+            guard batchId==nil,duplicatePolicy=="REQUIRE_REVIEW",fileHash==SHA256.hash(data:original).map({String(format:"%02x",$0)}).joined() else { throw AdminFoundationControlError.invalidResponse }
+        } else {
+            guard batchId==UUID(uuidString:proposal.values["batchId"] ?? ""),batchId != nil,duplicatePolicy==proposal.values["duplicatePolicy"] else { throw AdminFoundationControlError.invalidResponse }
+            if proposal.kind == .importApply {
+                guard errorCount==0,matchCount==0 || duplicatePolicy=="LINK_IDENTICAL" else { throw AdminFoundationControlError.invalidResponse }
+            }
+        }
+    }
+}
+struct AdminImportResult: Codable,Equatable,Sendable {
+    let batchId:UUID
+    let fileHash:String
+    let status:String
+    let rowCount:Int
+    let errorCount:Int
+    let canonicalWrites:Int
+    let aliasLinks:Int
+    let sourceRetained:Bool
+    let allOrNothing:Bool
+    func validate(control:AdminImportControl,kind:AdminConfigurationKind,target:UUID?) throws {
+        let wanted=kind == .importStage ? "REVIEW_REQUIRED" : kind == .importApply ? "APPLIED" : "REJECTED"
+        guard batchId==target,(control.batchId==nil || control.batchId==batchId),status==wanted,fileHash==control.fileHash,
+            rowCount==control.rowCount,errorCount==control.errorCount,sourceRetained,allOrNothing,
+            canonicalWrites==(kind == .importApply ? control.createCount : 0),aliasLinks==(kind == .importApply ? control.matchCount : 0)
+        else { throw AdminFoundationControlError.invalidResponse }
+    }
+}
+
 struct AdminConfigurationCandidate: Codable, Equatable, Sendable {
     let kind: AdminConfigurationKind
     let code: String
@@ -771,8 +851,11 @@ struct AdminConfigurationCandidate: Codable, Equatable, Sendable {
     var evidence:AdminEvidenceCandidateControl? = nil
     var execution:AdminExecutionCandidateControl? = nil
     var definition:AdminDefinitionControl? = nil
+    var importControl:AdminImportControl? = nil
     func validate(proposal: AdminConfigurationProposal,allowHistoricalLifecycle:Bool=false) throws {
         try proposal.validate()
+        if kind.isImport { guard let importControl else { throw AdminFoundationControlError.invalidResponse };try importControl.validate(proposal:proposal) }
+        else if importControl != nil { throw AdminFoundationControlError.invalidResponse }
         if kind.isDefinition { guard let definition else { throw AdminFoundationControlError.invalidResponse };try definition.validate(proposal:proposal) }
         else if definition != nil { throw AdminFoundationControlError.invalidResponse }
         if kind.isExecution { guard let execution else { throw AdminFoundationControlError.invalidResponse };try execution.validate(proposal:proposal) }
@@ -802,8 +885,8 @@ struct AdminConfigurationCandidate: Codable, Equatable, Sendable {
         } else if control != nil { throw AdminFoundationControlError.invalidResponse }
         guard kind == proposal.kind, code == proposal.code, owner == kind.owner, version == proposal.expectedVersion + 1,
               values == proposal.values, reference == (kind.isDefinition ? proposal.definitionReference : kind.rawValue + ":" + (kind == .field ? (values["ownerType"] ?? "") + ":" : "") + code),
-              AdminConfigurationProposal.date(effectiveFrom) == AdminConfigurationProposal.date(proposal.validFrom),
-              effectiveUntil.flatMap(AdminConfigurationProposal.date) == AdminConfigurationProposal.date(proposal.validUntil)
+              ((kind.isImport && kind != .importStage) || AdminConfigurationProposal.date(effectiveFrom) == AdminConfigurationProposal.date(proposal.validFrom)),
+              ((kind.isImport && kind != .importStage) || effectiveUntil.flatMap(AdminConfigurationProposal.date) == AdminConfigurationProposal.date(proposal.validUntil))
         else { throw AdminFoundationControlError.invalidResponse }
     }
 }
@@ -856,7 +939,12 @@ struct AdminConfigurationReceipt: Codable, Equatable, Sendable {
     var executionResult:AdminExecutionResult? = nil
     var definitionControl:AdminDefinitionControl? = nil
     var packagingConversionId:UUID? = nil
+    var importResult:AdminImportResult? = nil
     func validate(organization: String, preview: AdminConfigurationPreview, key: UUID) throws {
+        if kind.isImport {
+            guard let importResult,let control=preview.candidate.importControl else { throw AdminFoundationControlError.invalidResponse }
+            try importResult.validate(control:control,kind:kind,target:targetId)
+        } else if importResult != nil { throw AdminFoundationControlError.invalidResponse }
         if kind.isDefinition {
             guard let definitionControl,definitionControl==preview.candidate.definition else { throw AdminFoundationControlError.invalidResponse }
             if kind == .packagingLevel { guard let packagingConversionId,packagingConversionId != targetId else { throw AdminFoundationControlError.invalidResponse } }

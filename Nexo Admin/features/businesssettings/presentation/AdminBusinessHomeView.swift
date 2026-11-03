@@ -1103,6 +1103,9 @@ struct AdminFoundationConfigurationView: View {
     let organizationId:String
     @StateObject private var model:AdminFoundationConfigurationViewModel
     @State private var kind:AdminConfigurationKind = .unit
+    @State private var importingSource=false
+    @State private var lastImportBatch=""
+    @State private var exportFilename="configuracion-recuperada"
     @State private var exporting=false
     @State private var exportDocument:AdminArchiveDocument?
     @State private var exportMessage:String?
@@ -1130,7 +1133,18 @@ struct AdminFoundationConfigurationView: View {
                 TextField(kind.isExecution ? kind.executionCodeLabel : kind.isEvidence ? kind.evidenceCodeLabel : kind.isArchive ? kind.archiveCodeLabel : kind.isWorkflowControl ? kind.workflowCodeLabel : kind == .jobRetry ? "Identificador de la tarea" : kind == .eventReplay ? "Código del consumidor registrado" : kind.isCapability ? "Código de la capacidad existente" : "Código",text:$code).textInputAutocapitalization((kind.isCapability || kind.isRecovery || kind.isWorkflowControl || kind.archiveImmediate || kind.evidenceImmediate || (kind.isExecution && kind != .jobSchedule)) ? .never : .characters).autocorrectionDisabled()
                 TextField((kind.isCapability || kind.isRecovery || kind.isWorkflowControl || kind.archiveImmediate || kind.evidenceImmediate || kind.isExecution) ? "Revisión de control actual (0 para la primera)" : "Versión actual (0 para crear)",text:$version).keyboardType(.numberPad)
                 TextField("Motivo del cambio",text:$reason,axis:.vertical)
-                if kind.isDefinition {
+                if kind.isImport {
+                    Text("Carga hasta 50 unidades. Revisa los errores y las coincidencias antes de aplicar el lote completo. Las unidades existentes conservarán su definición y su historial.").font(.footnote).foregroundStyle(.secondary)
+                    if kind == .importStage {
+                        DatePicker("Vigente desde",selection:$starts)
+                        DatePicker("Vigente hasta",selection:$ends)
+                        Button("Seleccionar archivo de unidades") { importingSource=true }
+                        Button("Guardar plantilla") {
+                            let sample:[String:Any] = ["schemaVersion":1,"rows":[["sourceIdentifier":"kg-origen","code":"KG_IMPORTADO","category":"MASS","symbol":"kg","decimalScale":"3","rounding":"HALF_EVEN"]]]
+                            if let bytes=try? JSONSerialization.data(withJSONObject:sample,options:[.prettyPrinted,.sortedKeys]) { exportFilename="plantilla-unidades";exportDocument=AdminArchiveDocument(data:bytes);exporting=true }
+                        }
+                    }
+                } else if kind.isDefinition {
                     Text("Revisa el producto o el ámbito y la vigencia antes de confirmar. Una numeración creada no se reinicia. En opciones de campos y tipos de etiqueta, separa los valores con |.").font(.footnote).foregroundStyle(.secondary)
                     if kind != .scopedSequence {
                         DatePicker("Vigente desde",selection:$starts)
@@ -1164,7 +1178,7 @@ struct AdminFoundationConfigurationView: View {
                     DatePicker("Vigente desde",selection:$starts)
                     DatePicker("Vigente hasta",selection:$ends)
                 } else { Text("Crea una secuencia nueva. No reinicia numeraciones existentes ni modifica numeración fiscal.").font(.footnote).foregroundStyle(.secondary) }
-                ForEach(values.keys.sorted(),id:\.self) { key in
+                ForEach(values.keys.sorted().filter({$0 != "sourceJson"}),id:\.self) { key in
                     if let choices=options(key) {
                         Picker(label(key),selection:binding(key)) { ForEach(choices,id:\.self) { Text(optionLabel($0)).tag($0) } }
                     } else if key=="body" { TextField(label(key),text:binding(key),axis:.vertical).lineLimit(3...8) }
@@ -1190,6 +1204,14 @@ struct AdminFoundationConfigurationView: View {
                         LabeledContent("Estado de origen permitido",value:optionLabel(resolved.fromStatus ?? ""))
                         LabeledContent("Estado de destino permitido",value:optionLabel(resolved.toStatus ?? ""))
                         Text("Se guardará una nueva versión de la política. La liberación, el vencimiento o la cancelación del recurso se ejecutan desde el módulo que lo administra.").font(.footnote).foregroundStyle(.secondary)
+                    }
+                    if let report=preview.candidate.importControl {
+                        LabeledContent("Filas",value:String(report.rowCount))
+                        LabeledContent("Nuevas unidades",value:String(report.createCount))
+                        LabeledContent("Coincidencias por revisar",value:String(report.matchCount))
+                        LabeledContent("Errores",value:String(report.errorCount))
+                        ForEach(report.rows) { row in VStack(alignment:.leading) { Text("Fila \(row.rowNumber): \(row.code)");Text(row.summary).font(.caption).foregroundStyle(row.error == nil ? Color.secondary : Color.red) } }
+                        Button("Exportar informe de validación") { if let bytes=try? JSONEncoder().encode(report) { exportFilename="validacion-importacion-unidades";exportDocument=AdminArchiveDocument(data:bytes);exporting=true } }
                     }
                     if let execution=preview.candidate.execution {
                         LabeledContent("Operaciones previstas",value:String(execution.itemCount))
@@ -1222,7 +1244,7 @@ struct AdminFoundationConfigurationView: View {
                         LabeledContent("Elementos",value:String(recovery.itemCount))
                     }
                     if let control=preview.candidate.control { LabeledContent("Estado actual",value:optionLabel(control.currentStatus)) }
-                    ForEach(preview.candidate.values.keys.sorted(),id:\.self) { key in
+                    ForEach(preview.candidate.values.keys.sorted().filter({$0 != "sourceJson"}),id:\.self) { key in
                         LabeledContent(label(key),value:optionLabel(preview.candidate.values[key] ?? ""))
                     }
                     Text("Todavía no se ha aplicado ningún cambio. La vista previa caduca en cinco minutos.").font(.footnote)
@@ -1237,6 +1259,14 @@ struct AdminFoundationConfigurationView: View {
             if let message=model.message { Text(message).foregroundStyle(model.receipt == nil ? .secondary : .primary) }
             if let receipt=model.receipt {
                 LabeledContent("Versión confirmada",value:String(receipt.version))
+                if let imported=receipt.importResult {
+                    LabeledContent("Estado del lote",value:imported.status == "APPLIED" ? "Aplicado" : imported.status == "REJECTED" ? "Rechazado" : "Pendiente de revisión")
+                    LabeledContent("Lote",value:imported.batchId.uuidString.lowercased()).textSelection(.enabled)
+                    if imported.status == "REVIEW_REQUIRED" {
+                        Button("Revisar aplicación del lote") { kind = .importApply }
+                        Button("Rechazar lote",role:.destructive) { kind = .importReject }
+                    }
+                }
                 if let execution=receipt.executionResult {
                     if let jobs=execution.jobs {
                         ForEach(jobs,id:\.id) { job in LabeledContent("Tarea \(job.ordinal)",value:job.id.uuidString.lowercased()).textSelection(.enabled) }
@@ -1254,29 +1284,113 @@ struct AdminFoundationConfigurationView: View {
             if let exportMessage { Text(exportMessage).font(.footnote) }
         }
         .navigationTitle("Configurar fundamentos")
-        .fileExporter(isPresented:$exporting,document:exportDocument,contentType:.json,defaultFilename:"configuracion-recuperada") { result in
+        .fileImporter(isPresented:$importingSource,allowedContentTypes:[.json]) { result in
+            do {
+                let url=try result.get();let access=url.startAccessingSecurityScopedResource();defer { if access { url.stopAccessingSecurityScopedResource() } }
+                let handle=try FileHandle(forReadingFrom:url);defer { try? handle.close() }
+                let bytes=try handle.read(upToCount:32769) ?? Data()
+                guard bytes.count<=32768,let text=String(data:bytes,encoding:.utf8) else { throw AdminFoundationControlError.invalidResponse }
+                values["sourceJson"]=text;values["sourceName"]=url.lastPathComponent;exportMessage="Archivo cargado. Indica idioma, región y zona horaria; luego prepara la vista previa."
+            } catch { exportMessage="No se pudo leer el archivo. Usa la plantilla JSON y un máximo de 32 KB." }
+        }
+        .onChange(of:model.receipt) { _, receipt in if let imported=receipt?.importResult { lastImportBatch=imported.batchId.uuidString.lowercased() } }
+        .fileExporter(isPresented:$exporting,document:exportDocument,contentType:.json,defaultFilename:exportFilename) { result in
             if case .success=result { exportMessage="Copia exportada." } else { exportMessage="La copia no se exportó. Puedes reintentar." }
             exportDocument=nil;model.clearExport()
         }
         .onChange(of:model.exportData) { _, bytes in
-            guard let bytes else { return };exportDocument=AdminArchiveDocument(data:bytes);exporting=true
+            guard let bytes else { return };exportFilename="configuracion-recuperada";exportDocument=AdminArchiveDocument(data:bytes);exporting=true
         }
-        .onChange(of:kind) { _, newValue in values=newValue.defaults;code=newValue == .evidencePolicy ? "ADMIN_CONFIGURATION" : "";version="0";model.cancelPreview() }
+        .onChange(of:kind) { _, newValue in values=newValue.defaults;if newValue.isImport && newValue != .importStage { values["batchId"]=lastImportBatch };code=newValue.isImport ? "IMPORT_"+String(UUID().uuidString.replacingOccurrences(of:"-",with:"").prefix(16)) : newValue == .evidencePolicy ? "ADMIN_CONFIGURATION" : "";version="0";model.cancelPreview() }
         .onChange(of:values["aggregateType"]) { _, _ in if kind == .lifecycle,let allowed=options("transition"),!allowed.contains(values["transition"] ?? "") { values["transition"]="RELEASE" } }
         .onChange(of:proposal) { _, _ in model.cancelPreview() }
         .task(id:organizationId) { model.restore(organization:organizationId) }
-        .onChange(of:scenePhase) { _, phase in if phase != .active { if !exporting { model.invalidate();exportDocument=nil } } else { model.restore(organization:organizationId) } }
+        .onChange(of:scenePhase) { _, phase in if phase != .active { if !exporting && !importingSource { model.invalidate();exportDocument=nil } } else { model.restore(organization:organizationId) } }
         .onDisappear { model.invalidate();exportDocument=nil;exporting=false }
     }
     private func binding(_ key:String)->Binding<String> { Binding(get:{ values[key] ?? "" },set:{ values[key]=$0 }) }
-    private func label(_ key:String)->String { ["productId":"Identificador del producto","packagingUnitId":"Unidad de empaque","containedUnitId":"Unidad del contenido","containedQuantity":"Cantidad por empaque","barcode":"Código de barras (opcional)","scopeType":"Ámbito","scopeId":"Identificador del ámbito (vacío para organización)","period":"Período (NONE o año)","prefix":"Prefijo","padding":"Dígitos","permissionScope":"Permiso de consulta","enumValues":"Opciones separadas por | (solo enum)","displayName":"Nombre de la etiqueta","ownerTypes":"Tipos separados por |","sourceSnapshotId":"Versión guardada de origen","calendarId":"Calendario de la organización","localDate":"Primera fecha (AAAA-MM-DD)","localTime":"Hora del calendario (HH:MM)","recurrence":"Frecuencia","occurrenceLimit":"Número de tareas (1 a 31)","maxAttempts":"Máximo de intentos (1 a 5)","scheduleVersion":"Versión del plan","itemCount":"Número de eventos","body":"Texto de la nota","sourceVersion":"Versión de configuración","commentVersion":"Versión actual de la nota","sourceId":"Configuración de origen (identificador)","evidenceRefId":"Referencia de evidencia validada","allowNotes":"Permitir notas","allowAttachments":"Permitir adjuntos","maxNoteCharacters":"Máximo de caracteres por nota","maxAttachmentBytes":"Tamaño máximo del adjunto en bytes","allowedMediaTypes":"Tipos de archivo permitidos (ordenados y separados por comas)","retentionPolicyId":"Política de conservación (identificador)","archivePolicyId":"Política de archivo (identificador)","archiveAfterDays":"Antigüedad mínima en días","restoreSlaHours":"Plazo de recuperación en horas","actorId":"Identificador de la persona destinataria","jobVersion":"Versión actual de la tarea","fromSequence":"Secuencia inicial","toSequence":"Secuencia final","requestedStatus":"Nuevo estado","requiredCapabilityCode":"Capacidad requerida (código)","requiredStatus":"Estado requerido","ownerDomain":"Área responsable","requiredScope":"Permiso requerido","completionPolicy":"Aprobación","separation":"Separar solicitante y aprobador","aggregateType":"Recurso","transition":"Regla","timeZoneId":"Zona horaria IANA","workingDays":"Días (1: lunes; 7: domingo)","cutOffTime":"Hora de corte (HH:mm)","jurisdictionPack":"Paquete de jurisdicción","retentionDays":"Días de conservación","replayHorizonDays":"Días de repetición","immutableHistory":"Preservar historial","purgeAllowed":"Autorizar purga","category":"Magnitud","decimalScale":"Decimales","rounding":"Redondeo","symbol":"Símbolo","fromCode":"Unidad de origen","toCode":"Unidad de destino","factor":"Factor exacto","initialValue":"Primer número","ownerType":"Aplicar a","valueType":"Tipo de valor","required":"Obligatorio","indexPolicy":"Búsqueda"][key] ?? key }
+    private func label(_ key:String)->String { ["sourceName":"Nombre del archivo","locale":"Idioma y región (por ejemplo, es-EC)","timeZone":"Zona horaria (por ejemplo, America/Guayaquil)","batchId":"Lote guardado","duplicatePolicy":"Coincidencias exactas","productId":"Identificador del producto","packagingUnitId":"Unidad de empaque","containedUnitId":"Unidad del contenido","containedQuantity":"Cantidad por empaque","barcode":"Código de barras (opcional)","scopeType":"Ámbito","scopeId":"Identificador del ámbito (vacío para organización)","period":"Período (NONE o año)","prefix":"Prefijo","padding":"Dígitos","permissionScope":"Permiso de consulta","enumValues":"Opciones separadas por | (solo enum)","displayName":"Nombre de la etiqueta","ownerTypes":"Tipos separados por |","sourceSnapshotId":"Versión guardada de origen","calendarId":"Calendario de la organización","localDate":"Primera fecha (AAAA-MM-DD)","localTime":"Hora del calendario (HH:MM)","recurrence":"Frecuencia","occurrenceLimit":"Número de tareas (1 a 31)","maxAttempts":"Máximo de intentos (1 a 5)","scheduleVersion":"Versión del plan","itemCount":"Número de eventos","body":"Texto de la nota","sourceVersion":"Versión de configuración","commentVersion":"Versión actual de la nota","sourceId":"Configuración de origen (identificador)","evidenceRefId":"Referencia de evidencia validada","allowNotes":"Permitir notas","allowAttachments":"Permitir adjuntos","maxNoteCharacters":"Máximo de caracteres por nota","maxAttachmentBytes":"Tamaño máximo del adjunto en bytes","allowedMediaTypes":"Tipos de archivo permitidos (ordenados y separados por comas)","retentionPolicyId":"Política de conservación (identificador)","archivePolicyId":"Política de archivo (identificador)","archiveAfterDays":"Antigüedad mínima en días","restoreSlaHours":"Plazo de recuperación en horas","actorId":"Identificador de la persona destinataria","jobVersion":"Versión actual de la tarea","fromSequence":"Secuencia inicial","toSequence":"Secuencia final","requestedStatus":"Nuevo estado","requiredCapabilityCode":"Capacidad requerida (código)","requiredStatus":"Estado requerido","ownerDomain":"Área responsable","requiredScope":"Permiso requerido","completionPolicy":"Aprobación","separation":"Separar solicitante y aprobador","aggregateType":"Recurso","transition":"Regla","timeZoneId":"Zona horaria IANA","workingDays":"Días (1: lunes; 7: domingo)","cutOffTime":"Hora de corte (HH:mm)","jurisdictionPack":"Paquete de jurisdicción","retentionDays":"Días de conservación","replayHorizonDays":"Días de repetición","immutableHistory":"Preservar historial","purgeAllowed":"Autorizar purga","category":"Magnitud","decimalScale":"Decimales","rounding":"Redondeo","symbol":"Símbolo","fromCode":"Unidad de origen","toCode":"Unidad de destino","factor":"Factor exacto","initialValue":"Primer número","ownerType":"Aplicar a","valueType":"Tipo de valor","required":"Obligatorio","indexPolicy":"Búsqueda"][key] ?? key }
     private func options(_ key:String)->[String]? {
+        if key == "duplicatePolicy" { return ["REQUIRE_REVIEW","LINK_IDENTICAL"] }
         if kind == .scopedSequence && key == "ownerType" { return AdminConfigurationProposal.sequenceOwners }
         if kind == .scopedField && key == "valueType" { return AdminConfigurationProposal.fieldTypes }
         if kind == .scopedField && key == "permissionScope" { return Array(Set(AdminConfigurationProposal.fieldPermissions.values)).sorted()+["foundations.configuration.manage"] }
         if key == "scopeType" { return ["ORGANIZATION","LEGAL_ENTITY","BRANCH"] }
  if key=="transition" && kind == .lifecycle { return values["aggregateType"]=="COMMITMENT" ? ["RELEASE","CANCEL"] : ["RELEASE","EXPIRE"] };return ["recurrence":["ONCE","WORKING_DAILY"],"allowNotes":["false","true"],"allowAttachments":["false","true"],"requestedStatus":["READY","ACTIVE","INACTIVE"],"requiredStatus":["READY","ACTIVE"],"ownerDomain":["commerce","procurement","inventory","finance","hr","production","logistics"],"completionPolicy":["ANY"],"separation":["true"],"aggregateType":["RESERVATION","COMMITMENT"],"transition":["RELEASE","EXPIRE","CANCEL"],"immutableHistory":["true"],"purgeAllowed":["false"],"category":["MASS","VOLUME","LENGTH","AREA","TIME","COUNT","PACKAGING"],"rounding":["UNNECESSARY","HALF_UP","HALF_EVEN","DOWN","UP"],"ownerType":["PRODUCT","CUSTOMER","SUPPLIER","PURCHASE_ORDER","SALES_ORDER"],"valueType":["text","long_text","integer","exact_decimal","boolean","date","instant"],"required":["false","true"],"indexPolicy":["NONE","EXACT","RANGE"]][key] }
-    private func optionLabel(_ value:String)->String { ["ONCE":"Una vez","WORKING_DAILY":"Cada día laborable","NEW":"Nueva","LIVE":"Versión guardada","SEALED":"Archivo sellado","UNHELD":"Sin retención legal","RESTORED":"Copia recuperada","HELD":"Reservado","RELEASED":"Liberado","EXPIRED":"Vencido","CANCELLED":"Cancelado","UNASSIGNED":"Sin asignación","ASSIGNED":"Asignado","DELEGATED":"Delegado","REVOKED":"Revocado","PENDING":"Pendiente","ESCALATED":"Escalado","RETRY":"Pendiente de reintento","DEAD_LETTER":"Intentos agotados","MATERIALIZED":"Replay preparado","READY":"Preparada","ACTIVE":"Activa","INACTIVE":"Inactiva","DRAFT":"Borrador","BLOCKED":"Bloqueada","commerce":"Ventas","procurement":"Compras","inventory":"Inventario","finance":"Finanzas","hr":"Personal","production":"Producción","logistics":"Logística","ANY":"Una persona autorizada","RESERVATION":"Reserva","COMMITMENT":"Compromiso","RELEASE":"Liberación","EXPIRE":"Expiración","CANCEL":"Cancelación","MASS":"Masa","VOLUME":"Volumen","LENGTH":"Longitud","AREA":"Área","TIME":"Tiempo","COUNT":"Cantidad","PACKAGING":"Empaque","UNNECESSARY":"Sin redondeo","HALF_UP":"Mitad hacia arriba","HALF_EVEN":"Mitad al par","DOWN":"Hacia cero","UP":"Alejar de cero","PRODUCT":"Productos","CUSTOMER":"Clientes","SUPPLIER":"Proveedores","PURCHASE_ORDER":"Órdenes de compra","SALES_ORDER":"Órdenes de venta","text":"Texto","long_text":"Texto largo","integer":"Entero","exact_decimal":"Decimal exacto","boolean":"Sí/No","date":"Fecha","instant":"Fecha y hora","false":"No","true":"Sí","NONE":"Sin índice","EXACT":"Exacta","RANGE":"Por rango"][value] ?? value }
+    private func optionLabel(_ value: String) -> String {
+        let labels: [String: String] = [
+            "ONCE": "Una vez",
+            "WORKING_DAILY": "Cada día laborable",
+            "NEW": "Nueva",
+            "LIVE": "Versión guardada",
+            "SEALED": "Archivo sellado",
+            "UNHELD": "Sin retención legal",
+            "RESTORED": "Copia recuperada",
+            "HELD": "Reservado",
+            "RELEASED": "Liberado",
+            "EXPIRED": "Vencido",
+            "CANCELLED": "Cancelado",
+            "UNASSIGNED": "Sin asignación",
+            "ASSIGNED": "Asignado",
+            "DELEGATED": "Delegado",
+            "REVOKED": "Revocado",
+            "PENDING": "Pendiente",
+            "ESCALATED": "Escalado",
+            "RETRY": "Pendiente de reintento",
+            "DEAD_LETTER": "Intentos agotados",
+            "MATERIALIZED": "Replay preparado",
+            "READY": "Preparada",
+            "ACTIVE": "Activa",
+            "INACTIVE": "Inactiva",
+            "DRAFT": "Borrador",
+            "BLOCKED": "Bloqueada",
+            "commerce": "Ventas",
+            "procurement": "Compras",
+            "inventory": "Inventario",
+            "finance": "Finanzas",
+            "hr": "Personal",
+            "production": "Producción",
+            "logistics": "Logística",
+            "ANY": "Una persona autorizada",
+            "RESERVATION": "Reserva",
+            "COMMITMENT": "Compromiso",
+            "RELEASE": "Liberación",
+            "EXPIRE": "Expiración",
+            "CANCEL": "Cancelación",
+            "MASS": "Masa",
+            "VOLUME": "Volumen",
+            "LENGTH": "Longitud",
+            "AREA": "Área",
+            "TIME": "Tiempo",
+            "COUNT": "Cantidad",
+            "PACKAGING": "Empaque",
+            "UNNECESSARY": "Sin redondeo",
+            "HALF_UP": "Mitad hacia arriba",
+            "HALF_EVEN": "Mitad al par",
+            "DOWN": "Hacia cero",
+            "UP": "Alejar de cero",
+            "PRODUCT": "Productos",
+            "CUSTOMER": "Clientes",
+            "SUPPLIER": "Proveedores",
+            "PURCHASE_ORDER": "Órdenes de compra",
+            "SALES_ORDER": "Órdenes de venta",
+            "text": "Texto",
+            "long_text": "Texto largo",
+            "integer": "Entero",
+            "exact_decimal": "Decimal exacto",
+            "boolean": "Sí/No",
+            "date": "Fecha",
+            "instant": "Fecha y hora",
+            "false": "No",
+            "true": "Sí",
+            "NONE": "Sin índice",
+            "EXACT": "Exacta",
+            "RANGE": "Por rango",
+            "REQUIRE_REVIEW": "Bloquear hasta revisar",
+            "LINK_IDENTICAL": "Vincular coincidencias idénticas revisadas",
+        ]
+        return labels[value] ?? value
+    }
 }
 
 struct AdminArchiveDocument:FileDocument {

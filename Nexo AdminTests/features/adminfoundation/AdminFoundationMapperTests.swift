@@ -1173,3 +1173,36 @@ final class AdminFoundationDefinitionTests:XCTestCase {
         receipt.packagingConversionId=nil;XCTAssertThrowsError(try receipt.validate(organization:"org_test",preview:preview,key:key))
     }
 }
+
+@MainActor
+final class AdminFoundationImportTests:XCTestCase {
+    private func proposal(_ kind:AdminConfigurationKind = .importStage)->AdminConfigurationProposal {
+        let formatter=ISO8601DateFormatter()
+        let source="{\"schemaVersion\":1,\"rows\":[{\"sourceIdentifier\":\"external-kg\",\"code\":\"KG\",\"category\":\"MASS\",\"symbol\":\"kg\",\"decimalScale\":\"3\",\"rounding\":\"HALF_EVEN\"}]}"
+        let values=kind == .importStage ? ["sourceName":"units.json","locale":"es-EC","timeZone":"America/Guayaquil","sourceJson":source] : ["batchId":"11111111-1111-4111-8111-111111111111","duplicatePolicy":"REQUIRE_REVIEW"]
+        return AdminConfigurationProposal(kind:kind,code:"IMPORT_TEST",expectedVersion:0,reason:"Revisar importación de unidades",validFrom:formatter.string(from:Date().addingTimeInterval(-60)),validUntil:formatter.string(from:Date().addingTimeInterval(3600)),values:values)
+    }
+    private func changed(_ original:AdminConfigurationProposal,_ key:String,_ value:String)->AdminConfigurationProposal {
+        var values=original.values;values[key]=value
+        return AdminConfigurationProposal(kind:original.kind,code:original.code,expectedVersion:original.expectedVersion,reason:original.reason,validFrom:original.validFrom,validUntil:original.validUntil,values:values)
+    }
+    private func control(_ p:AdminConfigurationProposal)->AdminImportControl {
+        let hash=SHA256.hash(data:Data(p.values["sourceJson"]!.utf8)).map({String(format:"%02x",$0)}).joined()
+        return AdminImportControl(batchId:nil,fileHash:hash,duplicatePolicy:"REQUIRE_REVIEW",rowCount:1,createCount:1,matchCount:0,errorCount:0,sourceRetained:true,allOrNothing:true,canonicalOwner:"foundation.quantity",masterUpdatesAllowed:false,rows:[AdminImportRow(rowNumber:1,sourceIdentifier:"external-kg",code:"KG",decision:"CREATE",error:nil,targetId:nil)])
+    }
+    func testThreeImportOperationsUseImportRoutes() { for kind in [AdminConfigurationKind.importStage,.importApply,.importReject] { XCTAssertEqual(kind.routeGroup,"imports");XCTAssertEqual(kind.owner,"foundation.data_quality");XCTAssertTrue(kind.isImport) } }
+    func testValidSourceRequiresExplicitContext() throws { try proposal().validate();XCTAssertThrowsError(try changed(proposal(),"locale","").validate());XCTAssertThrowsError(try changed(proposal(),"timeZone","Fake/City").validate()) }
+    func testInvalidTemplateAndOversizedSourceAreRejected() { XCTAssertThrowsError(try changed(proposal(),"sourceJson","{}").validate());XCTAssertThrowsError(try changed(proposal(),"sourceJson",String(repeating:"x",count:32769)).validate()) }
+    func testSourceFileHashBindsOriginalBytes() throws { let p=proposal();let c=control(p);try c.validate(proposal:p);XCTAssertThrowsError(try c.validate(proposal:changed(p,"sourceJson",p.values["sourceJson"]!+" "))) }
+    func testNoImplicitAutomaticMergePolicy() throws { try proposal(.importApply).validate();XCTAssertThrowsError(try changed(proposal(.importApply),"duplicatePolicy","AUTO_MERGE").validate()) }
+    func testBatchReferenceMustBeCanonicalUUID() { XCTAssertThrowsError(try changed(proposal(.importApply),"batchId","foreign").validate()) }
+    func testRowReportSurvivesEncoding() throws { let p=proposal();let c=control(p);let data=try JSONEncoder().encode(c);let decoded=try JSONDecoder().decode(AdminImportControl.self,from:data);XCTAssertEqual(decoded,c);try decoded.validate(proposal:p) }
+    func testStageReceiptCannotClaimCanonicalWrites() throws {
+        let c=control(proposal());let id=UUID()
+        let good=AdminImportResult(batchId:id,fileHash:c.fileHash,status:"REVIEW_REQUIRED",rowCount:1,errorCount:0,canonicalWrites:0,aliasLinks:0,sourceRetained:true,allOrNothing:true)
+        try good.validate(control:c,kind:.importStage,target:id)
+        let bad=AdminImportResult(batchId:id,fileHash:c.fileHash,status:"REVIEW_REQUIRED",rowCount:1,errorCount:0,canonicalWrites:1,aliasLinks:0,sourceRetained:true,allOrNothing:true)
+        XCTAssertThrowsError(try bad.validate(control:c,kind:.importStage,target:id))
+    }
+    func testReceiptCannotChangeBatchIdentity() { let c=control(proposal());let result=AdminImportResult(batchId:UUID(),fileHash:c.fileHash,status:"REVIEW_REQUIRED",rowCount:1,errorCount:0,canonicalWrites:0,aliasLinks:0,sourceRetained:true,allOrNothing:true);XCTAssertThrowsError(try result.validate(control:c,kind:.importStage,target:UUID())) }
+}
