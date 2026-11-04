@@ -667,3 +667,103 @@ private extension String {
             .capitalized
     }
 }
+
+// E337 canonical catalogue consultation
+import Foundation
+
+enum AdminCatalogControlError: Error, LocalizedError {
+    case invalidResponse, contextChanged, unavailable, rejected(Int)
+    var errorDescription: String? {
+        switch self {
+        case .contextChanged: return "La sesión o el negocio cambió. Vuelve a consultar el catálogo."
+        case .invalidResponse: return "No se pudo verificar la información del catálogo. Actualiza e inténtalo otra vez."
+        case .unavailable: return "No se pudo conectar. Inténtalo otra vez."
+        case .rejected(let code):
+            switch code {
+            case 401: return "Tu sesión terminó. Inicia sesión otra vez."
+            case 403: return "Tu usuario no tiene permiso para esta consulta."
+            case 409: return "El producto ya no está disponible para esta consulta. Actualiza el catálogo."
+            default: return "No se pudo completar la consulta. Revisa la búsqueda e inténtalo otra vez."
+            }
+        }
+    }
+}
+enum AdminCatalogControlWire {
+    static func id(_ value: String) -> Bool {
+        value.range(of: "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$", options: .regularExpression) != nil
+    }
+    static func money(_ value: String) -> Decimal? {
+        guard value.range(of: "^[0-9]{1,32}(\\.[0-9]{1,6})?$", options: .regularExpression) != nil else { return nil }
+        return Decimal(string: value, locale: Locale(identifier: "en_US_POSIX"))
+    }
+    static func timestamp(_ value: String) -> Date? {
+        guard value.range(of: "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{6}Z$", options: .regularExpression) != nil else { return nil }
+        let f=ISO8601DateFormatter(); f.formatOptions=[.withInternetDateTime,.withFractionalSeconds]
+        return f.date(from:value)
+    }
+    static func day(_ value: String) -> Bool {
+        let f=DateFormatter(); f.locale=Locale(identifier:"en_US_POSIX"); f.timeZone=TimeZone(secondsFromGMT:0)
+        f.calendar=Calendar(identifier:.gregorian); f.dateFormat="yyyy-MM-dd"; f.isLenient=false
+        return f.date(from:value).map { f.string(from:$0)==value } ?? false
+    }
+}
+struct AdminCatalogControlItem: Decodable, Equatable, Identifiable, Sendable {
+    let id: String; let name: String; let localName: String; let sku: String?
+    let type: String; let status: String; let sourceType: String; let version: Int
+    let priceAmount: String; let currency: String; let branchId: String?; let branchName: String?
+    let activityId: String; let activityName: String; let unitCode: String?
+    let templateReference: String?; let globalCatalogId: String?; let visibility: String
+    let validFrom: String; let validUntil: String?; let effectiveNow: Bool; let updatedAt: String
+    var priceText: String { "\(currency) \(priceAmount)" }
+    var statusTitle: String {
+        ["DRAFT":"Borrador","ACTIVE":"Activo","PAUSED":"Pausado","OUT_OF_STOCK":"Sin stock", "ARCHIVED":"Archivado","REMOVED_FROM_ACCOUNT":"Retirado"][status] ?? status
+    }
+    var sourceTitle: String { ["MANUAL":"Manual","ADOPTED":"Adoptado","IMPORTED":"Importado","SEED":"Inicial"][sourceType] ?? sourceType }
+    func validate() throws {
+        guard AdminCatalogControlWire.id(id), !name.isEmpty, name.count<=256, !localName.isEmpty, localName.count<=256,
+              ["PRODUCT","SERVICE","PACKAGE","RENTAL","FEE","PART","LABOR","KIT","COMBO"].contains(type),
+              ["DRAFT","ACTIVE","PAUSED","OUT_OF_STOCK","ARCHIVED","REMOVED_FROM_ACCOUNT"].contains(status),
+              ["MANUAL","ADOPTED","IMPORTED","SEED"].contains(sourceType), version>0,
+              AdminCatalogControlWire.money(priceAmount) != nil,
+              currency.range(of:"^[A-Z]{3}$",options:.regularExpression) != nil,
+              AdminCatalogControlWire.id(activityId), !activityName.isEmpty,
+              branchId.map(AdminCatalogControlWire.id) ?? true, (branchId == nil) == (branchName == nil),
+              AdminCatalogControlWire.day(validFrom), AdminCatalogControlWire.timestamp(updatedAt) != nil,
+              ["PRIVATE","PUBLIC_PENDING_REVIEW","PUBLIC","HIDDEN_TEMPORARILY","SUSPENDED_BY_PLATFORM","ARCHIVED"].contains(visibility),
+              sourceType != "ADOPTED" || templateReference != nil else { throw AdminCatalogControlError.invalidResponse }
+        if let end=validUntil { guard AdminCatalogControlWire.day(end), end>validFrom else { throw AdminCatalogControlError.invalidResponse } }
+    }
+}
+struct AdminCatalogControlPrice: Decodable, Equatable, Identifiable, Sendable {
+    let id: String; let oldAmount: String; let newAmount: String; let currency: String; let reason: String; let changedAt: String
+    func validate() throws {
+        guard AdminCatalogControlWire.id(id), AdminCatalogControlWire.money(oldAmount) != nil,
+              AdminCatalogControlWire.money(newAmount) != nil, currency.range(of:"^[A-Z]{3}$",options:.regularExpression) != nil,
+              !reason.isEmpty, reason.count<=2048, AdminCatalogControlWire.timestamp(changedAt) != nil else { throw AdminCatalogControlError.invalidResponse }
+    }
+}
+struct AdminCatalogControlPage: Decodable, Equatable, Sendable {
+    let schemaVersion: Int; let organizationId: String; let actorMembershipId: String
+    let readOnly: Bool; let canMutate: Bool; let canViewPriceHistory: Bool
+    let items: [AdminCatalogControlItem]; let hasMore: Bool; let nextCursor: String?
+    let priceHistory: [AdminCatalogControlPrice]; let priceHistoryTruncated: Bool
+    func validate(organization: String, item: String?=nil, after: String?=nil, limit: Int=25) throws {
+        guard schemaVersion==1, readOnly, !canMutate, !organization.isEmpty, organizationId==organization,
+              !actorMembershipId.isEmpty, (1...50).contains(limit), items.count<=limit,
+              Set(items.map(\.id)).count==items.count, priceHistory.count<=20,
+              Set(priceHistory.map(\.id)).count==priceHistory.count,
+              canViewPriceHistory || (priceHistory.isEmpty && !priceHistoryTruncated),
+              !priceHistoryTruncated || priceHistory.count==20,
+              hasMore ? (items.count==limit && nextCursor==items.last?.id) : nextCursor==nil else { throw AdminCatalogControlError.invalidResponse }
+        if let item { guard items.count==1, items[0].id==item, !hasMore, after==nil else { throw AdminCatalogControlError.invalidResponse } }
+        else { guard priceHistory.isEmpty, !priceHistoryTruncated else { throw AdminCatalogControlError.invalidResponse } }
+        for value in items { try value.validate(); if let after { guard value.id>after else { throw AdminCatalogControlError.invalidResponse } } }
+        for (a,b) in zip(items,items.dropFirst()) { guard a.id<b.id else { throw AdminCatalogControlError.invalidResponse } }
+        for value in priceHistory { try value.validate() }
+        for (a,b) in zip(priceHistory,priceHistory.dropFirst()) { guard a.changedAt>=b.changedAt else { throw AdminCatalogControlError.invalidResponse } }
+    }
+}
+@MainActor protocol AdminCatalogControlRepository {
+    func context(organizationId: String) throws -> String
+    func read(organizationId: String, item: String?, query: String, after: String?) async throws -> AdminCatalogControlPage
+}

@@ -174,3 +174,120 @@ class AdminCatalogViewModelTests: XCTestCase {
     }
 
 }
+
+import XCTest
+@testable import Nexo_Admin
+
+private func catalogSample(count: Int=1,more: Bool=false,start: Int=1,history: Bool=false) throws -> Data {
+    let rows: [[String:Any]]=(start..<(start+count)).map { n in
+        ["id":String(format:"item_%03d",n),"name":"Producto \(n)","localName":"Producto \(n)","sku":NSNull(),
+         "type":"PRODUCT","status":"ACTIVE","sourceType":"MANUAL","version":1,
+         "priceAmount":"123456789012345678.123456","currency":"USD","branchId":NSNull(),"branchName":NSNull(),
+         "activityId":"activity","activityName":"Actividad","unitCode":NSNull(),"templateReference":NSNull(),"globalCatalogId":NSNull(),
+         "visibility":"PRIVATE","validFrom":"2026-01-01","validUntil":NSNull(),"effectiveNow":true,"updatedAt":"2026-11-04T00:00:00.123456Z"]
+    }
+    let prices:[[String:Any]]=history ? [["id":"price_1","oldAmount":"1.000001","newAmount":"2.000001","currency":"USD","reason":"Revisión","changedAt":"2026-11-04T00:00:00.123456Z"]] : []
+    return try JSONSerialization.data(withJSONObject:["schemaVersion":1,"organizationId":"org","actorMembershipId":"member","readOnly":true,"canMutate":false,"canViewPriceHistory":true,"items":rows,"hasMore":more,"nextCursor":more ? (rows.last?["id"] ?? NSNull()) : NSNull(),"priceHistory":prices,"priceHistoryTruncated":false])
+}
+@MainActor private final class CatalogTestRepository: AdminCatalogControlRepository {
+    var current="org|user|session"
+    var data=try! catalogSample()
+    var failure: AdminCatalogControlError?
+    var delayed=false
+    var pending:[CheckedContinuation<AdminCatalogControlPage,Error>]=[]
+    func context(organizationId: String) throws -> String { current }
+    func read(organizationId: String,item: String?,query: String,after: String?) async throws -> AdminCatalogControlPage {
+        if let failure { throw failure }
+        if delayed { return try await withCheckedThrowingContinuation { pending.append($0) } }
+        return try JSONDecoder().decode(AdminCatalogControlPage.self,from:data)
+    }
+}
+@MainActor final class AdminCatalogControlTests: XCTestCase {
+    private func page(_ data: Data) throws -> AdminCatalogControlPage { try JSONDecoder().decode(AdminCatalogControlPage.self,from:data) }
+    private func changed(_ key: String,_ value: Any) throws -> AdminCatalogControlPage {
+        var object=try XCTUnwrap(JSONSerialization.jsonObject(with:catalogSample()) as? [String:Any]);object[key]=value
+        return try page(JSONSerialization.data(withJSONObject:object))
+    }
+    func testExactMoneyAndCanonicalIdentitySurviveDecoding() throws {
+        let p=try page(catalogSample());try p.validate(organization:"org")
+        XCTAssertEqual(p.items[0].priceAmount,"123456789012345678.123456");XCTAssertEqual(p.items[0].id,"item_001")
+    }
+    func testSchemaAndMutationFlagsFailClosed() throws {
+        for (key,value) in [("schemaVersion",2 as Any),("readOnly",false),("canMutate",true)] { XCTAssertThrowsError(try changed(key,value).validate(organization:"org")) }
+    }
+    func testForeignOrganizationAndWrongDetailRejected() throws {
+        XCTAssertThrowsError(try page(catalogSample()).validate(organization:"other"))
+        XCTAssertThrowsError(try page(catalogSample()).validate(organization:"org",item:"item_other"))
+    }
+    func testPaginationRequiresFullPageAndLastCursor() throws {
+        try page(catalogSample(count:25,more:true)).validate(organization:"org")
+        XCTAssertThrowsError(try page(catalogSample(count:24,more:true)).validate(organization:"org"))
+        XCTAssertThrowsError(try page(catalogSample(count:26)).validate(organization:"org"))
+        XCTAssertThrowsError(try changed("nextCursor","item_999").validate(organization:"org"))
+    }
+    func testDuplicateAndUnorderedItemsRejected() throws {
+        var object=try XCTUnwrap(JSONSerialization.jsonObject(with:catalogSample(count:2)) as? [String:Any])
+        let rows=try XCTUnwrap(object["items"] as? [[String:Any]])
+        object["items"]=[rows[0],rows[0]];XCTAssertThrowsError(try page(JSONSerialization.data(withJSONObject:object)).validate(organization:"org"))
+        object["items"]=rows.reversed().map { $0 };XCTAssertThrowsError(try page(JSONSerialization.data(withJSONObject:object)).validate(organization:"org"))
+    }
+    func testCursorCannotRepeatEarlierItems() throws {
+        XCTAssertThrowsError(try page(catalogSample()).validate(organization:"org",after:"item_001"))
+        XCTAssertThrowsError(try page(catalogSample()).validate(organization:"org",after:"item_099"))
+    }
+    func testHistoryRequiresDetailAndIndependentPermission() throws {
+        let data=try catalogSample(history:true);try page(data).validate(organization:"org",item:"item_001")
+        XCTAssertThrowsError(try page(data).validate(organization:"org"))
+        var object=try XCTUnwrap(JSONSerialization.jsonObject(with:data) as? [String:Any]);object["canViewPriceHistory"]=false
+        XCTAssertThrowsError(try page(JSONSerialization.data(withJSONObject:object)).validate(organization:"org",item:"item_001"))
+    }
+    func testInvalidDecimalsAndDatesRejected() throws {
+        for value in ["-1","NaN","1e10","0.1234567","1,25"] { XCTAssertNil(AdminCatalogControlWire.money(value)) }
+        XCTAssertFalse(AdminCatalogControlWire.day("2026-02-30"));XCTAssertFalse(AdminCatalogControlWire.day("2026-2-1"))
+        XCTAssertNil(AdminCatalogControlWire.timestamp("not a date"))
+    }
+    func testTruncatedHistoryMustContainTwentyRows() throws {
+        XCTAssertThrowsError(try changed("priceHistoryTruncated",true).validate(organization:"org",item:"item_001"))
+    }
+    func testModelClearsDataWhenReadIsDenied() async {
+        let r=CatalogTestRepository();let m=AdminCatalogControlViewModel(repository:r)
+        await m.load(organization:"org");XCTAssertTrue(m.verified)
+        r.failure = .rejected(403);await m.load(organization:"org")
+        XCTAssertTrue(m.items.isEmpty);XCTAssertNil(m.page);XCTAssertFalse(m.verified);XCTAssertNotNil(m.message)
+    }
+    func testModelAppendsVerifiedPages() async throws {
+        let r=CatalogTestRepository();r.data=try catalogSample(count:25,more:true);let m=AdminCatalogControlViewModel(repository:r)
+        await m.load(organization:"org");r.data=try catalogSample(start:26)
+        await m.load(organization:"org",more:true);XCTAssertEqual(m.items.count,26);XCTAssertNil(m.nextCursor)
+    }
+    func testPaginationRejectsSessionSwitch() async throws {
+        let r=CatalogTestRepository();r.data=try catalogSample(count:25,more:true);let m=AdminCatalogControlViewModel(repository:r)
+        await m.load(organization:"org");r.current="org|other|session"
+        await m.load(organization:"org",more:true);XCTAssertTrue(m.items.isEmpty);XCTAssertFalse(m.verified)
+    }
+    func testPaginationRejectsChangedSearch() async throws {
+        let r=CatalogTestRepository();r.data=try catalogSample(count:25,more:true);let m=AdminCatalogControlViewModel(repository:r)
+        await m.load(organization:"org",query:"original")
+        await m.load(organization:"org",query:"changed",more:true);XCTAssertTrue(m.items.isEmpty);XCTAssertFalse(m.verified)
+    }
+    func testInvalidationDiscardsLateResponses() async throws {
+        let r=CatalogTestRepository();r.delayed=true;let m=AdminCatalogControlViewModel(repository:r)
+        let task=Task { await m.load(organization:"org") }
+        for _ in 0..<100 where r.pending.isEmpty { await Task.yield() }
+        XCTAssertEqual(r.pending.count,1)
+        if r.pending.isEmpty { r.delayed=false;task.cancel() }
+        m.invalidate()
+        if !r.pending.isEmpty { r.pending.removeFirst().resume(returning:try page(catalogSample())) }
+        await task.value;XCTAssertTrue(m.items.isEmpty);XCTAssertFalse(m.verified)
+    }
+    func testContextSwitchDuringResponseDiscardsData() async throws {
+        let r=CatalogTestRepository();r.delayed=true;let m=AdminCatalogControlViewModel(repository:r)
+        let task=Task { await m.load(organization:"org") }
+        for _ in 0..<100 where r.pending.isEmpty { await Task.yield() }
+        XCTAssertEqual(r.pending.count,1)
+        if r.pending.isEmpty { r.delayed=false;task.cancel() }
+        r.current="other|user|session"
+        if !r.pending.isEmpty { r.pending.removeFirst().resume(returning:try page(catalogSample())) }
+        await task.value;XCTAssertTrue(m.items.isEmpty);XCTAssertFalse(m.verified)
+    }
+}

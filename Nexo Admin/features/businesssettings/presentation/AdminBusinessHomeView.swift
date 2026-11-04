@@ -20,6 +20,7 @@ struct AdminBusinessHomeView: View {
     let financeControlRepository: any AdminFinanceControlRepository
     let accountingControlRepository: any AdminAccountingControlRepository
 
+    @Environment(\.adminCatalogControlRepository) private var catalogControlRepository
     @Environment(\.adminFoundationControlRepository) private var foundationControlRepository
 
     @State private var selectedFocus: AdminBusinessHomeFocus = .setup
@@ -69,6 +70,20 @@ struct AdminBusinessHomeView: View {
                     .toolbar { toolbarContent }
                     .task(id: selectedFocus) { await loadForSelectedFocus() }
                     .refreshable { await refreshAll() }
+            } else if canViewCatalog {
+                VStack(spacing: 20) {
+                    catalogControlDestination
+                    if canViewProfileCapabilities {
+                        NavigationLink("Perfiles y capacidades") {
+                            AdminProfileCapabilityGovernanceView(repository: profileCapabilityRepository,
+                                permissions: sessionStore.effectivePermissions)
+                        }
+                    }
+                    if canViewFoundationControls {
+                        NavigationLink("Fundamentos compartidos") { foundationControlDestination }
+                    }
+                }
+                .navigationTitle("Negocio")
             } else if canViewFoundationControls {
                 VStack {
                     if canViewProfileCapabilities {
@@ -206,10 +221,7 @@ struct AdminBusinessHomeView: View {
                 }
 
                 if selectedFocus.includes(.catalog), canViewCatalog {
-                    AdminBusinessCatalogPanel(
-                        sessionStore: sessionStore,
-                        viewModel: catalogViewModel
-                    )
+                    NavigationLink("Consultar catálogo del negocio") { catalogControlDestination }
                 }
 
                 if selectedFocus.includes(.platform) {
@@ -412,6 +424,16 @@ struct AdminBusinessHomeView: View {
         } else { Text("No se pudo preparar la consulta de fundamentos.") }
     }
 
+    @ViewBuilder
+    private var catalogControlDestination: some View {
+        if let repository = catalogControlRepository,
+           let organization = sessionStore.activeOrganization?.id {
+            AdminCatalogControlView(repository: repository, organizationId: organization)
+                .id(organization + "|" + (sessionStore.currentUser?.id ?? "") + "|" + (sessionStore.currentSession?.id ?? "") + "|" +
+                    sessionStore.effectivePermissions.sorted().joined(separator: ","))
+        } else { Text("Selecciona un negocio para consultar su catálogo.") }
+    }
+
     private var canViewBusinessOverview: Bool {
         PermissionSet(values: sessionStore.effectivePermissions).canAny(businessHomePermissions)
     }
@@ -423,7 +445,7 @@ struct AdminBusinessHomeView: View {
     }
 
     private var canViewCatalog: Bool {
-        PermissionSet(values: sessionStore.effectivePermissions).canAny(catalogPermissions)
+        sessionStore.effectivePermissions.contains("catalog.local.view")
     }
 
     private var canViewInventory: Bool {
@@ -474,19 +496,12 @@ struct AdminBusinessHomeView: View {
         if viewModel.overview == nil {
             await viewModel.load()
         }
-        if selectedFocus.includes(.catalog),
-           canViewCatalog,
-           catalogViewModel.localItems.isEmpty,
-           catalogViewModel.requests.isEmpty {
-            await catalogViewModel.load()
-        }
+        // Catalogue reads are owned by the verified catalogue destination.
     }
 
     private func refreshAll() async {
         await viewModel.refresh()
-        if selectedFocus.includes(.catalog), canViewCatalog {
-            await catalogViewModel.refresh()
-        }
+        // The catalogue destination manages its own refresh and session context.
     }
 
     private func dismissMessages() {

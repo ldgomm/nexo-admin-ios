@@ -21,6 +21,7 @@ class AppContainer: ObservableObject {
     let adminRoleGrantRepository: any AdminRoleGrantRepository
     let adminBusinessRepository: any AdminBusinessRepository
     let adminProfileCapabilityRepository: any AdminProfileCapabilityRepository
+    let adminCatalogControlRepository: any AdminCatalogControlRepository
     let adminCatalogRepository: any AdminCatalogRepository
     let adminInventoryRepository: any AdminInventoryRepository
     let adminProcurementRepository: any AdminProcurementRepository
@@ -84,6 +85,8 @@ class AppContainer: ObservableObject {
         self.adminAccessRepository = adminAccessRepository
         self.adminBusinessRepository = adminBusinessRepository
         self.adminProfileCapabilityRepository = adminProfileCapabilityRepository
+        self.adminCatalogControlRepository = RemoteAdminCatalogControlRepository(
+            baseURL: environment.baseURL, tokenStore: tokenStore, organizationStore: organizationSelectionStore)
         self.adminCatalogRepository = adminCatalogRepository
         self.adminInventoryRepository = adminInventoryRepository
         self.adminProcurementRepository = adminProcurementRepository

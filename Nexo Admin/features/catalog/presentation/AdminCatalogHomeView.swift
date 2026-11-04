@@ -199,3 +199,142 @@ struct AdminCatalogHomeView: View {
         .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 }
+
+// E337 canonical catalogue consultation
+import SwiftUI
+import Combine
+
+private struct AdminCatalogControlRepositoryKey: EnvironmentKey {
+    static let defaultValue: (any AdminCatalogControlRepository)?=nil
+}
+extension EnvironmentValues {
+    var adminCatalogControlRepository: (any AdminCatalogControlRepository)? {
+        get { self[AdminCatalogControlRepositoryKey.self] }
+        set { self[AdminCatalogControlRepositoryKey.self]=newValue }
+    }
+}
+@MainActor final class AdminCatalogControlViewModel: ObservableObject {
+    @Published private(set) var items: [AdminCatalogControlItem]=[]
+    @Published private(set) var page: AdminCatalogControlPage?
+    @Published private(set) var nextCursor: String?
+    @Published private(set) var isLoading=false
+    @Published private(set) var message: String?
+    @Published private(set) var verified=false
+    private let repository: any AdminCatalogControlRepository
+    private var generation=0
+    private var frozen: String?
+    private var appliedQuery=""
+    private var membership: String?
+    init(repository: any AdminCatalogControlRepository) { self.repository=repository }
+    func invalidate() {
+        generation+=1;items=[];page=nil;nextCursor=nil;isLoading=false;message=nil;verified=false;frozen=nil;membership=nil;appliedQuery=""
+    }
+    func load(organization: String,item: String?=nil,query: String="",more: Bool=false) async {
+        if more && (isLoading || nextCursor==nil) { return }
+        let cursor=more ? nextCursor : nil
+        if !more { invalidate() }
+        generation+=1;let request=generation;isLoading=true;message=nil
+        defer { if request==generation { isLoading=false } }
+        do {
+            let context=try repository.context(organizationId:organization)
+            if more && (frozen != context || appliedQuery != query) { throw AdminCatalogControlError.contextChanged }
+            let value=try await repository.read(organizationId:organization,item:item,query:query,after:cursor)
+            try value.validate(organization:organization,item:item,after:cursor)
+            guard request==generation,!Task.isCancelled else { return }
+            guard try repository.context(organizationId:organization)==context,!more || membership==value.actorMembershipId else { throw AdminCatalogControlError.contextChanged }
+            if more {
+                guard Set(items.map(\.id)).isDisjoint(with:value.items.map(\.id)) else { throw AdminCatalogControlError.invalidResponse }
+                items+=value.items
+            } else { items=value.items }
+            page=value;nextCursor=value.nextCursor;frozen=context;membership=value.actorMembershipId;appliedQuery=query;verified=true
+        } catch {
+            guard request==generation,!Task.isCancelled else { return }
+            items=[];page=nil;nextCursor=nil;verified=false;frozen=nil;membership=nil
+            message=(error as? AdminCatalogControlError)?.errorDescription ?? AdminCatalogControlError.unavailable.errorDescription
+        }
+    }
+}
+private enum AdminCatalogControlRoute: Hashable { case item(String) }
+struct AdminCatalogControlView: View {
+    let repository: any AdminCatalogControlRepository
+    let organizationId: String
+    let itemId: String?
+    @StateObject private var model: AdminCatalogControlViewModel
+    @State private var query=""
+    @Environment(\.scenePhase) private var scenePhase
+    init(repository: any AdminCatalogControlRepository,organizationId: String,itemId: String?=nil) {
+        self.repository=repository;self.organizationId=organizationId;self.itemId=itemId
+        _model=StateObject(wrappedValue:AdminCatalogControlViewModel(repository:repository))
+    }
+    var body: some View {
+        List {
+            Section {
+                if itemId==nil {
+                    TextField("Buscar por nombre o código",text:$query).submitLabel(.search).onSubmit { reload() }
+                    Button("Buscar") { reload() }.disabled(model.isLoading)
+                }
+                Text("Consulta de productos del negocio. Esta pantalla no modifica precios ni existencias.").font(.footnote).foregroundStyle(.secondary)
+                if model.isLoading { ProgressView("Consultando catálogo…") }
+                if let message=model.message {
+                    Text(message).foregroundStyle(.red)
+                    Button("Intentar otra vez") { reload() }.disabled(model.isLoading)
+                }
+                if model.verified && model.items.isEmpty { Text("No hay productos para esta búsqueda.").foregroundStyle(.secondary) }
+            }
+            ForEach(model.items) { item in
+                if itemId==nil {
+                    NavigationLink(value:AdminCatalogControlRoute.item(item.id)) {
+                        VStack(alignment:.leading,spacing:6) {
+                            Text(item.name).font(.headline)
+                            Text(item.priceText)
+                            Text(item.statusTitle+" · "+item.sourceTitle).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                } else {
+                    Section(item.name) {
+                        LabeledContent("Precio registrado",value:item.priceText)
+                        LabeledContent("Estado",value:item.statusTitle)
+                        LabeledContent("Origen",value:item.sourceTitle)
+                        if let sku=item.sku { LabeledContent("Código",value:sku) }
+                        if let unit=item.unitCode { LabeledContent("Unidad",value:unit) }
+                        LabeledContent("Sucursal",value:item.branchName ?? "Compartido en la actividad")
+                        LabeledContent("Actividad",value:item.activityName)
+                        LabeledContent("Versión",value:String(item.version))
+                        LabeledContent("Vigencia desde",value:item.validFrom)
+                        if let end=item.validUntil { LabeledContent("Vigencia hasta",value:end) }
+                        if !item.effectiveNow { Text("Fuera de la vigencia actual.").foregroundStyle(.orange) }
+                    }
+                }
+            }
+            if itemId != nil,let page=model.page {
+                Section("Historial de precios") {
+                    if !page.canViewPriceHistory { Text("Tu usuario no tiene permiso para consultar el historial.").foregroundStyle(.secondary) }
+                    else if page.priceHistory.isEmpty { Text("No hay cambios de precio registrados.").foregroundStyle(.secondary) }
+                    ForEach(page.priceHistory) { change in
+                        VStack(alignment:.leading,spacing:6) {
+                            Text("\(change.currency) \(change.oldAmount) → \(change.newAmount)")
+                            Text(change.reason)
+                            if let date=AdminCatalogControlWire.timestamp(change.changedAt) { Text(date,format:.dateTime.day().month().year().hour().minute()).font(.caption).foregroundStyle(.secondary) }
+                        }
+                    }
+                    if page.priceHistoryTruncated { Text("Se muestran los 20 cambios más recientes.").font(.footnote).foregroundStyle(.secondary) }
+                }
+            }
+            if model.nextCursor != nil {
+                Button("Cargar más productos") { Task { await model.load(organization:organizationId,query:query,more:true) } }.disabled(model.isLoading)
+            }
+        }
+        .navigationDestination(for:AdminCatalogControlRoute.self) { route in
+            switch route {
+            case .item(let id): AdminCatalogControlView(repository:repository,organizationId:organizationId,itemId:id)
+            }
+        }
+        .navigationTitle(itemId==nil ? "Catálogo del negocio" : "Detalle del producto")
+        .navigationBarTitleDisplayMode(.inline)
+        .task(id:organizationId+"|"+(itemId ?? "")) { await model.load(organization:organizationId,item:itemId,query:query) }
+        .refreshable { await model.load(organization:organizationId,item:itemId,query:query) }
+        .onChange(of:scenePhase) { _,phase in if phase == .active { reload() } else { model.invalidate() } }
+        .onDisappear { model.invalidate() }
+    }
+    private func reload() { Task { await model.load(organization:organizationId,item:itemId,query:query) } }
+}
