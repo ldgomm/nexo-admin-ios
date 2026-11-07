@@ -233,3 +233,75 @@ import Foundation
         return data
     }
 }
+
+// E339 reviewed template adoption
+import Foundation
+
+@MainActor final class RemoteAdminCatalogAdoptionRepository: AdminCatalogAdoptionRepository {
+    private let baseURL: URL
+    private let tokenStore: AuthTokenStorage
+    private let organizationStore: OrganizationSelectionStoring
+    private let session: URLSession
+    init(baseURL: URL,tokenStore: AuthTokenStorage,organizationStore: OrganizationSelectionStoring,protocolClasses: [AnyClass]?=nil) {
+        self.baseURL=baseURL; self.tokenStore=tokenStore; self.organizationStore=organizationStore
+        let config=URLSessionConfiguration.ephemeral
+        config.urlCache=nil; config.httpCookieStorage=nil; config.urlCredentialStorage=nil
+        config.httpShouldSetCookies=false; config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest=20; config.timeoutIntervalForResource=30
+        if let protocolClasses { config.protocolClasses=protocolClasses }
+        session=URLSession(configuration:config)
+    }
+    deinit { session.invalidateAndCancel() }
+    func context(organizationId: String) throws -> String {
+        guard let tokens=try tokenStore.readTokens() else { throw AdminCatalogAdoptionError.contextChanged }
+        let user: String?=tokens.userId; let sessionId: String?=tokens.sessionId
+        guard let user, let sessionId else { throw AdminCatalogAdoptionError.contextChanged }
+        do { try APICommandContext(organizationId:organizationId,userId:user,sessionId:sessionId).validate(tokens:tokens,organizationId:organizationStore.selectedOrganizationId) }
+        catch { throw AdminCatalogAdoptionError.contextChanged }
+        return organizationId+"|"+user+"|"+sessionId
+    }
+    func options(organizationId:String,after:String="") async throws -> AdminCatalogAdoptionOptions {
+        guard after.isEmpty || AdminCatalogControlWire.id(after) else { throw AdminCatalogAdoptionError.invalidProposal }
+        let data=try await send(organization:organizationId,item:"",suffix:after,body:nil,key:nil)
+        guard let value=try? JSONDecoder().decode(AdminCatalogAdoptionOptions.self,from:data) else { throw AdminCatalogAdoptionError.invalidResponse }
+        try value.validate(organization:organizationId,after:after);return value
+    }
+    func preview(organizationId:String,item:AdminCatalogMasterItem,proposal:AdminCatalogAdoptionProposal) async throws -> AdminCatalogAdoptionPreview {
+        try proposal.validate()
+        let data=try await send(organization:organizationId,item:item.id,suffix:"adoption-previews",body:JSONEncoder().encode(proposal),key:nil)
+        guard let value=try? JSONDecoder().decode(AdminCatalogAdoptionPreview.self,from:data) else { throw AdminCatalogAdoptionError.invalidResponse }
+        try value.validate(organization:organizationId,item:item,proposal:proposal);return value
+    }
+    func confirm(organizationId:String,itemId:String,preview:AdminCatalogAdoptionPreview,key:String) async throws -> AdminCatalogAdoptionReceipt {
+        guard AdminCatalogPriceWire.uuid(key),preview.organizationId==organizationId,preview.candidate.templateId==itemId else { throw AdminCatalogAdoptionError.invalidProposal }
+        let body=try JSONSerialization.data(withJSONObject:["previewId":preview.previewId,"previewHash":preview.previewHash])
+        let data=try await send(organization:organizationId,item:itemId,suffix:"adoption-confirmations",body:body,key:key)
+        guard let value=try? JSONDecoder().decode(AdminCatalogAdoptionReceipt.self,from:data) else { throw AdminCatalogAdoptionError.invalidResponse }
+        try value.validate(organization:organizationId,preview:preview,key:key);return value
+    }
+    private func send(organization:String,item:String,suffix:String,body:Data?,key:String?) async throws -> Data {
+        let frozen=try context(organizationId:organization)
+        guard let parts=URLComponents(url:baseURL,resolvingAgainstBaseURL:false),parts.user==nil,parts.password==nil,parts.query==nil,parts.fragment==nil,
+              parts.scheme=="https" || (parts.scheme=="http" && ["localhost","127.0.0.1","::1","[::1]"].contains(parts.host ?? "")),
+              (item.isEmpty || AdminCatalogControlWire.id(item)),let tokens=try tokenStore.readTokens() else { throw AdminCatalogAdoptionError.contextChanged }
+        let route=item.isEmpty ? "/api/v1/admin/catalog/control/templates" : "/api/v1/admin/catalog/control/templates/"+item+"/"+suffix
+        var components=URLComponents(url:baseURL.appendingNexoPath(route),resolvingAgainstBaseURL:false)!
+        if item.isEmpty && !suffix.isEmpty { components.queryItems=[URLQueryItem(name:"after",value:suffix)] }
+        guard let url=components.url else { throw AdminCatalogAdoptionError.invalidProposal }
+        var request=URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:20)
+        request.httpMethod=body==nil ? "GET" : "POST";request.httpBody=body;request.httpShouldHandleCookies=false
+        request.setValue("Bearer "+tokens.accessToken,forHTTPHeaderField:"Authorization")
+        request.setValue(organization,forHTTPHeaderField:"X-Organization-Id")
+        request.setValue("application/json",forHTTPHeaderField:"Accept");request.setValue("application/json",forHTTPHeaderField:"Content-Type")
+        request.setValue("no-store",forHTTPHeaderField:"Cache-Control")
+        if let key { request.setValue(key,forHTTPHeaderField:"Idempotency-Key") }
+        let data:Data;let response:URLResponse
+        do { (data,response)=try await session.data(for:request,delegate:APICommandRedirectPolicy()) }
+        catch { guard try context(organizationId:organization)==frozen else { throw AdminCatalogAdoptionError.contextChanged };throw AdminCatalogAdoptionError.unavailable }
+        guard try context(organizationId:organization)==frozen,!Task.isCancelled else { throw AdminCatalogAdoptionError.contextChanged }
+        guard let http=response as? HTTPURLResponse else { throw AdminCatalogAdoptionError.invalidResponse }
+        guard http.statusCode==200 else { throw AdminCatalogAdoptionError.rejected(http.statusCode) }
+        guard data.count<=262144,http.mimeType=="application/json",http.value(forHTTPHeaderField:"Cache-Control")?.lowercased().contains("no-store")==true else { throw AdminCatalogAdoptionError.invalidResponse }
+        return data
+    }
+}

@@ -260,19 +260,26 @@ struct AdminCatalogControlView: View {
     let organizationId: String
     let itemId: String?
     let canChangePrices: Bool
+    let canAdopt: Bool
+    @Environment(\.adminCatalogAdoptionRepository) private var adoptionRepository
     @Environment(\.adminCatalogPriceRepository) private var priceRepository
     @State private var priceItem: AdminCatalogControlItem?
     @StateObject private var model: AdminCatalogControlViewModel
     @State private var query=""
     @Environment(\.scenePhase) private var scenePhase
-    init(repository: any AdminCatalogControlRepository,organizationId: String,itemId: String?=nil,canChangePrices: Bool=false) {
-        self.repository=repository;self.organizationId=organizationId;self.itemId=itemId;self.canChangePrices=canChangePrices
+    init(repository: any AdminCatalogControlRepository,organizationId: String,itemId: String?=nil,canChangePrices: Bool=false,canAdopt: Bool=false) {
+        self.repository=repository;self.organizationId=organizationId;self.itemId=itemId;self.canChangePrices=canChangePrices;self.canAdopt=canAdopt
         _model=StateObject(wrappedValue:AdminCatalogControlViewModel(repository:repository))
     }
     var body: some View {
         List {
             Section {
                 if itemId==nil {
+                    if canAdopt,let adoptionRepository {
+                        NavigationLink("Agregar desde catálogo maestro") {
+                            AdminCatalogMasterView(repository:adoptionRepository,organizationId:organizationId)
+                        }
+                    }
                     TextField("Buscar por nombre o código",text:$query).submitLabel(.search).onSubmit { reload() }
                     Button("Buscar") { reload() }.disabled(model.isLoading)
                 }
@@ -502,6 +509,230 @@ struct AdminCatalogPriceView:View {
                     ToolbarItem(placement:.cancellationAction) { Button("Cerrar") { dismiss() } }
                 }
             }
+        }
+        .interactiveDismissDisabled(model.busy || model.phase == .uncertain)
+        .task { model.restore(organization:organizationId,item:item) }
+        .onChange(of:scenePhase) { _,phase in if phase == .active { model.checkContext(organization:organizationId,item:item) } }
+    }
+    private func confirm() { Task { await model.confirm(organization:organizationId,item:item) } }
+}
+
+// E339 reviewed template adoption
+import SwiftUI
+import Combine
+
+private struct AdminCatalogAdoptionRepositoryKey:EnvironmentKey { static let defaultValue:(any AdminCatalogAdoptionRepository)?=nil }
+extension EnvironmentValues {
+    var adminCatalogAdoptionRepository:(any AdminCatalogAdoptionRepository)? {
+        get { self[AdminCatalogAdoptionRepositoryKey.self] }
+        set { self[AdminCatalogAdoptionRepositoryKey.self]=newValue }
+    }
+}
+@MainActor final class AdminCatalogAdoptionAttempts {
+    struct Attempt { let preview:AdminCatalogAdoptionPreview;let key:String }
+    static let shared=AdminCatalogAdoptionAttempts()
+    var values:[String:Attempt]=[:]
+}
+@MainActor final class AdminCatalogAdoptionViewModel:ObservableObject {
+    enum Phase:Equatable { case editing,preparing,review,confirming,uncertain,receipt,blocked }
+    @Published private(set) var phase:Phase = .editing
+    @Published private(set) var preview:AdminCatalogAdoptionPreview?
+    @Published private(set) var receipt:AdminCatalogAdoptionReceipt?
+    @Published private(set) var message:String?
+    private(set) var key:String?
+    private let repository:any AdminCatalogAdoptionRepository
+    private let attempts:AdminCatalogAdoptionAttempts
+    private var frozen:String?
+    private var generation=0
+    init(repository:any AdminCatalogAdoptionRepository,attempts:AdminCatalogAdoptionAttempts? = nil) { self.repository=repository;self.attempts=attempts ?? .shared }
+    var busy:Bool { phase == .preparing || phase == .confirming }
+    private func storageKey(_ context:String,_ item:String)->String { context+"|"+item }
+    func restore(organization:String,item:AdminCatalogMasterItem) {
+        guard phase == .editing else { return }
+        do {
+            let context=try repository.context(organizationId:organization)
+            if let pending=attempts.values[storageKey(context,item.id)] {
+                frozen=context;preview=pending.preview;key=pending.key;phase = .uncertain;message="Hay una confirmación sin verificar. Comprueba su resultado antes de preparar otro cambio."
+            }
+        } catch { block(error) }
+    }
+    func prepare(organization:String,item:AdminCatalogMasterItem,branch:String,profile:String,currency:String,amount:String,reason:String) async {
+        guard phase == .editing else { return }
+        restore(organization:organization,item:item);guard phase == .editing else { return }
+        generation+=1;let request=generation;phase = .preparing;message=nil
+        do {
+            guard let money=AdminCatalogPriceWire.inputAmount(amount) else { throw AdminCatalogAdoptionError.invalidProposal }
+            let proposal=AdminCatalogAdoptionProposal(expectedVersion:item.version,branchId:branch,taxProfileId:profile,newAmount:money,currency:currency,reason:reason.trimmingCharacters(in:.whitespacesAndNewlines))
+            try proposal.validate();let context=try repository.context(organizationId:organization)
+            let value=try await repository.preview(organizationId:organization,item:item,proposal:proposal)
+            guard request==generation else { return }
+            guard try repository.context(organizationId:organization)==context,!Task.isCancelled else { throw AdminCatalogAdoptionError.contextChanged }
+            try value.validate(organization:organization,item:item,proposal:proposal)
+            frozen=context;preview=value;key=UUID().uuidString.lowercased();phase = .review
+        } catch {
+            guard request==generation else { return }
+            preview=nil;key=nil;frozen=nil
+            if case AdminCatalogAdoptionError.contextChanged=error { block(error) }
+            else { phase = .editing;message=(error as? LocalizedError)?.errorDescription ?? AdminCatalogAdoptionError.unavailable.errorDescription }
+        }
+    }
+    func edit() { guard phase == .review else { return };generation+=1;preview=nil;key=nil;frozen=nil;message=nil;phase = .editing }
+    func confirm(organization:String,item:AdminCatalogMasterItem) async {
+        guard phase == .review || phase == .uncertain,let preview,let key,let frozen else { return }
+        let retry=phase == .uncertain
+        if !retry && (AdminCatalogControlWire.timestamp(preview.expiresAt).map { $0<=Date() } ?? true) {
+            edit();message="La vista previa venció. Prepara una nueva revisión.";return
+        }
+        generation+=1;let request=generation;phase = .confirming;message=nil
+        do {
+            guard try repository.context(organizationId:organization)==frozen else { throw AdminCatalogAdoptionError.contextChanged }
+            attempts.values[storageKey(frozen,item.id)] = .init(preview:preview,key:key)
+            let value=try await repository.confirm(organizationId:organization,itemId:item.id,preview:preview,key:key)
+            guard request==generation else { return }
+            guard try repository.context(organizationId:organization)==frozen,!Task.isCancelled else { throw AdminCatalogAdoptionError.contextChanged }
+            try value.validate(organization:organization,preview:preview,key:key)
+            attempts.values.removeValue(forKey:storageKey(frozen,item.id));receipt=value;phase = .receipt
+        } catch {
+            guard request==generation else { return }
+            if case AdminCatalogAdoptionError.contextChanged=error {
+                attempts.values.removeValue(forKey:storageKey(frozen,item.id));block(error)
+            } else if let known=error as? AdminCatalogAdoptionError,known.knownRejection {
+                attempts.values.removeValue(forKey:storageKey(frozen,item.id));block(known)
+            } else {
+                phase = .uncertain;message="No se pudo verificar la confirmación. Comprueba el resultado con el mismo intento."
+            }
+        }
+    }
+    func checkContext(organization:String,item:AdminCatalogMasterItem) {
+        guard let frozen else { return }
+        do { guard try repository.context(organizationId:organization)==frozen else { throw AdminCatalogAdoptionError.contextChanged } }
+        catch { attempts.values.removeValue(forKey:storageKey(frozen,item.id));block(error) }
+    }
+    private func block(_ error:Error) {
+        generation+=1;preview=nil;receipt=nil;key=nil;frozen=nil;phase = .blocked
+        message=(error as? LocalizedError)?.errorDescription ?? AdminCatalogAdoptionError.contextChanged.errorDescription
+    }
+}
+
+@MainActor final class AdminCatalogMasterViewModel:ObservableObject {
+    @Published private(set) var page:AdminCatalogAdoptionOptions?
+    @Published private(set) var items:[AdminCatalogMasterItem]=[]
+    @Published private(set) var busy=false
+    @Published private(set) var message:String?
+    private var frozen:String?
+    func load(repository:any AdminCatalogAdoptionRepository,organization:String,more:Bool=false) async {
+        guard !busy else { return };busy=true;defer { busy=false };message=nil
+        do {
+            let context=try repository.context(organizationId:organization)
+            guard !more || context==frozen else { throw AdminCatalogAdoptionError.contextChanged }
+            let after=more ? page?.nextCursor ?? "" : ""
+            if more && after.isEmpty { return }
+            let value=try await repository.options(organizationId:organization,after:after)
+            guard try repository.context(organizationId:organization)==context,!Task.isCancelled else { throw AdminCatalogAdoptionError.contextChanged }
+            try value.validate(organization:organization,after:after)
+            if more {
+                guard Set(items.map(\.id)).isDisjoint(with:value.items.map(\.id)),value.currency==page?.currency,
+                      value.branches==page?.branches,value.taxProfiles==page?.taxProfiles else { throw AdminCatalogAdoptionError.invalidResponse }
+                items+=value.items
+            } else { items=value.items }
+            frozen=context;page=value
+        } catch { page=nil;items=[];frozen=nil;message=(error as? LocalizedError)?.errorDescription ?? AdminCatalogAdoptionError.unavailable.errorDescription }
+    }
+}
+struct AdminCatalogMasterView:View {
+    let repository:any AdminCatalogAdoptionRepository;let organizationId:String
+    @StateObject private var model=AdminCatalogMasterViewModel()
+    @State private var selected:AdminCatalogMasterItem?
+    @Environment(\.scenePhase) private var scenePhase
+    var body:some View {
+        List {
+            Section {
+                Text("Agrega una plantilla como borrador privado. Revisa el precio y la configuración antes de confirmar.")
+            }
+            if let page=model.page {
+                if page.branches.isEmpty || page.taxProfiles.isEmpty {
+                    Text("Necesitas una sucursal activa y un perfil habilitado en la configuración del negocio.").foregroundStyle(.secondary)
+                }
+                ForEach(model.items) { item in
+                    Button {
+                        selected=item
+                    } label: {
+                        VStack(alignment:.leading) {
+                            Text(item.name).foregroundStyle(.primary)
+                            Text(item.alreadyAdopted ? "Ya agregado al negocio" : item.unitName).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }.disabled(item.alreadyAdopted || page.branches.isEmpty || page.taxProfiles.isEmpty)
+                }
+                if model.items.isEmpty { Text("No hay plantillas disponibles.") }
+                if page.nextCursor != nil { Button("Ver más") { Task { await load(more:true) } }.disabled(model.busy) }
+            }
+            if model.busy { ProgressView("Consultando catálogo…") }
+            if let message=model.message { Text(message).foregroundStyle(.orange) }
+            Button("Actualizar catálogo") { Task { await load() } }.disabled(model.busy)
+        }
+        .navigationTitle("Agregar desde catálogo")
+        .task { await load() }
+        .onChange(of:scenePhase) { _,phase in if phase == .active && selected==nil { Task { await load() } } }
+        .sheet(item:$selected,onDismiss: { Task { await load() } }) { item in
+            if let page=model.page { AdminCatalogAdoptionView(repository:repository,organizationId:organizationId,item:item,options:page) }
+        }
+    }
+    private func load(more:Bool=false) async { await model.load(repository:repository,organization:organizationId,more:more) }
+}
+struct AdminCatalogAdoptionView:View {
+    let organizationId:String;let item:AdminCatalogMasterItem;let options:AdminCatalogAdoptionOptions
+    @StateObject private var model:AdminCatalogAdoptionViewModel
+    @State private var branch="";@State private var profile="";@State private var amount="";@State private var reason=""
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    init(repository:any AdminCatalogAdoptionRepository,organizationId:String,item:AdminCatalogMasterItem,options:AdminCatalogAdoptionOptions) {
+        self.organizationId=organizationId;self.item=item;self.options=options
+        _model=StateObject(wrappedValue:AdminCatalogAdoptionViewModel(repository:repository))
+    }
+    var body:some View {
+        NavigationStack {
+            Form {
+                Section(item.name) { Text("Se guardará como borrador privado.");LabeledContent("Unidad",value:item.unitName) }
+                if model.phase == .editing || model.phase == .preparing {
+                    Section("Configurar borrador") {
+                        Picker("Sucursal",selection:$branch) {
+                            Text("Seleccionar").tag("")
+                            ForEach(options.branches) { Text($0.name).tag($0.id) }
+                        }
+                        Picker("Perfil",selection:$profile) {
+                            Text("Seleccionar").tag("")
+                            ForEach(options.taxProfiles) { Text($0.name).tag($0.id) }
+                        }
+                        TextField("Precio en "+options.currency,text:$amount).keyboardType(.decimalPad)
+                        TextField("Motivo",text:$reason,axis:.vertical).lineLimit(2...5)
+                        Button("Preparar vista previa") { Task { await model.prepare(organization:organizationId,item:item,branch:branch,profile:profile,currency:options.currency,amount:amount,reason:reason) } }
+                    }.disabled(model.busy)
+                }
+                if let preview=model.preview,model.phase != .receipt {
+                    Section("Revisar adopción") {
+                        LabeledContent("Sucursal",value:preview.candidate.branchName)
+                        LabeledContent("Perfil",value:preview.candidate.taxProfileName)
+                        LabeledContent("Precio",value:preview.candidate.currency+" "+preview.candidate.newAmount)
+                        Text("Borrador · Privado")
+                        Text(preview.candidate.reason)
+                        if model.phase == .review {
+                            Button("Confirmar y crear borrador") { confirm() }
+                            Button("Editar propuesta") { model.edit() }
+                        } else if model.phase == .uncertain { Button("Comprobar confirmación") { confirm() } }
+                    }.disabled(model.busy)
+                }
+                if model.receipt != nil {
+                    Section("Borrador creado") {
+                        Text("El producto quedó agregado al catálogo del negocio como borrador privado.")
+                        Button("Volver al catálogo") { dismiss() }
+                    }
+                }
+                if model.busy { ProgressView(model.phase == .preparing ? "Preparando revisión…" : "Confirmando adopción…") }
+                if let message=model.message { Text(message).foregroundStyle(.orange) }
+                if model.phase == .blocked { Button("Volver y actualizar catálogo") { dismiss() } }
+            }
+            .navigationTitle("Adoptar plantilla").navigationBarTitleDisplayMode(.inline)
+            .toolbar { if !model.busy && model.phase != .uncertain { ToolbarItem(placement:.cancellationAction) { Button("Cerrar") { dismiss() } } } }
         }
         .interactiveDismissDisabled(model.busy || model.phase == .uncertain)
         .task { model.restore(organization:organizationId,item:item) }

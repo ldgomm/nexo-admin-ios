@@ -857,3 +857,102 @@ struct AdminCatalogPriceReceipt: Codable, Equatable, Sendable {
     func preview(organizationId:String,item:AdminCatalogControlItem,proposal:AdminCatalogPriceProposal) async throws -> AdminCatalogPricePreview
     func confirm(organizationId:String,itemId:String,preview:AdminCatalogPricePreview,key:String) async throws -> AdminCatalogPriceReceipt
 }
+
+// E339 reviewed template adoption
+import Foundation
+
+enum AdminCatalogAdoptionError: Error, LocalizedError {
+    case invalidProposal,invalidResponse,contextChanged,unavailable,rejected(Int)
+    var errorDescription:String? {
+        switch self {
+        case .invalidProposal:return "Selecciona una sucursal y un perfil, escribe el precio y un motivo."
+        case .invalidResponse:return "No se pudo verificar la respuesta."
+        case .contextChanged:return "La sesión o el negocio cambió. Vuelve a abrir el catálogo."
+        case .unavailable:return "No se pudo conectar. Inténtalo otra vez."
+        case .rejected(let code):
+            switch code {
+            case 401:return "Tu sesión terminó. Inicia sesión otra vez."
+            case 403:return "No tienes permiso o la configuración del negocio ya no está disponible."
+            case 409:return "La plantilla cambió, ya fue adoptada o la revisión venció. Actualiza el catálogo."
+            case 429:return "Hay demasiadas revisiones pendientes. Espera unos minutos."
+            default:return "No se pudo preparar la adopción. Revisa los datos."
+            }
+        }
+    }
+    var knownRejection:Bool { if case .rejected(let code)=self { return [400,401,403,409,413,415,429].contains(code) };return false }
+}
+struct AdminCatalogMasterItem:Codable,Equatable,Identifiable,Sendable {
+    let id:String;let name:String;let version:Int;let unitName:String;let alreadyAdopted:Bool
+}
+struct AdminCatalogAdoptionBranch:Codable,Equatable,Identifiable,Sendable { let id:String;let name:String;let activityId:String }
+struct AdminCatalogAdoptionProfile:Codable,Equatable,Identifiable,Sendable { let id:String;let name:String }
+struct AdminCatalogAdoptionOptions:Codable,Equatable,Sendable {
+    let schemaVersion:Int;let organizationId:String;let currency:String;let items:[AdminCatalogMasterItem];let nextCursor:String?
+    let branches:[AdminCatalogAdoptionBranch];let taxProfiles:[AdminCatalogAdoptionProfile]
+    func validate(organization:String,after:String="") throws {
+        guard schemaVersion==1,organizationId==organization,currency.range(of:"^[A-Z]{3}$",options:.regularExpression) != nil,
+              items.count<=25,branches.count<=100,taxProfiles.count<=100,
+              Set(items.map(\.id)).count==items.count,Set(branches.map(\.id)).count==branches.count,Set(taxProfiles.map(\.id)).count==taxProfiles.count,
+              items.allSatisfy({ AdminCatalogControlWire.id($0.id) && $0.id>after && !$0.name.isEmpty && $0.name.count<=256 && $0.version>0 && !$0.unitName.isEmpty }),
+              items.map(\.id)==items.map(\.id).sorted(),
+              branches.allSatisfy({ AdminCatalogControlWire.id($0.id) && AdminCatalogControlWire.id($0.activityId) && !$0.name.isEmpty }),
+              taxProfiles.allSatisfy({ AdminCatalogControlWire.id($0.id) && !$0.name.isEmpty }),
+              nextCursor==nil || (items.count==25 && nextCursor==items.last?.id) else { throw AdminCatalogAdoptionError.invalidResponse }
+    }
+}
+struct AdminCatalogAdoptionProposal:Codable,Equatable,Sendable {
+    let expectedVersion:Int;let branchId:String;let taxProfileId:String;let newAmount:String;let currency:String;let reason:String
+    func validate() throws {
+        guard expectedVersion>0,AdminCatalogControlWire.id(branchId),AdminCatalogControlWire.id(taxProfileId),
+              AdminCatalogPriceWire.amount(newAmount) != nil,currency.range(of:"^[A-Z]{3}$",options:.regularExpression) != nil,
+              AdminCatalogPriceWire.reason(reason) else { throw AdminCatalogAdoptionError.invalidProposal }
+    }
+}
+struct AdminCatalogAdoptionCandidate:Codable,Equatable,Sendable {
+    let templateId:String;let name:String;let expectedVersion:Int;let globalCatalogId:String;let unitName:String
+    let branchId:String;let branchName:String;let activityId:String;let taxProfileId:String;let taxProfileName:String
+    let newAmount:String;let currency:String;let reason:String;let status:String;let visibility:String;let sourceHash:String;let scopeHash:String
+    func validate() throws {
+        guard [templateId,branchId,activityId,taxProfileId].allSatisfy(AdminCatalogControlWire.id),expectedVersion>0,
+              !name.isEmpty,name.count<=256,!globalCatalogId.isEmpty,globalCatalogId.count<=128,!unitName.isEmpty,!branchName.isEmpty,!taxProfileName.isEmpty,
+              AdminCatalogPriceWire.amount(newAmount)==newAmount,currency.range(of:"^[A-Z]{3}$",options:.regularExpression) != nil,
+              AdminCatalogPriceWire.reason(reason),status=="DRAFT",visibility=="PRIVATE",
+              AdminCatalogPriceWire.hash(sourceHash),AdminCatalogPriceWire.hash(scopeHash) else { throw AdminCatalogAdoptionError.invalidResponse }
+    }
+}
+struct AdminCatalogAdoptionPreview:Codable,Equatable,Sendable {
+    let schemaVersion:Int;let organizationId:String;let previewId:String;let previewHash:String;let expiresAt:String
+    let candidate:AdminCatalogAdoptionCandidate;let adopted:Bool
+    func validate(organization:String,item:AdminCatalogMasterItem,proposal:AdminCatalogAdoptionProposal,now:Date=Date()) throws {
+        try candidate.validate();try proposal.validate()
+        guard schemaVersion==1,organizationId==organization,!adopted,!item.alreadyAdopted,
+              AdminCatalogPriceWire.uuid(previewId),AdminCatalogPriceWire.hash(previewHash),
+              let expiry=AdminCatalogControlWire.timestamp(expiresAt),expiry>now,expiry.timeIntervalSince(now)<=330,
+              candidate.templateId==item.id,candidate.name==item.name,candidate.unitName==item.unitName,
+              candidate.expectedVersion==item.version,candidate.expectedVersion==proposal.expectedVersion,
+              candidate.branchId==proposal.branchId,candidate.taxProfileId==proposal.taxProfileId,
+              candidate.newAmount==AdminCatalogPriceWire.amount(proposal.newAmount),candidate.currency==proposal.currency,candidate.reason==proposal.reason else {
+            throw AdminCatalogAdoptionError.invalidResponse
+        }
+    }
+}
+struct AdminCatalogAdoptionReceipt:Codable,Equatable,Sendable {
+    let schemaVersion:Int;let organizationId:String;let itemId:String;let templateId:String;let previewId:String;let previewHash:String;let requestKey:String
+    let commandId:String;let auditId:String;let catalogRevision:String;let catalogRevisionId:String;let version:Int
+    let candidate:AdminCatalogAdoptionCandidate;let effectiveAt:String;let adopted:Bool
+    func validate(organization:String,preview:AdminCatalogAdoptionPreview,key:String) throws {
+        try candidate.validate()
+        guard schemaVersion==1,organizationId==organization,organizationId==preview.organizationId,adopted,version==1,candidate==preview.candidate,
+              itemId.range(of:"^item_[0-9a-f]{32}$",options:.regularExpression) != nil,templateId==candidate.templateId,
+              previewId==preview.previewId,previewHash==preview.previewHash,requestKey==key,
+              [key,commandId,auditId,catalogRevisionId].allSatisfy(AdminCatalogPriceWire.uuid),
+              catalogRevision.range(of:"^adoption:[1-9][0-9]*:[0-9a-f]{32}$",options:.regularExpression) != nil,
+              AdminCatalogControlWire.timestamp(effectiveAt) != nil else { throw AdminCatalogAdoptionError.invalidResponse }
+    }
+}
+@MainActor protocol AdminCatalogAdoptionRepository {
+    func context(organizationId:String) throws -> String
+    func options(organizationId:String,after:String) async throws -> AdminCatalogAdoptionOptions
+    func preview(organizationId:String,item:AdminCatalogMasterItem,proposal:AdminCatalogAdoptionProposal) async throws -> AdminCatalogAdoptionPreview
+    func confirm(organizationId:String,itemId:String,preview:AdminCatalogAdoptionPreview,key:String) async throws -> AdminCatalogAdoptionReceipt
+}

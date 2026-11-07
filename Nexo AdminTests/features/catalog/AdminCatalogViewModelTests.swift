@@ -478,3 +478,214 @@ private final class PriceTestURLProtocol:URLProtocol,@unchecked Sendable {
         catch { if case AdminCatalogPriceError.contextChanged=error {} else { XCTFail("Wrong failure") } }
     }
 }
+
+import Foundation
+import XCTest
+@testable import Nexo_Admin
+
+private let adoptionTestKey="00000000-0000-4000-8000-000000000001"
+private func adoptionTestTime(_ seconds:TimeInterval=240)->String {
+    let f=ISO8601DateFormatter();f.formatOptions=[.withInternetDateTime,.withFractionalSeconds]
+    return f.string(from:Date().addingTimeInterval(seconds)).replacingOccurrences(of:"Z",with:"000Z")
+}
+private func adoptionTestItem() throws -> AdminCatalogMasterItem { .init(id:"item_001",name:"Producto 1",version:1,unitName:"Unidad",alreadyAdopted:false) }
+private func adoptionTestProposal()->AdminCatalogAdoptionProposal { .init(expectedVersion:1,branchId:"branch",taxProfileId:"tax",newAmount:"7.250000",currency:"USD",reason:"Reviewed adoption") }
+private func adoptionTestPreview(expiry:String?=nil)->AdminCatalogAdoptionPreview {
+    .init(schemaVersion:1,organizationId:"org",previewId:adoptionTestKey,previewHash:String(repeating:"a",count:64),expiresAt:expiry ?? adoptionTestTime(),
+          candidate:.init(templateId:"item_001",name:"Producto 1",expectedVersion:1,globalCatalogId:"global",unitName:"Unidad",branchId:"branch",branchName:"Sucursal",activityId:"activity",taxProfileId:"tax",taxProfileName:"Perfil",newAmount:"7.250000",currency:"USD",reason:"Reviewed adoption",status:"DRAFT",visibility:"PRIVATE",sourceHash:String(repeating:"b",count:64),scopeHash:String(repeating:"c",count:64)),adopted:false)
+}
+private func adoptionTestReceipt(_ preview:AdminCatalogAdoptionPreview,key:String)->AdminCatalogAdoptionReceipt {
+    .init(schemaVersion:1,organizationId:"org",itemId:"item_"+String(repeating:"a",count:32),templateId:preview.candidate.templateId,previewId:preview.previewId,previewHash:preview.previewHash,requestKey:key,
+          commandId:adoptionTestKey,auditId:adoptionTestKey,catalogRevision:"adoption:1:"+String(repeating:"a",count:32),catalogRevisionId:adoptionTestKey,
+          version:1,candidate:preview.candidate,effectiveAt:adoptionTestTime(-1),adopted:true)
+}
+private func adoptionTestOptions()->AdminCatalogAdoptionOptions {
+ .init(schemaVersion:1,organizationId:"org",currency:"USD",items:[try! adoptionTestItem()],nextCursor:nil,branches:[.init(id:"branch",name:"Sucursal",activityId:"activity")],taxProfiles:[.init(id:"tax",name:"Perfil")])
+}
+@MainActor private final class AdoptionTestRepository:AdminCatalogAdoptionRepository {
+    var current="org|actor|session";var keys:[String]=[];var previewCalls=0
+    var failure:AdminCatalogAdoptionError?;var delayed=false;var pending:CheckedContinuation<AdminCatalogAdoptionPreview,Error>?
+    var value=adoptionTestPreview()
+    func context(organizationId:String) throws -> String { current }
+    func options(organizationId:String,after:String) async throws -> AdminCatalogAdoptionOptions { adoptionTestOptions() }
+    func preview(organizationId:String,item:AdminCatalogMasterItem,proposal:AdminCatalogAdoptionProposal) async throws -> AdminCatalogAdoptionPreview {
+        previewCalls+=1
+        if delayed { return try await withCheckedThrowingContinuation { pending=$0 } }
+        if let failure { throw failure };return value
+    }
+    func confirm(organizationId:String,itemId:String,preview:AdminCatalogAdoptionPreview,key:String) async throws -> AdminCatalogAdoptionReceipt {
+        keys.append(key);if let failure { throw failure };return adoptionTestReceipt(preview,key:key)
+    }
+}
+private final class AdoptionTestURLProtocol:URLProtocol,@unchecked Sendable {
+    @MainActor static var handler:((URLRequest)throws->(Int,Data,[String:String]))?
+    override class func canInit(with request:URLRequest)->Bool { true }
+    override class func canonicalRequest(for request:URLRequest)->URLRequest { request }
+    override func startLoading() {
+        Task { @MainActor in
+            do {
+                let (status,body,headers)=try XCTUnwrap(Self.handler)(request)
+                let response=try XCTUnwrap(HTTPURLResponse(url:XCTUnwrap(request.url),statusCode:status,httpVersion:"HTTP/1.1",headerFields:headers))
+                client?.urlProtocol(self,didReceive:response,cacheStoragePolicy:.notAllowed);client?.urlProtocol(self,didLoad:body);client?.urlProtocolDidFinishLoading(self)
+            } catch { client?.urlProtocol(self,didFailWithError:error) }
+        }
+    }
+    override func stopLoading() {}
+}
+@MainActor final class AdminCatalogAdoptionTests:XCTestCase {
+    private func altered<T:Codable>(_ object:T,_ key:String,_ value:Any)throws->T {
+        var data=try XCTUnwrap(JSONSerialization.jsonObject(with:JSONEncoder().encode(object)) as? [String:Any]);data[key]=value
+        return try JSONDecoder().decode(T.self,from:JSONSerialization.data(withJSONObject:data))
+    }
+    func testExactDecimalNormalizationDoesNotRound() {
+        XCTAssertEqual(AdminCatalogPriceWire.inputAmount("0007,25"),"7.250000")
+        XCTAssertEqual(AdminCatalogPriceWire.amount("12345678901234567890123456789012.123456"),"12345678901234567890123456789012.123456")
+        for value in ["-1","1e2","NaN","1.1234567","1,234.56",".5","1."] { XCTAssertNil(AdminCatalogPriceWire.amount(value)) }
+    }
+    func testReasonAndVersionValidationRejectsInvalidProposal() {
+        for reason in ["","ab","a\nb",String(repeating:"a",count:2049)] {
+            XCTAssertThrowsError(try AdminCatalogAdoptionProposal(expectedVersion:1,branchId:"branch",taxProfileId:"tax",newAmount:"1",currency:"USD",reason:reason).validate())
+        }
+        XCTAssertThrowsError(try AdminCatalogAdoptionProposal(expectedVersion:0,branchId:"branch",taxProfileId:"tax",newAmount:"1",currency:"USD",reason:"test").validate())
+    }
+    func testPreviewIsBoundToOrganizationVersionAndAmounts() throws {
+        let preview=adoptionTestPreview();let item=try adoptionTestItem();let proposal=adoptionTestProposal()
+        try preview.validate(organization:"org",item:item,proposal:proposal)
+        XCTAssertThrowsError(try preview.validate(organization:"other",item:item,proposal:proposal))
+        XCTAssertThrowsError(try preview.validate(organization:"org",item:item,proposal:.init(expectedVersion:2,branchId:"branch",taxProfileId:"tax",newAmount:"7.250000",currency:"USD",reason:"Reviewed adoption")))
+        XCTAssertThrowsError(try preview.validate(organization:"org",item:item,proposal:.init(expectedVersion:1,branchId:"branch",taxProfileId:"tax",newAmount:"9",currency:"USD",reason:"Reviewed adoption")))
+    }
+    func testPreviewRejectsAppliedUnknownSchemaAndInvalidExpiry() throws {
+        let item=try adoptionTestItem(),proposal=adoptionTestProposal()
+        for (key,value) in [("schemaVersion",2 as Any),("adopted",true),("previewHash","bad"),("expiresAt",adoptionTestTime(-60)),("expiresAt",adoptionTestTime(900))] {
+            XCTAssertThrowsError(try altered(adoptionTestPreview(),key,value).validate(organization:"org",item:item,proposal:proposal))
+        }
+    }
+    func testReceiptMustMatchKeyPreviewPriceVersionAndCanonicalReferences() throws {
+        let preview=adoptionTestPreview();let receipt=adoptionTestReceipt(preview,key:adoptionTestKey)
+        try receipt.validate(organization:"org",preview:preview,key:adoptionTestKey)
+        for (key,value) in [("requestKey",UUID().uuidString.lowercased() as Any),("templateId","wrong"),("version",3),("adopted",false),("auditId","bad"),("itemId","invalid"),("catalogRevision","bad")] {
+            XCTAssertThrowsError(try altered(receipt,key,value).validate(organization:"org",preview:preview,key:adoptionTestKey))
+        }
+    }
+    func testSuccessfulReviewAndConfirmationShowsVerifiedReceipt() async throws {
+        let r=AdoptionTestRepository()
+        let model=AdminCatalogAdoptionViewModel(repository:r,attempts:AdminCatalogAdoptionAttempts()),item=try adoptionTestItem()
+        await model.prepare(organization:"org",item:item,branch:"branch",profile:"tax",currency:"USD",amount:"7,25",reason:"Reviewed adoption")
+        XCTAssertEqual(model.phase,.review);XCTAssertNotNil(model.preview);XCTAssertNil(model.receipt)
+        await model.confirm(organization:"org",item:item);XCTAssertEqual(model.phase,.receipt);XCTAssertNotNil(model.receipt);XCTAssertEqual(r.keys.count,1)
+    }
+    func testLostResponseRetriesSameKeyWithoutRepreparing() async throws {
+        let r=AdoptionTestRepository(),item=try adoptionTestItem();let model=AdminCatalogAdoptionViewModel(repository:r,attempts:AdminCatalogAdoptionAttempts())
+        await model.prepare(organization:"org",item:item,branch:"branch",profile:"tax",currency:"USD",amount:"7.25",reason:"Reviewed adoption")
+        r.failure = .unavailable;await model.confirm(organization:"org",item:item)
+        XCTAssertEqual(model.phase,.uncertain);XCTAssertNil(model.receipt)
+        await model.prepare(organization:"org",item:item,branch:"branch",profile:"tax",currency:"USD",amount:"8",reason:"different");model.edit()
+        XCTAssertEqual(r.previewCalls,1);XCTAssertEqual(model.phase,.uncertain)
+        r.failure=nil;await model.confirm(organization:"org",item:item)
+        XCTAssertEqual(model.phase,.receipt);XCTAssertEqual(r.keys.count,2);XCTAssertEqual(r.keys.first,r.keys.last)
+    }
+    func testPendingAttemptSurvivesViewRecreationWithinSession() async throws {
+        let r=AdoptionTestRepository(),item=try adoptionTestItem(),attempts=AdminCatalogAdoptionAttempts()
+        let first=AdminCatalogAdoptionViewModel(repository:r,attempts:attempts)
+        await first.prepare(organization:"org",item:item,branch:"branch",profile:"tax",currency:"USD",amount:"7.25",reason:"Reviewed adoption")
+        r.failure = .unavailable;await first.confirm(organization:"org",item:item)
+        let second=AdminCatalogAdoptionViewModel(repository:r,attempts:attempts);second.restore(organization:"org",item:item)
+        XCTAssertEqual(second.phase,.uncertain);XCTAssertEqual(first.key,second.key)
+        r.failure=nil;await second.confirm(organization:"org",item:item);XCTAssertEqual(second.phase,.receipt);XCTAssertTrue(attempts.values.isEmpty)
+    }
+    func testKnownConflictClearsProposalAndRequiresRefresh() async throws {
+        let r=AdoptionTestRepository(),item=try adoptionTestItem();let model=AdminCatalogAdoptionViewModel(repository:r,attempts:AdminCatalogAdoptionAttempts())
+        await model.prepare(organization:"org",item:item,branch:"branch",profile:"tax",currency:"USD",amount:"7.25",reason:"Reviewed adoption")
+        r.failure = .rejected(409);await model.confirm(organization:"org",item:item)
+        XCTAssertEqual(model.phase,.blocked);XCTAssertNil(model.preview);XCTAssertNil(model.key);XCTAssertNil(model.receipt)
+    }
+    func testUnverifiedServerResponseKeepsSameAttempt() async throws {
+        let r=AdoptionTestRepository(),item=try adoptionTestItem();let model=AdminCatalogAdoptionViewModel(repository:r,attempts:AdminCatalogAdoptionAttempts())
+        await model.prepare(organization:"org",item:item,branch:"branch",profile:"tax",currency:"USD",amount:"7.25",reason:"Reviewed adoption");let key=model.key
+        r.failure = .invalidResponse;await model.confirm(organization:"org",item:item)
+        XCTAssertEqual(model.phase,.uncertain);XCTAssertEqual(model.key,key);XCTAssertNil(model.receipt)
+    }
+    func testChangedSessionBeforeConfirmationPreventsDispatch() async throws {
+        let r=AdoptionTestRepository(),item=try adoptionTestItem();let model=AdminCatalogAdoptionViewModel(repository:r,attempts:AdminCatalogAdoptionAttempts())
+        await model.prepare(organization:"org",item:item,branch:"branch",profile:"tax",currency:"USD",amount:"7.25",reason:"Reviewed adoption")
+        r.current="org|actor|replacement";await model.confirm(organization:"org",item:item)
+        XCTAssertEqual(model.phase,.blocked);XCTAssertTrue(r.keys.isEmpty);XCTAssertNil(model.preview)
+    }
+    func testLatePreviewCannotSurviveChangedContext() async throws {
+        let r=AdoptionTestRepository(),item=try adoptionTestItem();r.delayed=true
+        let model=AdminCatalogAdoptionViewModel(repository:r,attempts:AdminCatalogAdoptionAttempts())
+        let task=Task { await model.prepare(organization:"org",item:item,branch:"branch",profile:"tax",currency:"USD",amount:"7.25",reason:"Reviewed adoption") }
+        for _ in 0..<1000 where r.pending==nil { await Task.yield() }
+        XCTAssertNotNil(r.pending);r.current="other|actor|session"
+        if let pending=r.pending { pending.resume(returning:r.value);r.pending=nil } else { r.delayed=false;task.cancel() }
+        await task.value;XCTAssertEqual(model.phase,.blocked);XCTAssertNil(model.preview)
+    }
+    func testInvalidInputNeverDispatchesPreview() async throws {
+        let r=AdoptionTestRepository(),item=try adoptionTestItem();let model=AdminCatalogAdoptionViewModel(repository:r,attempts:AdminCatalogAdoptionAttempts())
+        for amount in ["NaN","-2","1.1234567"] { await model.prepare(organization:"org",item:item,branch:"branch",profile:"tax",currency:"USD",amount:amount,reason:"Reviewed adoption") }
+        XCTAssertEqual(r.previewCalls,0);XCTAssertEqual(model.phase,.editing)
+    }
+    func testPublicOrActiveCandidateIsRejected() throws {
+        let value=adoptionTestPreview().candidate
+        for (key,field) in [("status","ACTIVE"),("visibility","PUBLIC"),("sourceHash","invalid")] {
+            XCTAssertThrowsError(try altered(value,key,field).validate())
+        }
+    }
+    func testOptionsRejectWrongTenantDuplicateItemsAndInvalidCursor() throws {
+        let value=adoptionTestOptions();try value.validate(organization:"org")
+        XCTAssertThrowsError(try value.validate(organization:"other"))
+        XCTAssertThrowsError(try altered(value,"nextCursor","item_001").validate(organization:"org"))
+        let item=try JSONSerialization.jsonObject(with:JSONEncoder().encode(value.items[0]))
+        XCTAssertThrowsError(try altered(value,"items",[item,item]).validate(organization:"org"))
+    }
+    func testMasterReadUsesGETAndEncodedCursor() async throws {
+        let store=InMemoryAuthTokenStore(tokens:tokens()),org=InMemoryOrganizationSelectionStore(selectedOrganizationId:"org")
+        AdoptionTestURLProtocol.handler={ request in
+            XCTAssertEqual(request.httpMethod,"GET");XCTAssertNil(request.httpBody)
+            XCTAssertEqual(request.url?.path,"/api/v1/admin/catalog/control/templates")
+            XCTAssertEqual(request.url?.query,"after=aaa")
+            XCTAssertNil(request.value(forHTTPHeaderField:"Idempotency-Key"))
+            return (200,try JSONEncoder().encode(adoptionTestOptions()),self.headers)
+        }
+        _ = try await remote(store,org).options(organizationId:"org",after:"aaa")
+    }
+    private func tokens(session:String="session")->SessionTokens {
+        let end=ISO8601DateFormatter().string(from:Date().addingTimeInterval(3600))
+        return SessionTokens(accessToken:UUID().uuidString,accessTokenExpiresAt:end,refreshToken:UUID().uuidString,refreshTokenExpiresAt:end,sessionId:session,userId:"actor",mustChangePassword:false)
+    }
+    private func remote(_ store:InMemoryAuthTokenStore,_ org:InMemoryOrganizationSelectionStore)->RemoteAdminCatalogAdoptionRepository {
+        .init(baseURL:URL(string:"https://nexo.example.invalid")!,tokenStore:store,organizationStore:org,protocolClasses:[AdoptionTestURLProtocol.self])
+    }
+    private let headers=["Content-Type":"application/json","Cache-Control":"no-store"]
+    func testNetworkUsesExactPathsKeyScopeAndNoCookies() async throws {
+        let store=InMemoryAuthTokenStore(tokens:tokens()),org=InMemoryOrganizationSelectionStore(selectedOrganizationId:"org"),item=try adoptionTestItem(),preview=adoptionTestPreview()
+        AdoptionTestURLProtocol.handler={ request in
+            XCTAssertEqual(request.httpMethod,"POST");XCTAssertEqual(request.value(forHTTPHeaderField:"X-Organization-Id"),"org")
+            XCTAssertEqual(request.cachePolicy,.reloadIgnoringLocalCacheData);XCTAssertFalse(request.httpShouldHandleCookies)
+            for name in ["X-Branch-Id","X-Activity-Id","X-Resource-Id","X-Field-Id","Cookie"] { XCTAssertNil(request.value(forHTTPHeaderField:name)) }
+            if request.url?.path.hasSuffix("adoption-previews")==true {
+                XCTAssertNil(request.value(forHTTPHeaderField:"Idempotency-Key"));return (200,try JSONEncoder().encode(preview),self.headers)
+            }
+            XCTAssertEqual(request.url?.path,"/api/v1/admin/catalog/control/templates/item_001/adoption-confirmations")
+            XCTAssertEqual(request.value(forHTTPHeaderField:"Idempotency-Key"),adoptionTestKey)
+            return (200,try JSONEncoder().encode(adoptionTestReceipt(preview,key:adoptionTestKey)),self.headers)
+        }
+        let client=remote(store,org);_ = try await client.preview(organizationId:"org",item:item,proposal:adoptionTestProposal())
+        _ = try await client.confirm(organizationId:"org",itemId:item.id,preview:preview,key:adoptionTestKey)
+    }
+    func testNetworkRejectsMalformedMissingNoStoreAndRedirects() async {
+        let store=InMemoryAuthTokenStore(tokens:tokens()),org=InMemoryOrganizationSelectionStore(selectedOrganizationId:"org"),preview=adoptionTestPreview()
+        for (status,headers) in [(200,self.headers),(200,["Content-Type":"application/json"]),(307,["Location":"https://other.example.invalid"]),(403,self.headers)] {
+            var count=0;AdoptionTestURLProtocol.handler={ _ in count+=1;return (status,Data("{}".utf8),headers) }
+            do { _ = try await remote(store,org).confirm(organizationId:"org",itemId:"item_001",preview:preview,key:adoptionTestKey);XCTFail("Unverified confirmation") } catch {}
+            XCTAssertEqual(count,1)
+        }
+    }
+    func testNetworkDiscardsResponseWhenSessionChanges() async {
+        let store=InMemoryAuthTokenStore(tokens:tokens()),org=InMemoryOrganizationSelectionStore(selectedOrganizationId:"org"),preview=adoptionTestPreview()
+        AdoptionTestURLProtocol.handler={ _ in try store.saveTokens(self.tokens(session:"replacement"));return (200,try JSONEncoder().encode(adoptionTestReceipt(preview,key:adoptionTestKey)),self.headers) }
+        do { _ = try await remote(store,org).confirm(organizationId:"org",itemId:"item_001",preview:preview,key:adoptionTestKey);XCTFail("Changed context") }
+        catch { if case AdminCatalogAdoptionError.contextChanged=error {} else { XCTFail("Wrong failure") } }
+    }
+}

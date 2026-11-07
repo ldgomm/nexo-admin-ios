@@ -429,7 +429,8 @@ struct AdminBusinessHomeView: View {
         if let repository = catalogControlRepository,
            let organization = sessionStore.activeOrganization?.id {
             AdminCatalogControlView(repository: repository, organizationId: organization,
-                canChangePrices: sessionStore.effectivePermissions.contains("catalog.price.manage"))
+                canChangePrices: sessionStore.effectivePermissions.contains("catalog.price.manage"),
+                canAdopt: sessionStore.effectivePermissions.contains("catalog.adopt"))
                 .id(organization + "|" + (sessionStore.currentUser?.id ?? "") + "|" + (sessionStore.currentSession?.id ?? "") + "|" +
                     sessionStore.effectivePermissions.sorted().joined(separator: ","))
         } else { Text("Selecciona un negocio para consultar su catálogo.") }
