@@ -767,3 +767,93 @@ struct AdminCatalogControlPage: Decodable, Equatable, Sendable {
     func context(organizationId: String) throws -> String
     func read(organizationId: String, item: String?, query: String, after: String?) async throws -> AdminCatalogControlPage
 }
+
+// E338 reviewed current-price commands
+import Foundation
+
+enum AdminCatalogPriceError: Error, LocalizedError {
+    case invalidProposal, invalidResponse, contextChanged, unavailable, rejected(Int)
+    var errorDescription: String? {
+        switch self {
+        case .invalidProposal: return "Escribe un precio válido y un motivo de al menos tres caracteres."
+        case .invalidResponse: return "No se pudo verificar la respuesta."
+        case .contextChanged: return "La sesión o el negocio cambió. Vuelve a consultar el producto."
+        case .unavailable: return "No se pudo conectar. Inténtalo otra vez."
+        case .rejected(let code):
+            switch code {
+            case 401: return "Tu sesión terminó. Inicia sesión otra vez."
+            case 403: return "Tu usuario no tiene permiso para cambiar este precio."
+            case 409: return "El producto o la vista previa cambió. Actualiza el catálogo y revisa de nuevo."
+            case 429: return "Hay demasiadas vistas previas pendientes. Espera unos minutos."
+            default: return "No se pudo preparar el cambio. Revisa los datos e inténtalo otra vez."
+            }
+        }
+    }
+    var knownRejection: Bool {
+        if case .rejected(let code)=self { return [400,401,403,409,413,415,429].contains(code) }
+        return false
+    }
+}
+enum AdminCatalogPriceWire {
+    static func uuid(_ s:String)->Bool { s.range(of:"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",options:.regularExpression) != nil }
+    static func hash(_ s:String)->Bool { s.range(of:"^[0-9a-f]{64}$",options:.regularExpression) != nil }
+    // String arithmetic preserves all 38 significant digits without binary floating point.
+    static func amount(_ s:String)->String? {
+        guard s.range(of:"^[0-9]{1,32}(\\.[0-9]{1,6})?$",options:.regularExpression) != nil else { return nil }
+        let parts=s.split(separator:".",omittingEmptySubsequences:false)
+        let whole=String(parts[0].drop(while: { $0=="0" }));let fraction=parts.count==2 ? String(parts[1]) : ""
+        return (whole.isEmpty ? "0" : whole)+"."+fraction+String(repeating:"0",count:6-fraction.count)
+    }
+    static func inputAmount(_ s:String)->String? { amount(s.trimmingCharacters(in:.whitespaces).replacingOccurrences(of:",",with:".")) }
+    static func reason(_ s:String)->Bool { (3...2048).contains(s.count) && s==s.trimmingCharacters(in:.whitespacesAndNewlines) && !s.unicodeScalars.contains(where:CharacterSet.controlCharacters.contains) }
+}
+struct AdminCatalogPriceProposal: Codable, Equatable, Sendable {
+    let expectedVersion:Int;let newAmount:String;let currency:String;let reason:String
+    func validate() throws {
+        guard expectedVersion>0,expectedVersion<Int.max,AdminCatalogPriceWire.amount(newAmount) != nil,
+              currency.range(of:"^[A-Z]{3}$",options:.regularExpression) != nil,AdminCatalogPriceWire.reason(reason) else { throw AdminCatalogPriceError.invalidProposal }
+    }
+}
+struct AdminCatalogPriceCandidate: Codable, Equatable, Sendable {
+    let itemId:String;let name:String;let expectedVersion:Int;let nextVersion:Int
+    let oldAmount:String;let newAmount:String;let currency:String;let reason:String;let effectiveMode:String
+    let sourceHash:String;let scopeHash:String
+    func validate() throws {
+        guard AdminCatalogControlWire.id(itemId),!name.isEmpty,name.count<=256,expectedVersion>0,expectedVersion<Int.max,nextVersion==expectedVersion+1,
+              let old=AdminCatalogPriceWire.amount(oldAmount),let new=AdminCatalogPriceWire.amount(newAmount),old != new,
+              old==oldAmount,new==newAmount,currency.range(of:"^[A-Z]{3}$",options:.regularExpression) != nil,
+              AdminCatalogPriceWire.reason(reason),effectiveMode=="ON_CONFIRMATION",AdminCatalogPriceWire.hash(sourceHash),AdminCatalogPriceWire.hash(scopeHash) else { throw AdminCatalogPriceError.invalidResponse }
+    }
+}
+struct AdminCatalogPricePreview: Codable, Equatable, Sendable {
+    let schemaVersion:Int;let organizationId:String;let previewId:String;let previewHash:String;let expiresAt:String
+    let candidate:AdminCatalogPriceCandidate;let priceApplied:Bool
+    func validate(organization:String,item:AdminCatalogControlItem,proposal:AdminCatalogPriceProposal,now:Date=Date()) throws {
+        try candidate.validate();try proposal.validate()
+        guard schemaVersion==1,organizationId==organization,!priceApplied,AdminCatalogPriceWire.uuid(previewId),AdminCatalogPriceWire.hash(previewHash),
+              let expiry=AdminCatalogControlWire.timestamp(expiresAt),expiry>now,expiry.timeIntervalSince(now)<=330,
+              candidate.itemId==item.id,candidate.expectedVersion==item.version,candidate.expectedVersion==proposal.expectedVersion,
+              candidate.oldAmount==AdminCatalogPriceWire.amount(item.priceAmount),candidate.newAmount==AdminCatalogPriceWire.amount(proposal.newAmount),
+              candidate.currency==item.currency,candidate.currency==proposal.currency,candidate.reason==proposal.reason else { throw AdminCatalogPriceError.invalidResponse }
+    }
+}
+struct AdminCatalogPriceReceipt: Codable, Equatable, Sendable {
+    let schemaVersion:Int;let organizationId:String;let itemId:String;let previewId:String;let previewHash:String;let requestKey:String
+    let commandId:String;let auditId:String;let priceHistoryId:String;let catalogRevision:String;let catalogRevisionId:String
+    let previousVersion:Int;let version:Int;let oldAmount:String;let newAmount:String;let currency:String;let reason:String
+    let effectiveMode:String;let effectiveAt:String;let priceApplied:Bool
+    func validate(organization:String,preview:AdminCatalogPricePreview,key:String) throws {
+        let c=preview.candidate;try c.validate()
+        guard schemaVersion==1,organizationId==organization,organizationId==preview.organizationId,priceApplied,
+              itemId==c.itemId,previewId==preview.previewId,previewHash==preview.previewHash,requestKey==key,
+              AdminCatalogPriceWire.uuid(key),AdminCatalogPriceWire.uuid(commandId),AdminCatalogPriceWire.uuid(auditId),AdminCatalogPriceWire.uuid(catalogRevisionId),
+              AdminCatalogControlWire.id(priceHistoryId),catalogRevision.range(of:"^price:[1-9][0-9]*:[0-9a-f]{32}$",options:.regularExpression) != nil,
+              previousVersion==c.expectedVersion,version==c.nextVersion,oldAmount==c.oldAmount,newAmount==c.newAmount,currency==c.currency,reason==c.reason,
+              effectiveMode=="ON_CONFIRMATION",AdminCatalogControlWire.timestamp(effectiveAt) != nil else { throw AdminCatalogPriceError.invalidResponse }
+    }
+}
+@MainActor protocol AdminCatalogPriceRepository {
+    func context(organizationId:String) throws -> String
+    func preview(organizationId:String,item:AdminCatalogControlItem,proposal:AdminCatalogPriceProposal) async throws -> AdminCatalogPricePreview
+    func confirm(organizationId:String,itemId:String,preview:AdminCatalogPricePreview,key:String) async throws -> AdminCatalogPriceReceipt
+}

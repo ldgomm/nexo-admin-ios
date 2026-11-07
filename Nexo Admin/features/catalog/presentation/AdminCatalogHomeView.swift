@@ -259,11 +259,14 @@ struct AdminCatalogControlView: View {
     let repository: any AdminCatalogControlRepository
     let organizationId: String
     let itemId: String?
+    let canChangePrices: Bool
+    @Environment(\.adminCatalogPriceRepository) private var priceRepository
+    @State private var priceItem: AdminCatalogControlItem?
     @StateObject private var model: AdminCatalogControlViewModel
     @State private var query=""
     @Environment(\.scenePhase) private var scenePhase
-    init(repository: any AdminCatalogControlRepository,organizationId: String,itemId: String?=nil) {
-        self.repository=repository;self.organizationId=organizationId;self.itemId=itemId
+    init(repository: any AdminCatalogControlRepository,organizationId: String,itemId: String?=nil,canChangePrices: Bool=false) {
+        self.repository=repository;self.organizationId=organizationId;self.itemId=itemId;self.canChangePrices=canChangePrices
         _model=StateObject(wrappedValue:AdminCatalogControlViewModel(repository:repository))
     }
     var body: some View {
@@ -273,7 +276,7 @@ struct AdminCatalogControlView: View {
                     TextField("Buscar por nombre o código",text:$query).submitLabel(.search).onSubmit { reload() }
                     Button("Buscar") { reload() }.disabled(model.isLoading)
                 }
-                Text("Consulta de productos del negocio. Esta pantalla no modifica precios ni existencias.").font(.footnote).foregroundStyle(.secondary)
+                Text("Consulta los productos y sus precios registrados.").font(.footnote).foregroundStyle(.secondary)
                 if model.isLoading { ProgressView("Consultando catálogo…") }
                 if let message=model.message {
                     Text(message).foregroundStyle(.red)
@@ -293,6 +296,10 @@ struct AdminCatalogControlView: View {
                 } else {
                     Section(item.name) {
                         LabeledContent("Precio registrado",value:item.priceText)
+                        if canChangePrices,priceRepository != nil,item.effectiveNow,
+                           ["DRAFT","ACTIVE","PAUSED","OUT_OF_STOCK"].contains(item.status) {
+                            Button("Cambiar precio") { priceItem=item }
+                        }
                         LabeledContent("Estado",value:item.statusTitle)
                         LabeledContent("Origen",value:item.sourceTitle)
                         if let sku=item.sku { LabeledContent("Código",value:sku) }
@@ -326,7 +333,12 @@ struct AdminCatalogControlView: View {
         }
         .navigationDestination(for:AdminCatalogControlRoute.self) { route in
             switch route {
-            case .item(let id): AdminCatalogControlView(repository:repository,organizationId:organizationId,itemId:id)
+            case .item(let id): AdminCatalogControlView(repository:repository,organizationId:organizationId,itemId:id,canChangePrices:canChangePrices)
+            }
+        }
+        .sheet(item:$priceItem,onDismiss: { reload() }) { item in
+            if let repository=priceRepository {
+                AdminCatalogPriceView(repository:repository,organizationId:organizationId,item:item)
             }
         }
         .navigationTitle(itemId==nil ? "Catálogo del negocio" : "Detalle del producto")
@@ -337,4 +349,163 @@ struct AdminCatalogControlView: View {
         .onDisappear { model.invalidate() }
     }
     private func reload() { Task { await model.load(organization:organizationId,item:itemId,query:query) } }
+}
+
+import SwiftUI
+import Combine
+
+private struct AdminCatalogPriceRepositoryKey:EnvironmentKey { static let defaultValue:(any AdminCatalogPriceRepository)?=nil }
+extension EnvironmentValues {
+    var adminCatalogPriceRepository:(any AdminCatalogPriceRepository)? {
+        get { self[AdminCatalogPriceRepositoryKey.self] }
+        set { self[AdminCatalogPriceRepositoryKey.self]=newValue }
+    }
+}
+@MainActor final class AdminCatalogPriceAttempts {
+    struct Attempt { let preview:AdminCatalogPricePreview;let key:String }
+    static let shared=AdminCatalogPriceAttempts()
+    var values:[String:Attempt]=[:]
+}
+@MainActor final class AdminCatalogPriceViewModel:ObservableObject {
+    enum Phase:Equatable { case editing,preparing,review,confirming,uncertain,receipt,blocked }
+    @Published private(set) var phase:Phase = .editing
+    @Published private(set) var preview:AdminCatalogPricePreview?
+    @Published private(set) var receipt:AdminCatalogPriceReceipt?
+    @Published private(set) var message:String?
+    private(set) var key:String?
+    private let repository:any AdminCatalogPriceRepository
+    private let attempts:AdminCatalogPriceAttempts
+    private var frozen:String?
+    private var generation=0
+    init(repository:any AdminCatalogPriceRepository,attempts:AdminCatalogPriceAttempts? = nil) { self.repository=repository;self.attempts=attempts ?? .shared }
+    var busy:Bool { phase == .preparing || phase == .confirming }
+    private func storageKey(_ context:String,_ item:String)->String { context+"|"+item }
+    func restore(organization:String,item:AdminCatalogControlItem) {
+        guard phase == .editing else { return }
+        do {
+            let context=try repository.context(organizationId:organization)
+            if let pending=attempts.values[storageKey(context,item.id)] {
+                frozen=context;preview=pending.preview;key=pending.key;phase = .uncertain;message="Hay una confirmación sin verificar. Comprueba su resultado antes de preparar otro cambio."
+            }
+        } catch { block(error) }
+    }
+    func prepare(organization:String,item:AdminCatalogControlItem,amount:String,reason:String) async {
+        guard phase == .editing else { return }
+        restore(organization:organization,item:item);guard phase == .editing else { return }
+        generation+=1;let request=generation;phase = .preparing;message=nil
+        do {
+            guard let money=AdminCatalogPriceWire.inputAmount(amount),money != AdminCatalogPriceWire.amount(item.priceAmount) else { throw AdminCatalogPriceError.invalidProposal }
+            let proposal=AdminCatalogPriceProposal(expectedVersion:item.version,newAmount:money,currency:item.currency,reason:reason.trimmingCharacters(in:.whitespacesAndNewlines))
+            try proposal.validate();let context=try repository.context(organizationId:organization)
+            let value=try await repository.preview(organizationId:organization,item:item,proposal:proposal)
+            guard request==generation else { return }
+            guard try repository.context(organizationId:organization)==context,!Task.isCancelled else { throw AdminCatalogPriceError.contextChanged }
+            try value.validate(organization:organization,item:item,proposal:proposal)
+            frozen=context;preview=value;key=UUID().uuidString.lowercased();phase = .review
+        } catch {
+            guard request==generation else { return }
+            preview=nil;key=nil;frozen=nil
+            if case AdminCatalogPriceError.contextChanged=error { block(error) }
+            else { phase = .editing;message=(error as? LocalizedError)?.errorDescription ?? AdminCatalogPriceError.unavailable.errorDescription }
+        }
+    }
+    func edit() { guard phase == .review else { return };generation+=1;preview=nil;key=nil;frozen=nil;message=nil;phase = .editing }
+    func confirm(organization:String,item:AdminCatalogControlItem) async {
+        guard phase == .review || phase == .uncertain,let preview,let key,let frozen else { return }
+        let retry=phase == .uncertain
+        if !retry && (AdminCatalogControlWire.timestamp(preview.expiresAt).map { $0<=Date() } ?? true) {
+            edit();message="La vista previa venció. Prepara una nueva revisión.";return
+        }
+        generation+=1;let request=generation;phase = .confirming;message=nil
+        do {
+            guard try repository.context(organizationId:organization)==frozen else { throw AdminCatalogPriceError.contextChanged }
+            attempts.values[storageKey(frozen,item.id)] = .init(preview:preview,key:key)
+            let value=try await repository.confirm(organizationId:organization,itemId:item.id,preview:preview,key:key)
+            guard request==generation else { return }
+            guard try repository.context(organizationId:organization)==frozen,!Task.isCancelled else { throw AdminCatalogPriceError.contextChanged }
+            try value.validate(organization:organization,preview:preview,key:key)
+            attempts.values.removeValue(forKey:storageKey(frozen,item.id));receipt=value;phase = .receipt
+        } catch {
+            guard request==generation else { return }
+            if case AdminCatalogPriceError.contextChanged=error {
+                attempts.values.removeValue(forKey:storageKey(frozen,item.id));block(error)
+            } else if let known=error as? AdminCatalogPriceError,known.knownRejection {
+                attempts.values.removeValue(forKey:storageKey(frozen,item.id));block(known)
+            } else {
+                phase = .uncertain;message="No se pudo verificar la confirmación. Comprueba el resultado con el mismo intento."
+            }
+        }
+    }
+    func checkContext(organization:String,item:AdminCatalogControlItem) {
+        guard let frozen else { return }
+        do { guard try repository.context(organizationId:organization)==frozen else { throw AdminCatalogPriceError.contextChanged } }
+        catch { attempts.values.removeValue(forKey:storageKey(frozen,item.id));block(error) }
+    }
+    private func block(_ error:Error) {
+        generation+=1;preview=nil;receipt=nil;key=nil;frozen=nil;phase = .blocked
+        message=(error as? LocalizedError)?.errorDescription ?? AdminCatalogPriceError.contextChanged.errorDescription
+    }
+}
+struct AdminCatalogPriceView:View {
+    let organizationId:String;let item:AdminCatalogControlItem
+    @StateObject private var model:AdminCatalogPriceViewModel
+    @State private var amount="";@State private var reason=""
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    init(repository:any AdminCatalogPriceRepository,organizationId:String,item:AdminCatalogControlItem) {
+        self.organizationId=organizationId;self.item=item
+        _model=StateObject(wrappedValue:AdminCatalogPriceViewModel(repository:repository))
+    }
+    var body:some View {
+        NavigationStack {
+            Form {
+                Section(item.name) {
+                    LabeledContent("Precio consultado",value:item.priceText)
+                    Text("El nuevo precio se aplicará desde la confirmación.").font(.footnote).foregroundStyle(.secondary)
+                }
+                if model.phase == .editing || model.phase == .preparing {
+                    Section("Nuevo precio") {
+                        TextField("Importe en "+item.currency,text:$amount).keyboardType(.decimalPad)
+                        TextField("Motivo del cambio",text:$reason,axis:.vertical).lineLimit(2...5)
+                        Button("Preparar vista previa") { Task { await model.prepare(organization:organizationId,item:item,amount:amount,reason:reason) } }
+                    }.disabled(model.busy)
+                }
+                if let preview=model.preview,model.phase != .receipt {
+                    Section("Revisar cambio") {
+                        LabeledContent("Precio anterior",value:preview.candidate.currency+" "+preview.candidate.oldAmount)
+                        LabeledContent("Precio nuevo",value:preview.candidate.currency+" "+preview.candidate.newAmount)
+                        Text(preview.candidate.reason)
+                        LabeledContent("Versión revisada",value:String(preview.candidate.expectedVersion))
+                        if model.phase == .review {
+                            Button("Confirmar nuevo precio") { confirm() }
+                            Button("Editar propuesta") { model.edit() }
+                        } else if model.phase == .uncertain {
+                            Button("Comprobar confirmación") { confirm() }
+                        }
+                    }.disabled(model.busy)
+                }
+                if let receipt=model.receipt {
+                    Section("Precio confirmado") {
+                        LabeledContent("Precio aplicado",value:receipt.currency+" "+receipt.newAmount)
+                        Text("El cambio quedó registrado en el historial de precios.")
+                        LabeledContent("Versión",value:String(receipt.version))
+                        Button("Volver al producto") { dismiss() }
+                    }
+                }
+                if model.busy { ProgressView(model.phase == .preparing ? "Preparando revisión…" : "Confirmando precio…") }
+                if let message=model.message { Text(message).foregroundStyle(.orange) }
+                if model.phase == .blocked { Button("Volver y actualizar producto") { dismiss() } }
+            }
+            .navigationTitle("Cambiar precio").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if !model.busy && model.phase != .uncertain {
+                    ToolbarItem(placement:.cancellationAction) { Button("Cerrar") { dismiss() } }
+                }
+            }
+        }
+        .interactiveDismissDisabled(model.busy || model.phase == .uncertain)
+        .task { model.restore(organization:organizationId,item:item) }
+        .onChange(of:scenePhase) { _,phase in if phase == .active { model.checkContext(organization:organizationId,item:item) } }
+    }
+    private func confirm() { Task { await model.confirm(organization:organizationId,item:item) } }
 }
