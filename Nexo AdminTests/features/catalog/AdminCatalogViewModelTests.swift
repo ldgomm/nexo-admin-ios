@@ -689,3 +689,200 @@ private final class AdoptionTestURLProtocol:URLProtocol,@unchecked Sendable {
         catch { if case AdminCatalogAdoptionError.contextChanged=error {} else { XCTFail("Wrong failure") } }
     }
 }
+
+import Foundation
+import XCTest
+@testable import Nexo_Admin
+
+private let publicationTestKey="00000000-0000-4000-8000-000000000001"
+private func publicationTestTime(_ seconds:TimeInterval=240)->String {
+    let f=ISO8601DateFormatter();f.formatOptions=[.withInternetDateTime,.withFractionalSeconds]
+    return f.string(from:Date().addingTimeInterval(seconds)).replacingOccurrences(of:"Z",with:"000Z")
+}
+private func publicationTestItem() throws -> AdminCatalogControlItem {
+    var object=try XCTUnwrap(JSONSerialization.jsonObject(with:catalogSample()) as? [String:Any])
+    var rows=try XCTUnwrap(object["items"] as? [[String:Any]])
+    rows[0]["priceAmount"]="7.250000";rows[0]["status"]="DRAFT";rows[0]["sourceType"]="ADOPTED";rows[0]["visibility"]="PRIVATE"
+    rows[0]["templateReference"]=publicationTestKey;rows[0]["branchId"]="branch";rows[0]["branchName"]="Sucursal";rows[0]["activityId"]="activity";rows[0]["effectiveNow"]=true
+    rows[0]["localName"]="Producto 1";object["items"]=rows
+    return try JSONDecoder().decode(AdminCatalogControlPage.self,from:JSONSerialization.data(withJSONObject:object)).items[0]
+}
+private func publicationTestProposal()->AdminCatalogPublicationProposal { .init(expectedVersion:1,reason:"Reviewed publication") }
+private func publicationTestPreview(expiry:String?=nil)->AdminCatalogPublicationPreview {
+    .init(schemaVersion:1,organizationId:"org",previewId:publicationTestKey,previewHash:String(repeating:"a",count:64),expiresAt:expiry ?? publicationTestTime(),
+          candidate:.init(itemId:"item_001",name:"Producto 1",expectedVersion:1,nextVersion:2,templateId:"template",templateVersion:1,unitName:"Unidad",branchId:"branch",branchName:"Sucursal",activityId:"activity",taxProfileId:"profile",taxProfileName:"Perfil",amount:"7.250000",currency:"USD",reason:"Reviewed publication",previousStatus:"DRAFT",status:"ACTIVE",visibility:"PRIVATE",effectiveMode:"ON_CONFIRMATION",sourceHash:String(repeating:"b",count:64),scopeHash:String(repeating:"c",count:64)),published:false)
+}
+private func publicationTestReceipt(_ preview:AdminCatalogPublicationPreview,key:String)->AdminCatalogPublicationReceipt {
+    .init(schemaVersion:1,organizationId:"org",itemId:preview.candidate.itemId,previewId:preview.previewId,previewHash:preview.previewHash,requestKey:key,
+          commandId:publicationTestKey,auditId:publicationTestKey,catalogRevision:"publication:1:"+String(repeating:"a",count:32),catalogRevisionId:publicationTestKey,
+          previousVersion:1,version:2,candidate:preview.candidate,effectiveAt:publicationTestTime(-1),published:true)
+}
+@MainActor private final class PublicationTestRepository:AdminCatalogPublicationRepository {
+    var current="org|actor|session";var keys:[String]=[];var previewCalls=0
+    var failure:AdminCatalogPublicationError?;var delayed=false;var pending:CheckedContinuation<AdminCatalogPublicationPreview,Error>?
+    var value=publicationTestPreview()
+    func context(organizationId:String) throws -> String { current }
+    func preview(organizationId:String,item:AdminCatalogControlItem,proposal:AdminCatalogPublicationProposal) async throws -> AdminCatalogPublicationPreview {
+        previewCalls+=1
+        if delayed { return try await withCheckedThrowingContinuation { pending=$0 } }
+        if let failure { throw failure };return value
+    }
+    func confirm(organizationId:String,itemId:String,preview:AdminCatalogPublicationPreview,key:String) async throws -> AdminCatalogPublicationReceipt {
+        keys.append(key);if let failure { throw failure };return publicationTestReceipt(preview,key:key)
+    }
+}
+private final class PublicationTestURLProtocol:URLProtocol,@unchecked Sendable {
+    @MainActor static var handler:((URLRequest)throws->(Int,Data,[String:String]))?
+    override class func canInit(with request:URLRequest)->Bool { true }
+    override class func canonicalRequest(for request:URLRequest)->URLRequest { request }
+    override func startLoading() {
+        Task { @MainActor in
+            do {
+                let (status,body,headers)=try XCTUnwrap(Self.handler)(request)
+                let response=try XCTUnwrap(HTTPURLResponse(url:XCTUnwrap(request.url),statusCode:status,httpVersion:"HTTP/1.1",headerFields:headers))
+                client?.urlProtocol(self,didReceive:response,cacheStoragePolicy:.notAllowed);client?.urlProtocol(self,didLoad:body);client?.urlProtocolDidFinishLoading(self)
+            } catch { client?.urlProtocol(self,didFailWithError:error) }
+        }
+    }
+    override func stopLoading() {}
+}
+@MainActor final class AdminCatalogPublicationTests:XCTestCase {
+    private func altered<T:Codable>(_ object:T,_ key:String,_ value:Any)throws->T {
+        var data=try XCTUnwrap(JSONSerialization.jsonObject(with:JSONEncoder().encode(object)) as? [String:Any]);data[key]=value
+        return try JSONDecoder().decode(T.self,from:JSONSerialization.data(withJSONObject:data))
+    }
+    func testReasonAndVersionValidationRejectsInvalidProposal() {
+        for reason in ["","ab","a\nb",String(repeating:"a",count:2049)] {
+            XCTAssertThrowsError(try AdminCatalogPublicationProposal(expectedVersion:1,reason:reason).validate())
+        }
+        XCTAssertThrowsError(try AdminCatalogPublicationProposal(expectedVersion:Int.max,reason:"test").validate())
+    }
+    func testPreviewIsBoundToOrganizationVersionAndAmounts() throws {
+        let preview=publicationTestPreview();let item=try publicationTestItem();let proposal=publicationTestProposal()
+        try preview.validate(organization:"org",item:item,proposal:proposal)
+        XCTAssertThrowsError(try preview.validate(organization:"other",item:item,proposal:proposal))
+        XCTAssertThrowsError(try preview.validate(organization:"org",item:item,proposal:.init(expectedVersion:2,reason:"Reviewed publication")))
+        XCTAssertThrowsError(try preview.validate(organization:"org",item:item,proposal:.init(expectedVersion:1,reason:"Different reason")))
+    }
+    func testPreviewRejectsAppliedUnknownSchemaAndInvalidExpiry() throws {
+        let item=try publicationTestItem(),proposal=publicationTestProposal()
+        for (key,value) in [("schemaVersion",2 as Any),("published",true),("previewHash","bad"),("expiresAt",publicationTestTime(-60)),("expiresAt",publicationTestTime(900))] {
+            XCTAssertThrowsError(try altered(publicationTestPreview(),key,value).validate(organization:"org",item:item,proposal:proposal))
+        }
+    }
+    func testReceiptMustMatchKeyPreviewPublicationVersionAndCanonicalReferences() throws {
+        let preview=publicationTestPreview();let receipt=publicationTestReceipt(preview,key:publicationTestKey)
+        try receipt.validate(organization:"org",preview:preview,key:publicationTestKey)
+        for (key,value) in [("requestKey",UUID().uuidString.lowercased() as Any),("version",3),("published",false),("auditId","bad"),("catalogRevision","bad")] {
+            XCTAssertThrowsError(try altered(receipt,key,value).validate(organization:"org",preview:preview,key:publicationTestKey))
+        }
+    }
+    func testSuccessfulReviewAndConfirmationShowsVerifiedReceipt() async throws {
+        let r=PublicationTestRepository()
+        let model=AdminCatalogPublicationViewModel(repository:r,attempts:AdminCatalogPublicationAttempts()),item=try publicationTestItem()
+        await model.prepare(organization:"org",item:item,reason:"Reviewed publication")
+        XCTAssertEqual(model.phase,.review);XCTAssertNotNil(model.preview);XCTAssertNil(model.receipt)
+        await model.confirm(organization:"org",item:item);XCTAssertEqual(model.phase,.receipt);XCTAssertNotNil(model.receipt);XCTAssertEqual(r.keys.count,1)
+    }
+    func testLostResponseRetriesSameKeyWithoutRepreparing() async throws {
+        let r=PublicationTestRepository(),item=try publicationTestItem();let model=AdminCatalogPublicationViewModel(repository:r,attempts:AdminCatalogPublicationAttempts())
+        await model.prepare(organization:"org",item:item,reason:"Reviewed publication")
+        r.failure = .unavailable;await model.confirm(organization:"org",item:item)
+        XCTAssertEqual(model.phase,.uncertain);XCTAssertNil(model.receipt)
+        await model.prepare(organization:"org",item:item,reason:"different");model.edit()
+        XCTAssertEqual(r.previewCalls,1);XCTAssertEqual(model.phase,.uncertain)
+        r.failure=nil;await model.confirm(organization:"org",item:item)
+        XCTAssertEqual(model.phase,.receipt);XCTAssertEqual(r.keys.count,2);XCTAssertEqual(r.keys.first,r.keys.last)
+    }
+    func testPendingAttemptSurvivesViewRecreationWithinSession() async throws {
+        let r=PublicationTestRepository(),item=try publicationTestItem(),attempts=AdminCatalogPublicationAttempts()
+        let first=AdminCatalogPublicationViewModel(repository:r,attempts:attempts)
+        await first.prepare(organization:"org",item:item,reason:"Reviewed publication")
+        r.failure = .unavailable;await first.confirm(organization:"org",item:item)
+        let second=AdminCatalogPublicationViewModel(repository:r,attempts:attempts);second.restore(organization:"org",item:item)
+        XCTAssertEqual(second.phase,.uncertain);XCTAssertEqual(first.key,second.key)
+        r.failure=nil;await second.confirm(organization:"org",item:item);XCTAssertEqual(second.phase,.receipt);XCTAssertTrue(attempts.values.isEmpty)
+    }
+    func testKnownConflictClearsProposalAndRequiresRefresh() async throws {
+        let r=PublicationTestRepository(),item=try publicationTestItem();let model=AdminCatalogPublicationViewModel(repository:r,attempts:AdminCatalogPublicationAttempts())
+        await model.prepare(organization:"org",item:item,reason:"Reviewed publication")
+        r.failure = .rejected(409);await model.confirm(organization:"org",item:item)
+        XCTAssertEqual(model.phase,.blocked);XCTAssertNil(model.preview);XCTAssertNil(model.key);XCTAssertNil(model.receipt)
+    }
+    func testUnverifiedServerResponseKeepsSameAttempt() async throws {
+        let r=PublicationTestRepository(),item=try publicationTestItem();let model=AdminCatalogPublicationViewModel(repository:r,attempts:AdminCatalogPublicationAttempts())
+        await model.prepare(organization:"org",item:item,reason:"Reviewed publication");let key=model.key
+        r.failure = .invalidResponse;await model.confirm(organization:"org",item:item)
+        XCTAssertEqual(model.phase,.uncertain);XCTAssertEqual(model.key,key);XCTAssertNil(model.receipt)
+    }
+    func testChangedSessionBeforeConfirmationPreventsDispatch() async throws {
+        let r=PublicationTestRepository(),item=try publicationTestItem();let model=AdminCatalogPublicationViewModel(repository:r,attempts:AdminCatalogPublicationAttempts())
+        await model.prepare(organization:"org",item:item,reason:"Reviewed publication")
+        r.current="org|actor|replacement";await model.confirm(organization:"org",item:item)
+        XCTAssertEqual(model.phase,.blocked);XCTAssertTrue(r.keys.isEmpty);XCTAssertNil(model.preview)
+    }
+    func testLatePreviewCannotSurviveChangedContext() async throws {
+        let r=PublicationTestRepository(),item=try publicationTestItem();r.delayed=true
+        let model=AdminCatalogPublicationViewModel(repository:r,attempts:AdminCatalogPublicationAttempts())
+        let task=Task { await model.prepare(organization:"org",item:item,reason:"Reviewed publication") }
+        for _ in 0..<1000 where r.pending==nil { await Task.yield() }
+        XCTAssertNotNil(r.pending);r.current="other|actor|session"
+        if let pending=r.pending { pending.resume(returning:r.value);r.pending=nil } else { r.delayed=false;task.cancel() }
+        await task.value;XCTAssertEqual(model.phase,.blocked);XCTAssertNil(model.preview)
+    }
+    func testInvalidReasonNeverDispatchesPreview() async throws {
+        let r=PublicationTestRepository(),item=try publicationTestItem();let model=AdminCatalogPublicationViewModel(repository:r,attempts:AdminCatalogPublicationAttempts())
+        for reason in ["","ab","a\nb"] { await model.prepare(organization:"org",item:item,reason:reason) }
+        XCTAssertEqual(r.previewCalls,0);XCTAssertEqual(model.phase,.editing)
+    }
+    func testPublicOrDraftTargetAndWrongPriceRejected() throws {
+        let c=publicationTestPreview().candidate
+        for (field,value) in [("visibility","PUBLIC"),("status","DRAFT"),("previousStatus","ACTIVE"),("amount","7.25")] {
+            XCTAssertThrowsError(try altered(c,field,value).validate())
+        }
+        let item=try publicationTestItem(),proposal=publicationTestProposal()
+        let wrong=try altered(c,"amount","9.000000")
+        var object=try XCTUnwrap(JSONSerialization.jsonObject(with:JSONEncoder().encode(publicationTestPreview())) as? [String:Any])
+        object["candidate"]=try JSONSerialization.jsonObject(with:JSONEncoder().encode(wrong))
+        let preview=try JSONDecoder().decode(AdminCatalogPublicationPreview.self,from:JSONSerialization.data(withJSONObject:object))
+        XCTAssertThrowsError(try preview.validate(organization:"org",item:item,proposal:proposal))
+    }
+    private func tokens(session:String="session")->SessionTokens {
+        let end=ISO8601DateFormatter().string(from:Date().addingTimeInterval(3600))
+        return SessionTokens(accessToken:UUID().uuidString,accessTokenExpiresAt:end,refreshToken:UUID().uuidString,refreshTokenExpiresAt:end,sessionId:session,userId:"actor",mustChangePassword:false)
+    }
+    private func remote(_ store:InMemoryAuthTokenStore,_ org:InMemoryOrganizationSelectionStore)->RemoteAdminCatalogPublicationRepository {
+        .init(baseURL:URL(string:"https://nexo.example.invalid")!,tokenStore:store,organizationStore:org,protocolClasses:[PublicationTestURLProtocol.self])
+    }
+    private let headers=["Content-Type":"application/json","Cache-Control":"no-store"]
+    func testNetworkUsesExactPathsKeyScopeAndNoCookies() async throws {
+        let store=InMemoryAuthTokenStore(tokens:tokens()),org=InMemoryOrganizationSelectionStore(selectedOrganizationId:"org"),item=try publicationTestItem(),preview=publicationTestPreview()
+        PublicationTestURLProtocol.handler={ request in
+            XCTAssertEqual(request.httpMethod,"POST");XCTAssertEqual(request.value(forHTTPHeaderField:"X-Organization-Id"),"org")
+            XCTAssertEqual(request.cachePolicy,.reloadIgnoringLocalCacheData);XCTAssertFalse(request.httpShouldHandleCookies)
+            for name in ["X-Branch-Id","X-Activity-Id","X-Resource-Id","X-Field-Id","Cookie"] { XCTAssertNil(request.value(forHTTPHeaderField:name)) }
+            if request.url?.path.hasSuffix("publication-previews")==true {
+                XCTAssertNil(request.value(forHTTPHeaderField:"Idempotency-Key"));return (200,try JSONEncoder().encode(preview),self.headers)
+            }
+            XCTAssertEqual(request.url?.path,"/api/v1/admin/catalog/control/items/item_001/publication-confirmations")
+            XCTAssertEqual(request.value(forHTTPHeaderField:"Idempotency-Key"),publicationTestKey)
+            return (200,try JSONEncoder().encode(publicationTestReceipt(preview,key:publicationTestKey)),self.headers)
+        }
+        let client=remote(store,org);_ = try await client.preview(organizationId:"org",item:item,proposal:publicationTestProposal())
+        _ = try await client.confirm(organizationId:"org",itemId:item.id,preview:preview,key:publicationTestKey)
+    }
+    func testNetworkRejectsMalformedMissingNoStoreAndRedirects() async {
+        let store=InMemoryAuthTokenStore(tokens:tokens()),org=InMemoryOrganizationSelectionStore(selectedOrganizationId:"org"),preview=publicationTestPreview()
+        for (status,headers) in [(200,self.headers),(200,["Content-Type":"application/json"]),(307,["Location":"https://other.example.invalid"]),(403,self.headers)] {
+            var count=0;PublicationTestURLProtocol.handler={ _ in count+=1;return (status,Data("{}".utf8),headers) }
+            do { _ = try await remote(store,org).confirm(organizationId:"org",itemId:"item_001",preview:preview,key:publicationTestKey);XCTFail("Unverified confirmation") } catch {}
+            XCTAssertEqual(count,1)
+        }
+    }
+    func testNetworkDiscardsResponseWhenSessionChanges() async {
+        let store=InMemoryAuthTokenStore(tokens:tokens()),org=InMemoryOrganizationSelectionStore(selectedOrganizationId:"org"),preview=publicationTestPreview()
+        PublicationTestURLProtocol.handler={ _ in try store.saveTokens(self.tokens(session:"replacement"));return (200,try JSONEncoder().encode(publicationTestReceipt(preview,key:publicationTestKey)),self.headers) }
+        do { _ = try await remote(store,org).confirm(organizationId:"org",itemId:"item_001",preview:preview,key:publicationTestKey);XCTFail("Changed context") }
+        catch { if case AdminCatalogPublicationError.contextChanged=error {} else { XCTFail("Wrong failure") } }
+    }
+}

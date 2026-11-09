@@ -305,3 +305,66 @@ import Foundation
         return data
     }
 }
+
+// E340 reviewed operational publication
+import Foundation
+
+@MainActor final class RemoteAdminCatalogPublicationRepository: AdminCatalogPublicationRepository {
+    private let baseURL: URL
+    private let tokenStore: AuthTokenStorage
+    private let organizationStore: OrganizationSelectionStoring
+    private let session: URLSession
+    init(baseURL: URL,tokenStore: AuthTokenStorage,organizationStore: OrganizationSelectionStoring,protocolClasses: [AnyClass]?=nil) {
+        self.baseURL=baseURL; self.tokenStore=tokenStore; self.organizationStore=organizationStore
+        let config=URLSessionConfiguration.ephemeral
+        config.urlCache=nil; config.httpCookieStorage=nil; config.urlCredentialStorage=nil
+        config.httpShouldSetCookies=false; config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest=20; config.timeoutIntervalForResource=30
+        if let protocolClasses { config.protocolClasses=protocolClasses }
+        session=URLSession(configuration:config)
+    }
+    deinit { session.invalidateAndCancel() }
+    func context(organizationId: String) throws -> String {
+        guard let tokens=try tokenStore.readTokens() else { throw AdminCatalogPublicationError.contextChanged }
+        let user: String?=tokens.userId; let sessionId: String?=tokens.sessionId
+        guard let user, let sessionId else { throw AdminCatalogPublicationError.contextChanged }
+        do { try APICommandContext(organizationId:organizationId,userId:user,sessionId:sessionId).validate(tokens:tokens,organizationId:organizationStore.selectedOrganizationId) }
+        catch { throw AdminCatalogPublicationError.contextChanged }
+        return organizationId+"|"+user+"|"+sessionId
+    }
+    func preview(organizationId:String,item:AdminCatalogControlItem,proposal:AdminCatalogPublicationProposal) async throws -> AdminCatalogPublicationPreview {
+        try proposal.validate()
+        let data=try await send(organization:organizationId,item:item.id,suffix:"publication-previews",body:JSONEncoder().encode(proposal),key:nil)
+        guard let value=try? JSONDecoder().decode(AdminCatalogPublicationPreview.self,from:data) else { throw AdminCatalogPublicationError.invalidResponse }
+        try value.validate(organization:organizationId,item:item,proposal:proposal);return value
+    }
+    func confirm(organizationId:String,itemId:String,preview:AdminCatalogPublicationPreview,key:String) async throws -> AdminCatalogPublicationReceipt {
+        guard AdminCatalogPriceWire.uuid(key),preview.organizationId==organizationId,preview.candidate.itemId==itemId else { throw AdminCatalogPublicationError.invalidProposal }
+        let body=try JSONSerialization.data(withJSONObject:["previewId":preview.previewId,"previewHash":preview.previewHash])
+        let data=try await send(organization:organizationId,item:itemId,suffix:"publication-confirmations",body:body,key:key)
+        guard let value=try? JSONDecoder().decode(AdminCatalogPublicationReceipt.self,from:data) else { throw AdminCatalogPublicationError.invalidResponse }
+        try value.validate(organization:organizationId,preview:preview,key:key);return value
+    }
+    private func send(organization:String,item:String,suffix:String,body:Data,key:String?) async throws -> Data {
+        let frozen=try context(organizationId:organization)
+        guard let parts=URLComponents(url:baseURL,resolvingAgainstBaseURL:false),parts.user==nil,parts.password==nil,parts.query==nil,parts.fragment==nil,
+              parts.scheme=="https" || (parts.scheme=="http" && ["localhost","127.0.0.1","::1","[::1]"].contains(parts.host ?? "")),
+              AdminCatalogControlWire.id(item),let tokens=try tokenStore.readTokens() else { throw AdminCatalogPublicationError.contextChanged }
+        let url=baseURL.appendingNexoPath("/api/v1/admin/catalog/control/items/"+item+"/"+suffix)
+        var request=URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:20)
+        request.httpMethod="POST";request.httpBody=body;request.httpShouldHandleCookies=false
+        request.setValue("Bearer "+tokens.accessToken,forHTTPHeaderField:"Authorization")
+        request.setValue(organization,forHTTPHeaderField:"X-Organization-Id")
+        request.setValue("application/json",forHTTPHeaderField:"Accept");request.setValue("application/json",forHTTPHeaderField:"Content-Type")
+        request.setValue("no-store",forHTTPHeaderField:"Cache-Control")
+        if let key { request.setValue(key,forHTTPHeaderField:"Idempotency-Key") }
+        let data:Data;let response:URLResponse
+        do { (data,response)=try await session.data(for:request,delegate:APICommandRedirectPolicy()) }
+        catch { guard try context(organizationId:organization)==frozen else { throw AdminCatalogPublicationError.contextChanged };throw AdminCatalogPublicationError.unavailable }
+        guard try context(organizationId:organization)==frozen,!Task.isCancelled else { throw AdminCatalogPublicationError.contextChanged }
+        guard let http=response as? HTTPURLResponse else { throw AdminCatalogPublicationError.invalidResponse }
+        guard http.statusCode==200 else { throw AdminCatalogPublicationError.rejected(http.statusCode) }
+        guard data.count<=65536,http.mimeType=="application/json",http.value(forHTTPHeaderField:"Cache-Control")?.lowercased().contains("no-store")==true else { throw AdminCatalogPublicationError.invalidResponse }
+        return data
+    }
+}
