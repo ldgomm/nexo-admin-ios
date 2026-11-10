@@ -86,6 +86,7 @@ struct RootView: View {
         .environment(\.adminCatalogPriceRepository, container.adminCatalogPriceRepository)
         .environment(\.adminCatalogAdoptionRepository, container.adminCatalogAdoptionRepository)
         .environment(\.adminCatalogPublicationRepository, container.adminCatalogPublicationRepository)
+        .environment(\.adminCatalogArchiveRepository, container.adminCatalogArchiveRepository)
         .environment(\.adminCatalogControlRepository, container.adminCatalogControlRepository)
         .environment(\.adminFoundationControlRepository, container.adminFoundationControlRepository)
         .environment(\.adminFoundationConfigurationRepository, container.adminFoundationConfigurationRepository)

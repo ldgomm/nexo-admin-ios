@@ -1032,3 +1032,88 @@ struct AdminCatalogPublicationReceipt:Codable,Equatable,Sendable {
     func preview(organizationId:String,item:AdminCatalogControlItem,proposal:AdminCatalogPublicationProposal) async throws -> AdminCatalogPublicationPreview
     func confirm(organizationId:String,itemId:String,preview:AdminCatalogPublicationPreview,key:String) async throws -> AdminCatalogPublicationReceipt
 }
+
+// E341 reviewed operational retirement
+import Foundation
+
+enum AdminCatalogArchiveError:Error,LocalizedError {
+    case invalidProposal,invalidResponse,contextChanged,unavailable,rejected(Int)
+    var errorDescription:String? {
+        switch self {
+        case .invalidProposal:return "Selecciona un producto disponible para retirar y escribe un motivo de al menos tres caracteres."
+        case .invalidResponse:return "No se pudo verificar la respuesta."
+        case .contextChanged:return "La sesión o el negocio cambió. Vuelve a consultar el producto."
+        case .unavailable:return "No se pudo conectar. Inténtalo otra vez."
+        case .rejected(let code):
+            switch code {
+            case 401:return "Tu sesión terminó. Inicia sesión otra vez."
+            case 403:return "No tienes permiso para retirar este producto."
+            case 409:return "El producto cambió o requiere otra forma de retiro. Actualiza el catálogo y revisa su estado."
+            case 429:return "Hay demasiadas revisiones pendientes. Espera unos minutos."
+            default:return "No se pudo preparar el retiro. Revisa los datos."
+            }
+        }
+    }
+    var knownRejection:Bool { if case .rejected(let code)=self { return [400,401,403,409,413,415,429].contains(code) };return false }
+}
+enum AdminCatalogArchiveWire {
+    static let statuses=["DRAFT","ACTIVE","PAUSED","OUT_OF_STOCK"]
+    static func canReview(_ item:AdminCatalogControlItem)->Bool {
+        statuses.contains(item.status) && ["PRODUCT","SERVICE"].contains(item.type) && item.visibility=="PRIVATE"
+    }
+}
+struct AdminCatalogArchiveProposal:Codable,Equatable,Sendable {
+    let expectedVersion:Int;let reason:String
+    func validate() throws {
+        guard expectedVersion>0,expectedVersion<Int.max,AdminCatalogPriceWire.reason(reason) else { throw AdminCatalogArchiveError.invalidProposal }
+    }
+}
+struct AdminCatalogArchiveCandidate:Codable,Equatable,Sendable {
+    let itemId:String;let name:String;let expectedVersion:Int;let nextVersion:Int
+    let branchId:String?;let branchName:String?;let activityId:String
+    let amount:String;let currency:String;let reason:String
+    let previousStatus:String;let status:String;let visibility:String;let effectiveMode:String;let sourceHash:String;let scopeHash:String
+    var previousStatusTitle:String { ["DRAFT":"Borrador","ACTIVE":"Activo","PAUSED":"Pausado","OUT_OF_STOCK":"Sin stock"][previousStatus] ?? previousStatus }
+    func validate() throws {
+        guard [itemId,activityId].allSatisfy(AdminCatalogControlWire.id),
+              branchId.map(AdminCatalogControlWire.id) ?? true,(branchId == nil)==(branchName == nil),
+              branchName.map({ !$0.isEmpty }) ?? true,
+              !name.isEmpty,name.count<=256,expectedVersion>0,expectedVersion<Int.max,nextVersion==expectedVersion+1,
+              AdminCatalogPriceWire.amount(amount)==amount,currency.range(of:"^[A-Z]{3}$",options:.regularExpression) != nil,
+              AdminCatalogPriceWire.reason(reason),AdminCatalogArchiveWire.statuses.contains(previousStatus),
+              status=="ARCHIVED",visibility=="PRIVATE",effectiveMode=="ON_CONFIRMATION",
+              AdminCatalogPriceWire.hash(sourceHash),AdminCatalogPriceWire.hash(scopeHash) else { throw AdminCatalogArchiveError.invalidResponse }
+    }
+}
+struct AdminCatalogArchivePreview:Codable,Equatable,Sendable {
+    let schemaVersion:Int;let organizationId:String;let previewId:String;let previewHash:String;let expiresAt:String
+    let candidate:AdminCatalogArchiveCandidate;let archived:Bool
+    func validate(organization:String,item:AdminCatalogControlItem,proposal:AdminCatalogArchiveProposal,now:Date=Date()) throws {
+        try candidate.validate();try proposal.validate()
+        guard schemaVersion==1,organizationId==organization,!archived,AdminCatalogPriceWire.uuid(previewId),AdminCatalogPriceWire.hash(previewHash),
+              let expiry=AdminCatalogControlWire.timestamp(expiresAt),expiry>now,expiry.timeIntervalSince(now)<=330,
+              AdminCatalogArchiveWire.canReview(item),candidate.previousStatus==item.status,
+              candidate.itemId==item.id,candidate.name==item.localName,candidate.expectedVersion==item.version,candidate.expectedVersion==proposal.expectedVersion,
+              candidate.amount==AdminCatalogPriceWire.amount(item.priceAmount),candidate.currency==item.currency,candidate.reason==proposal.reason,
+              candidate.branchId==item.branchId,candidate.branchName==item.branchName,candidate.activityId==item.activityId else { throw AdminCatalogArchiveError.invalidResponse }
+    }
+}
+struct AdminCatalogArchiveReceipt:Codable,Equatable,Sendable {
+    let schemaVersion:Int;let organizationId:String;let itemId:String;let previewId:String;let previewHash:String;let requestKey:String
+    let commandId:String;let auditId:String;let catalogRevision:String;let catalogRevisionId:String
+    let previousVersion:Int;let version:Int;let candidate:AdminCatalogArchiveCandidate;let effectiveAt:String;let archived:Bool
+    func validate(organization:String,preview:AdminCatalogArchivePreview,key:String) throws {
+        try candidate.validate()
+        guard schemaVersion==1,organizationId==organization,organizationId==preview.organizationId,archived,candidate==preview.candidate,
+              itemId==candidate.itemId,previousVersion==candidate.expectedVersion,version==candidate.nextVersion,
+              previewId==preview.previewId,previewHash==preview.previewHash,requestKey==key,
+              [key,commandId,auditId,catalogRevisionId].allSatisfy(AdminCatalogPriceWire.uuid),
+              catalogRevision.range(of:"^archive:[1-9][0-9]*:[0-9a-f]{32}$",options:.regularExpression) != nil,
+              AdminCatalogControlWire.timestamp(effectiveAt) != nil else { throw AdminCatalogArchiveError.invalidResponse }
+    }
+}
+@MainActor protocol AdminCatalogArchiveRepository {
+    func context(organizationId:String) throws -> String
+    func preview(organizationId:String,item:AdminCatalogControlItem,proposal:AdminCatalogArchiveProposal) async throws -> AdminCatalogArchivePreview
+    func confirm(organizationId:String,itemId:String,preview:AdminCatalogArchivePreview,key:String) async throws -> AdminCatalogArchiveReceipt
+}

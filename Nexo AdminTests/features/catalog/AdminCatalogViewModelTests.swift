@@ -886,3 +886,226 @@ private final class PublicationTestURLProtocol:URLProtocol,@unchecked Sendable {
         catch { if case AdminCatalogPublicationError.contextChanged=error {} else { XCTFail("Wrong failure") } }
     }
 }
+
+// E341 reviewed operational retirement
+import Foundation
+import XCTest
+@testable import Nexo_Admin
+
+private let archiveTestKey="00000000-0000-4000-8000-000000000001"
+private func archiveTestTime(_ seconds:TimeInterval=240)->String {
+    let f=ISO8601DateFormatter();f.formatOptions=[.withInternetDateTime,.withFractionalSeconds]
+    return f.string(from:Date().addingTimeInterval(seconds)).replacingOccurrences(of:"Z",with:"000Z")
+}
+private func archiveTestItem(status:String="ACTIVE",source:String="ADOPTED",effective:Bool=true,branch:String?="branch",branchName:String?="Sucursal",type:String="SERVICE") throws -> AdminCatalogControlItem {
+    var object=try XCTUnwrap(JSONSerialization.jsonObject(with:catalogSample()) as? [String:Any])
+    var rows=try XCTUnwrap(object["items"] as? [[String:Any]])
+    rows[0]["priceAmount"]="7.250000";rows[0]["status"]=status;rows[0]["sourceType"]=source;rows[0]["type"]=type;rows[0]["visibility"]="PRIVATE"
+    rows[0]["templateReference"]=source=="ADOPTED" ? archiveTestKey : nil;rows[0]["branchId"]=branch;rows[0]["branchName"]=branchName;rows[0]["activityId"]="activity";rows[0]["effectiveNow"]=effective
+    rows[0]["localName"]="Producto 1";object["items"]=rows
+    return try JSONDecoder().decode(AdminCatalogControlPage.self,from:JSONSerialization.data(withJSONObject:object)).items[0]
+}
+private func archiveTestProposal()->AdminCatalogArchiveProposal { .init(expectedVersion:1,reason:"Reviewed archive") }
+private func archiveTestPreview(expiry:String?=nil)->AdminCatalogArchivePreview {
+    .init(schemaVersion:1,organizationId:"org",previewId:archiveTestKey,previewHash:String(repeating:"a",count:64),expiresAt:expiry ?? archiveTestTime(),
+          candidate:.init(itemId:"item_001",name:"Producto 1",expectedVersion:1,nextVersion:2,branchId:"branch",branchName:"Sucursal",activityId:"activity",amount:"7.250000",currency:"USD",reason:"Reviewed archive",previousStatus:"ACTIVE",status:"ARCHIVED",visibility:"PRIVATE",effectiveMode:"ON_CONFIRMATION",sourceHash:String(repeating:"b",count:64),scopeHash:String(repeating:"c",count:64)),archived:false)
+}
+private func archiveTestReceipt(_ preview:AdminCatalogArchivePreview,key:String)->AdminCatalogArchiveReceipt {
+    .init(schemaVersion:1,organizationId:"org",itemId:preview.candidate.itemId,previewId:preview.previewId,previewHash:preview.previewHash,requestKey:key,
+          commandId:archiveTestKey,auditId:archiveTestKey,catalogRevision:"archive:1:"+String(repeating:"a",count:32),catalogRevisionId:archiveTestKey,
+          previousVersion:1,version:2,candidate:preview.candidate,effectiveAt:archiveTestTime(-1),archived:true)
+}
+@MainActor private final class ArchiveTestRepository:AdminCatalogArchiveRepository {
+    var current="org|actor|session";var keys:[String]=[];var previewCalls=0
+    var failure:AdminCatalogArchiveError?;var delayed=false;var pending:CheckedContinuation<AdminCatalogArchivePreview,Error>?
+    var value=archiveTestPreview()
+    func context(organizationId:String) throws -> String { current }
+    func preview(organizationId:String,item:AdminCatalogControlItem,proposal:AdminCatalogArchiveProposal) async throws -> AdminCatalogArchivePreview {
+        previewCalls+=1
+        if delayed { return try await withCheckedThrowingContinuation { pending=$0 } }
+        if let failure { throw failure };return value
+    }
+    func confirm(organizationId:String,itemId:String,preview:AdminCatalogArchivePreview,key:String) async throws -> AdminCatalogArchiveReceipt {
+        keys.append(key);if let failure { throw failure };return archiveTestReceipt(preview,key:key)
+    }
+}
+private final class ArchiveTestURLProtocol:URLProtocol,@unchecked Sendable {
+    @MainActor static var handler:((URLRequest)throws->(Int,Data,[String:String]))?
+    override class func canInit(with request:URLRequest)->Bool { true }
+    override class func canonicalRequest(for request:URLRequest)->URLRequest { request }
+    override func startLoading() {
+        Task { @MainActor in
+            do {
+                let (status,body,headers)=try XCTUnwrap(Self.handler)(request)
+                let response=try XCTUnwrap(HTTPURLResponse(url:XCTUnwrap(request.url),statusCode:status,httpVersion:"HTTP/1.1",headerFields:headers))
+                client?.urlProtocol(self,didReceive:response,cacheStoragePolicy:.notAllowed);client?.urlProtocol(self,didLoad:body);client?.urlProtocolDidFinishLoading(self)
+            } catch { client?.urlProtocol(self,didFailWithError:error) }
+        }
+    }
+    override func stopLoading() {}
+}
+@MainActor final class AdminCatalogArchiveTests:XCTestCase {
+    private func altered<T:Codable>(_ object:T,_ key:String,_ value:Any)throws->T {
+        var data=try XCTUnwrap(JSONSerialization.jsonObject(with:JSONEncoder().encode(object)) as? [String:Any]);data[key]=value
+        return try JSONDecoder().decode(T.self,from:JSONSerialization.data(withJSONObject:data))
+    }
+    func testReasonAndVersionValidationRejectsInvalidProposal() {
+        for reason in ["","ab","a\nb",String(repeating:"a",count:2049)] {
+            XCTAssertThrowsError(try AdminCatalogArchiveProposal(expectedVersion:1,reason:reason).validate())
+        }
+        XCTAssertThrowsError(try AdminCatalogArchiveProposal(expectedVersion:Int.max,reason:"test").validate())
+    }
+    func testPreviewIsBoundToOrganizationVersionAndAmounts() throws {
+        let preview=archiveTestPreview();let item=try archiveTestItem();let proposal=archiveTestProposal()
+        try preview.validate(organization:"org",item:item,proposal:proposal)
+        XCTAssertThrowsError(try preview.validate(organization:"other",item:item,proposal:proposal))
+        XCTAssertThrowsError(try preview.validate(organization:"org",item:item,proposal:.init(expectedVersion:2,reason:"Reviewed archive")))
+        XCTAssertThrowsError(try preview.validate(organization:"org",item:item,proposal:.init(expectedVersion:1,reason:"Different reason")))
+    }
+    func testPreviewRejectsAppliedUnknownSchemaAndInvalidExpiry() throws {
+        let item=try archiveTestItem(),proposal=archiveTestProposal()
+        for (key,value) in [("schemaVersion",2 as Any),("archived",true),("previewHash","bad"),("expiresAt",archiveTestTime(-60)),("expiresAt",archiveTestTime(900))] {
+            XCTAssertThrowsError(try altered(archiveTestPreview(),key,value).validate(organization:"org",item:item,proposal:proposal))
+        }
+    }
+    func testReceiptMustMatchKeyPreviewArchiveVersionAndCanonicalReferences() throws {
+        let preview=archiveTestPreview();let receipt=archiveTestReceipt(preview,key:archiveTestKey)
+        try receipt.validate(organization:"org",preview:preview,key:archiveTestKey)
+        for (key,value) in [("requestKey",UUID().uuidString.lowercased() as Any),("version",3),("archived",false),("auditId","bad"),("catalogRevision","bad")] {
+            XCTAssertThrowsError(try altered(receipt,key,value).validate(organization:"org",preview:preview,key:archiveTestKey))
+        }
+    }
+    func testSuccessfulReviewAndConfirmationShowsVerifiedReceipt() async throws {
+        let r=ArchiveTestRepository()
+        let model=AdminCatalogArchiveViewModel(repository:r,attempts:AdminCatalogArchiveAttempts()),item=try archiveTestItem()
+        await model.prepare(organization:"org",item:item,reason:"Reviewed archive")
+        XCTAssertEqual(model.phase,.review);XCTAssertNotNil(model.preview);XCTAssertNil(model.receipt)
+        await model.confirm(organization:"org",item:item);XCTAssertEqual(model.phase,.receipt);XCTAssertNotNil(model.receipt);XCTAssertEqual(r.keys.count,1)
+    }
+    func testLostResponseRetriesSameKeyWithoutRepreparing() async throws {
+        let r=ArchiveTestRepository(),item=try archiveTestItem();let model=AdminCatalogArchiveViewModel(repository:r,attempts:AdminCatalogArchiveAttempts())
+        await model.prepare(organization:"org",item:item,reason:"Reviewed archive")
+        r.failure = .unavailable;await model.confirm(organization:"org",item:item)
+        XCTAssertEqual(model.phase,.uncertain);XCTAssertNil(model.receipt)
+        await model.prepare(organization:"org",item:item,reason:"different");model.edit()
+        XCTAssertEqual(r.previewCalls,1);XCTAssertEqual(model.phase,.uncertain)
+        r.failure=nil;await model.confirm(organization:"org",item:item)
+        XCTAssertEqual(model.phase,.receipt);XCTAssertEqual(r.keys.count,2);XCTAssertEqual(r.keys.first,r.keys.last)
+    }
+    func testPendingAttemptSurvivesViewRecreationWithinSession() async throws {
+        let r=ArchiveTestRepository(),item=try archiveTestItem(),attempts=AdminCatalogArchiveAttempts()
+        let first=AdminCatalogArchiveViewModel(repository:r,attempts:attempts)
+        await first.prepare(organization:"org",item:item,reason:"Reviewed archive")
+        r.failure = .unavailable;await first.confirm(organization:"org",item:item)
+        let second=AdminCatalogArchiveViewModel(repository:r,attempts:attempts);second.restore(organization:"org",item:item)
+        XCTAssertEqual(second.phase,.uncertain);XCTAssertEqual(first.key,second.key)
+        r.failure=nil;await second.confirm(organization:"org",item:item);XCTAssertEqual(second.phase,.receipt);XCTAssertTrue(attempts.values.isEmpty)
+    }
+    func testKnownConflictClearsProposalAndRequiresRefresh() async throws {
+        let r=ArchiveTestRepository(),item=try archiveTestItem();let model=AdminCatalogArchiveViewModel(repository:r,attempts:AdminCatalogArchiveAttempts())
+        await model.prepare(organization:"org",item:item,reason:"Reviewed archive")
+        r.failure = .rejected(409);await model.confirm(organization:"org",item:item)
+        XCTAssertEqual(model.phase,.blocked);XCTAssertNil(model.preview);XCTAssertNil(model.key);XCTAssertNil(model.receipt)
+    }
+    func testUnverifiedServerResponseKeepsSameAttempt() async throws {
+        let r=ArchiveTestRepository(),item=try archiveTestItem();let model=AdminCatalogArchiveViewModel(repository:r,attempts:AdminCatalogArchiveAttempts())
+        await model.prepare(organization:"org",item:item,reason:"Reviewed archive");let key=model.key
+        r.failure = .invalidResponse;await model.confirm(organization:"org",item:item)
+        XCTAssertEqual(model.phase,.uncertain);XCTAssertEqual(model.key,key);XCTAssertNil(model.receipt)
+    }
+    func testChangedSessionBeforeConfirmationPreventsDispatch() async throws {
+        let r=ArchiveTestRepository(),item=try archiveTestItem();let model=AdminCatalogArchiveViewModel(repository:r,attempts:AdminCatalogArchiveAttempts())
+        await model.prepare(organization:"org",item:item,reason:"Reviewed archive")
+        r.current="org|actor|replacement";await model.confirm(organization:"org",item:item)
+        XCTAssertEqual(model.phase,.blocked);XCTAssertTrue(r.keys.isEmpty);XCTAssertNil(model.preview)
+    }
+    func testLatePreviewCannotSurviveChangedContext() async throws {
+        let r=ArchiveTestRepository(),item=try archiveTestItem();r.delayed=true
+        let model=AdminCatalogArchiveViewModel(repository:r,attempts:AdminCatalogArchiveAttempts())
+        let task=Task { await model.prepare(organization:"org",item:item,reason:"Reviewed archive") }
+        for _ in 0..<1000 where r.pending==nil { await Task.yield() }
+        XCTAssertNotNil(r.pending);r.current="other|actor|session"
+        if let pending=r.pending { pending.resume(returning:r.value);r.pending=nil } else { r.delayed=false;task.cancel() }
+        await task.value;XCTAssertEqual(model.phase,.blocked);XCTAssertNil(model.preview)
+    }
+    func testInvalidReasonNeverDispatchesPreview() async throws {
+        let r=ArchiveTestRepository(),item=try archiveTestItem();let model=AdminCatalogArchiveViewModel(repository:r,attempts:AdminCatalogArchiveAttempts())
+        for reason in ["","ab","a\nb"] { await model.prepare(organization:"org",item:item,reason:reason) }
+        XCTAssertEqual(r.previewCalls,0);XCTAssertEqual(model.phase,.editing)
+    }
+    func testPublicOrActiveTargetAndWrongPriceRejected() throws {
+        let c=archiveTestPreview().candidate
+        for (field,value) in [("visibility","PUBLIC"),("status","ACTIVE"),("previousStatus","ARCHIVED"),("amount","7.25")] {
+            XCTAssertThrowsError(try altered(c,field,value).validate())
+        }
+        let item=try archiveTestItem(),proposal=archiveTestProposal()
+        let wrong=try altered(c,"amount","9.000000")
+        var object=try XCTUnwrap(JSONSerialization.jsonObject(with:JSONEncoder().encode(archiveTestPreview())) as? [String:Any])
+        object["candidate"]=try JSONSerialization.jsonObject(with:JSONEncoder().encode(wrong))
+        let preview=try JSONDecoder().decode(AdminCatalogArchivePreview.self,from:JSONSerialization.data(withJSONObject:object))
+        XCTAssertThrowsError(try preview.validate(organization:"org",item:item,proposal:proposal))
+    }
+    func testManualAndNonCurrentItemsCanBeRetiredFromAllOperationalStates() throws {
+        for status in AdminCatalogArchiveWire.statuses {
+            let item=try archiveTestItem(status:status,source:"MANUAL",effective:false)
+            let candidate=try altered(archiveTestPreview().candidate,"previousStatus",status)
+            let preview=try altered(archiveTestPreview(),"candidate",JSONSerialization.jsonObject(with:JSONEncoder().encode(candidate)))
+            try preview.validate(organization:"org",item:item,proposal:archiveTestProposal())
+        }
+    }
+    func testOrganizationWideItemAllowsNoBranchAndBindsPreviousStatus() throws {
+        let item=try archiveTestItem(branch:nil,branchName:nil)
+        var candidate=try altered(archiveTestPreview().candidate,"branchId",NSNull())
+        XCTAssertThrowsError(try candidate.validate())
+        candidate=try altered(candidate,"branchName",NSNull())
+        let preview=try altered(archiveTestPreview(),"candidate",JSONSerialization.jsonObject(with:JSONEncoder().encode(candidate)))
+        try preview.validate(organization:"org",item:item,proposal:archiveTestProposal())
+        XCTAssertThrowsError(try preview.validate(organization:"org",item:archiveTestItem(status:"PAUSED",branch:nil,branchName:nil),proposal:archiveTestProposal()))
+    }
+    func testArchivedRemovedAndCompositeItemsNeverDispatchPreview() async throws {
+        for (status,type) in [("ARCHIVED","SERVICE"),("REMOVED_FROM_ACCOUNT","PRODUCT"),("ACTIVE","PACKAGE"),("ACTIVE","KIT"),("ACTIVE","COMBO")] {
+            let repository=ArchiveTestRepository()
+            let model=AdminCatalogArchiveViewModel(repository:repository,attempts:AdminCatalogArchiveAttempts())
+            await model.prepare(organization:"org",item:try archiveTestItem(status:status,type:type),reason:"Reviewed archive")
+            XCTAssertEqual(repository.previewCalls,0);XCTAssertNil(model.preview)
+        }
+    }
+    private func tokens(session:String="session")->SessionTokens {
+        let end=ISO8601DateFormatter().string(from:Date().addingTimeInterval(3600))
+        return SessionTokens(accessToken:UUID().uuidString,accessTokenExpiresAt:end,refreshToken:UUID().uuidString,refreshTokenExpiresAt:end,sessionId:session,userId:"actor",mustChangePassword:false)
+    }
+    private func remote(_ store:InMemoryAuthTokenStore,_ org:InMemoryOrganizationSelectionStore)->RemoteAdminCatalogArchiveRepository {
+        .init(baseURL:URL(string:"https://nexo.example.invalid")!,tokenStore:store,organizationStore:org,protocolClasses:[ArchiveTestURLProtocol.self])
+    }
+    private let headers=["Content-Type":"application/json","Cache-Control":"no-store"]
+    func testNetworkUsesExactPathsKeyScopeAndNoCookies() async throws {
+        let store=InMemoryAuthTokenStore(tokens:tokens()),org=InMemoryOrganizationSelectionStore(selectedOrganizationId:"org"),item=try archiveTestItem(),preview=archiveTestPreview()
+        ArchiveTestURLProtocol.handler={ request in
+            XCTAssertEqual(request.httpMethod,"POST");XCTAssertEqual(request.value(forHTTPHeaderField:"X-Organization-Id"),"org")
+            XCTAssertEqual(request.cachePolicy,.reloadIgnoringLocalCacheData);XCTAssertFalse(request.httpShouldHandleCookies)
+            for name in ["X-Branch-Id","X-Activity-Id","X-Resource-Id","X-Field-Id","Cookie"] { XCTAssertNil(request.value(forHTTPHeaderField:name)) }
+            if request.url?.path.hasSuffix("archive-previews")==true {
+                XCTAssertNil(request.value(forHTTPHeaderField:"Idempotency-Key"));return (200,try JSONEncoder().encode(preview),self.headers)
+            }
+            XCTAssertEqual(request.url?.path,"/api/v1/admin/catalog/control/items/item_001/archive-confirmations")
+            XCTAssertEqual(request.value(forHTTPHeaderField:"Idempotency-Key"),archiveTestKey)
+            return (200,try JSONEncoder().encode(archiveTestReceipt(preview,key:archiveTestKey)),self.headers)
+        }
+        let client=remote(store,org);_ = try await client.preview(organizationId:"org",item:item,proposal:archiveTestProposal())
+        _ = try await client.confirm(organizationId:"org",itemId:item.id,preview:preview,key:archiveTestKey)
+    }
+    func testNetworkRejectsMalformedMissingNoStoreAndRedirects() async {
+        let store=InMemoryAuthTokenStore(tokens:tokens()),org=InMemoryOrganizationSelectionStore(selectedOrganizationId:"org"),preview=archiveTestPreview()
+        for (status,headers) in [(200,self.headers),(200,["Content-Type":"application/json"]),(307,["Location":"https://other.example.invalid"]),(403,self.headers)] {
+            var count=0;ArchiveTestURLProtocol.handler={ _ in count+=1;return (status,Data("{}".utf8),headers) }
+            do { _ = try await remote(store,org).confirm(organizationId:"org",itemId:"item_001",preview:preview,key:archiveTestKey);XCTFail("Unverified confirmation") } catch {}
+            XCTAssertEqual(count,1)
+        }
+    }
+    func testNetworkDiscardsResponseWhenSessionChanges() async {
+        let store=InMemoryAuthTokenStore(tokens:tokens()),org=InMemoryOrganizationSelectionStore(selectedOrganizationId:"org"),preview=archiveTestPreview()
+        ArchiveTestURLProtocol.handler={ _ in try store.saveTokens(self.tokens(session:"replacement"));return (200,try JSONEncoder().encode(archiveTestReceipt(preview,key:archiveTestKey)),self.headers) }
+        do { _ = try await remote(store,org).confirm(organizationId:"org",itemId:"item_001",preview:preview,key:archiveTestKey);XCTFail("Changed context") }
+        catch { if case AdminCatalogArchiveError.contextChanged=error {} else { XCTFail("Wrong failure") } }
+    }
+}
