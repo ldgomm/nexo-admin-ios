@@ -1109,3 +1109,170 @@ private final class ArchiveTestURLProtocol:URLProtocol,@unchecked Sendable {
         catch { if case AdminCatalogArchiveError.contextChanged=error {} else { XCTFail("Wrong failure") } }
     }
 }
+
+// Canonical category references and tenant usage
+import Foundation
+import XCTest
+@testable import Nexo_Admin
+
+private func categorySample(count:Int=1,more:Bool=false,start:Int=1) throws -> Data {
+    let rows:[[String:Any]]=(start..<(start+count)).map { n in
+        ["id":String(format:"category_%03d",n),"code":"CAT_\(n)","name":"Categoría \(n)","description":NSNull(),
+         "status":"ACTIVE","version":1,"parentId":NSNull(),"ancestors":[],"hierarchyState":"VALID","activePath":true,
+         "assignedItemCount":2,"updatedAt":"2026-11-09T20:00:00.123456Z"]
+    }
+    return try JSONSerialization.data(withJSONObject:["schemaVersion":1,"organizationId":"org","actorMembershipId":"member",
+        "readOnly":true,"canMutate":false,"referenceScope":"PLATFORM","usageScope":"ORGANIZATION",
+        "items":rows,"hasMore":more,"nextCursor":more ? (rows.last?["id"] ?? NSNull()) : NSNull()])
+}
+@MainActor private final class CategoryTestRepository:AdminCatalogCategoryRepository {
+    var current="org|user|session";var data=try! categorySample();var failure:AdminCatalogControlError?
+    var delayed=false;var pending:[CheckedContinuation<AdminCatalogCategoryPage,Error>]=[]
+    func context(organizationId:String) throws -> String { current }
+    func read(organizationId:String,item:String?,query:String,after:String?) async throws -> AdminCatalogCategoryPage {
+        if let failure { throw failure }
+        if delayed { return try await withCheckedThrowingContinuation { pending.append($0) } }
+        return try JSONDecoder().decode(AdminCatalogCategoryPage.self,from:data)
+    }
+}
+@MainActor final class AdminCatalogCategoryTests:XCTestCase {
+    private func page(_ data:Data) throws -> AdminCatalogCategoryPage { try JSONDecoder().decode(AdminCatalogCategoryPage.self,from:data) }
+    private func changed(_ key:String,_ value:Any) throws -> AdminCatalogCategoryPage {
+        var object=try XCTUnwrap(JSONSerialization.jsonObject(with:categorySample()) as? [String:Any]);object[key]=value
+        return try page(JSONSerialization.data(withJSONObject:object))
+    }
+    private func category(_ changes:[String:Any]) throws -> AdminCatalogCategory {
+        var object=try XCTUnwrap(JSONSerialization.jsonObject(with:categorySample()) as? [String:Any])
+        var rows=try XCTUnwrap(object["items"] as? [[String:Any]])
+        for (key,value) in changes { rows[0][key]=value };object["items"]=rows
+        return try page(JSONSerialization.data(withJSONObject:object)).items[0]
+    }
+    func testCanonicalCategoryAndTenantCountDecode() throws {
+        let p=try page(categorySample());try p.validate(organization:"org")
+        XCTAssertEqual(p.items[0].name,"Categoría 1");XCTAssertEqual(p.items[0].assignedItemCount,2);XCTAssertTrue(p.items[0].activePath)
+    }
+    func testReadOnlyAndReferenceScopesMustBeExact() throws {
+        for (key,value) in [("schemaVersion",2 as Any),("readOnly",false),("canMutate",true),("referenceScope","ORGANIZATION"),("usageScope","PLATFORM")] {
+            XCTAssertThrowsError(try changed(key,value).validate(organization:"org"))
+        }
+    }
+    func testForeignOrganizationAndWrongDetailRejected() throws {
+        XCTAssertThrowsError(try page(categorySample()).validate(organization:"other"))
+        XCTAssertThrowsError(try page(categorySample()).validate(organization:"org",item:"category_other"))
+    }
+    func testPaginationRequiresFullPageAndLastCursor() throws {
+        try page(categorySample(count:25,more:true)).validate(organization:"org")
+        XCTAssertThrowsError(try page(categorySample(count:24,more:true)).validate(organization:"org"))
+        XCTAssertThrowsError(try page(categorySample(count:26)).validate(organization:"org"))
+        XCTAssertThrowsError(try changed("nextCursor","category_999").validate(organization:"org"))
+    }
+    func testDuplicateUnorderedAndRepeatedCursorRejected() throws {
+        let rows=try XCTUnwrap(JSONSerialization.jsonObject(with:categorySample(count:2)) as? [String:Any])["items"] as! [[String:Any]]
+        XCTAssertThrowsError(try changed("items",[rows[0],rows[0]]).validate(organization:"org"))
+        XCTAssertThrowsError(try changed("items",Array(rows.reversed())).validate(organization:"org"))
+        XCTAssertThrowsError(try page(categorySample()).validate(organization:"org",after:"category_001"))
+    }
+    func testInvalidCountsVersionsDatesAndStatusRejected() throws {
+        for (key,value) in [("assignedItemCount",-1 as Any),("version",0),("updatedAt","bad"),("status","DELETED"),("id","has space"),("hierarchyState","UNKNOWN")] {
+            XCTAssertThrowsError(try category([key:value]).validate())
+        }
+    }
+    func testParentChainAndInactiveAncestorAreVerified() throws {
+        let parent:[String:Any]=["id":"parent","name":"Superior","status":"PAUSED","parentId":NSNull(),"version":1]
+        try category(["parentId":"parent","ancestors":[parent],"activePath":false]).validate()
+        XCTAssertThrowsError(try category(["parentId":"parent","ancestors":[parent],"activePath":true]).validate())
+        XCTAssertThrowsError(try category(["parentId":"other","ancestors":[parent],"activePath":false]).validate())
+        XCTAssertThrowsError(try category(["parentId":"parent","ancestors":[],"activePath":true]).validate())
+    }
+    func testCycleExplainedWithoutClaimingActiveHierarchy() throws {
+        let parent:[String:Any]=["id":"parent","name":"Superior","status":"ACTIVE","parentId":"category_001","version":1]
+        try category(["parentId":"parent","ancestors":[parent],"hierarchyState":"CYCLE","activePath":false]).validate()
+        XCTAssertThrowsError(try category(["parentId":"parent","ancestors":[parent],"hierarchyState":"CYCLE","activePath":true]).validate())
+        XCTAssertThrowsError(try category(["hierarchyState":"CYCLE","activePath":false]).validate())
+    }
+    func testDepthLimitRequiresSixteenLinkedAncestors() throws {
+        let chain:[[String:Any]]=(1...16).map { n in ["id":"parent_\(n)","name":"Superior","status":"ACTIVE","parentId":"parent_\(n+1)","version":1] }
+        try category(["parentId":"parent_1","ancestors":chain,"hierarchyState":"DEPTH_LIMIT","activePath":false]).validate()
+        XCTAssertThrowsError(try category(["parentId":"parent_1","ancestors":Array(chain.prefix(15)),"hierarchyState":"DEPTH_LIMIT","activePath":false]).validate())
+    }
+    func testArchivedCategoryRemainsVisibleWithInactivePath() throws {
+        let value=try category(["status":"ARCHIVED","activePath":false]);try value.validate();XCTAssertEqual(value.statusTitle,"Archivada")
+        XCTAssertThrowsError(try category(["status":"ARCHIVED","activePath":true]).validate())
+    }
+    func testDeniedReadClearsPreviousData() async {
+        let r=CategoryTestRepository()
+        let model=AdminCatalogCategoryViewModel(repository:r);await model.load(organization:"org");XCTAssertTrue(model.verified)
+        r.failure = .rejected(403);await model.load(organization:"org");XCTAssertTrue(model.items.isEmpty);XCTAssertFalse(model.verified);XCTAssertNotNil(model.message)
+    }
+    func testVerifiedPagesAppend() async throws {
+        let r=CategoryTestRepository();r.data=try categorySample(count:25,more:true);let model=AdminCatalogCategoryViewModel(repository:r)
+        await model.load(organization:"org");r.data=try categorySample(start:26)
+        await model.load(organization:"org",more:true);XCTAssertEqual(model.items.count,26);XCTAssertNil(model.nextCursor)
+    }
+    func testChangedContextBlocksPaginationAndClearsRows() async throws {
+        let r=CategoryTestRepository();r.data=try categorySample(count:25,more:true);let model=AdminCatalogCategoryViewModel(repository:r)
+        await model.load(organization:"org");r.current="other|user|session"
+        await model.load(organization:"org",more:true);XCTAssertTrue(model.items.isEmpty);XCTAssertFalse(model.verified)
+    }
+    func testChangedSearchCannotReuseCursor() async throws {
+        let r=CategoryTestRepository();r.data=try categorySample(count:25,more:true);let model=AdminCatalogCategoryViewModel(repository:r)
+        await model.load(organization:"org",query:"first");await model.load(organization:"org",query:"second",more:true)
+        XCTAssertTrue(model.items.isEmpty);XCTAssertFalse(model.verified)
+    }
+    func testChangedMembershipCannotAppend() async throws {
+        let r=CategoryTestRepository();r.data=try categorySample(count:25,more:true);let model=AdminCatalogCategoryViewModel(repository:r)
+        await model.load(organization:"org")
+        var object=try XCTUnwrap(JSONSerialization.jsonObject(with:categorySample(start:26)) as? [String:Any]);object["actorMembershipId"]="replacement"
+        r.data=try JSONSerialization.data(withJSONObject:object);await model.load(organization:"org",more:true)
+        XCTAssertTrue(model.items.isEmpty);XCTAssertFalse(model.verified)
+    }
+    func testLateResponseCannotRestoreInvalidatedView() async throws {
+        let r=CategoryTestRepository();r.delayed=true;let model=AdminCatalogCategoryViewModel(repository:r)
+        let task=Task { await model.load(organization:"org") }
+        for _ in 0..<1000 where r.pending.isEmpty { await Task.yield() }
+        XCTAssertEqual(r.pending.count,1);model.invalidate()
+        if !r.pending.isEmpty { r.pending.removeFirst().resume(returning:try page(categorySample())) } else { r.delayed=false;task.cancel() }
+        await task.value;XCTAssertTrue(model.items.isEmpty);XCTAssertFalse(model.verified)
+    }
+    func testNetworkUsesCategoryGetAndOrganizationOnly() async throws {
+        let store=InMemoryAuthTokenStore(tokens:tokens()),org=InMemoryOrganizationSelectionStore(selectedOrganizationId:"org")
+        CategoryTestURLProtocol.handler={ request in
+            XCTAssertEqual(request.httpMethod,"GET");XCTAssertNil(request.httpBody);XCTAssertEqual(request.url?.path,"/api/v1/admin/catalog/control/categories")
+            XCTAssertEqual(request.value(forHTTPHeaderField:"X-Organization-Id"),"org");XCTAssertFalse(request.httpShouldHandleCookies)
+            for name in ["Idempotency-Key","X-Branch-Id","X-Activity-Id","Cookie"] { XCTAssertNil(request.value(forHTTPHeaderField:name)) }
+            return (200,try categorySample(),["Content-Type":"application/json","Cache-Control":"no-store"])
+        }
+        defer { CategoryTestURLProtocol.handler=nil }
+        let value=try await remote(store,org).read(organizationId:"org",item:nil,query:"pan & arroz",after:nil);XCTAssertEqual(value.items.count,1)
+    }
+    func testNetworkRejectsCachingAndWrongScope() async throws {
+        let store=InMemoryAuthTokenStore(tokens:tokens()),org=InMemoryOrganizationSelectionStore(selectedOrganizationId:"org")
+        CategoryTestURLProtocol.handler={ _ in (200,try categorySample(),["Content-Type":"application/json"]) }
+        defer { CategoryTestURLProtocol.handler=nil }
+        do { _=try await remote(store,org).read(organizationId:"org",item:nil,query:"",after:nil);XCTFail("Expected invalid response") } catch {}
+        let other=InMemoryOrganizationSelectionStore(selectedOrganizationId:"other")
+        do { _=try await remote(store,other).read(organizationId:"org",item:nil,query:"",after:nil);XCTFail("Expected changed context") } catch {}
+    }
+    private func tokens()->SessionTokens {
+        let end=ISO8601DateFormatter().string(from:Date().addingTimeInterval(3600))
+        return SessionTokens(accessToken:UUID().uuidString,accessTokenExpiresAt:end,refreshToken:UUID().uuidString,refreshTokenExpiresAt:end,sessionId:"session",userId:"actor",mustChangePassword:false)
+    }
+    private func remote(_ store:InMemoryAuthTokenStore,_ org:InMemoryOrganizationSelectionStore)->RemoteAdminCatalogCategoryRepository {
+        .init(baseURL:URL(string:"https://nexo.example.invalid")!,tokenStore:store,organizationStore:org,protocolClasses:[CategoryTestURLProtocol.self])
+    }
+}
+private final class CategoryTestURLProtocol:URLProtocol,@unchecked Sendable {
+    @MainActor static var handler:((URLRequest)throws->(Int,Data,[String:String]))?
+    override class func canInit(with request:URLRequest)->Bool { true }
+    override class func canonicalRequest(for request:URLRequest)->URLRequest { request }
+    override func startLoading() {
+        Task { @MainActor in
+            do {
+                let (status,body,headers)=try XCTUnwrap(Self.handler)(request)
+                let response=try XCTUnwrap(HTTPURLResponse(url:XCTUnwrap(request.url),statusCode:status,httpVersion:"HTTP/1.1",headerFields:headers))
+                client?.urlProtocol(self,didReceive:response,cacheStoragePolicy:.notAllowed);client?.urlProtocol(self,didLoad:body);client?.urlProtocolDidFinishLoading(self)
+            } catch { client?.urlProtocol(self,didFailWithError:error) }
+        }
+    }
+    override func stopLoading() {}
+}

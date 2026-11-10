@@ -23,6 +23,7 @@ class AppContainer: ObservableObject {
     let adminProfileCapabilityRepository: any AdminProfileCapabilityRepository
     let adminCatalogPublicationRepository: any AdminCatalogPublicationRepository
     let adminCatalogArchiveRepository: any AdminCatalogArchiveRepository
+    let adminCatalogCategoryRepository: any AdminCatalogCategoryRepository
     let adminCatalogAdoptionRepository: any AdminCatalogAdoptionRepository
     let adminCatalogPriceRepository: any AdminCatalogPriceRepository
     let adminCatalogControlRepository: any AdminCatalogControlRepository
@@ -96,6 +97,8 @@ class AppContainer: ObservableObject {
         self.adminCatalogPublicationRepository = RemoteAdminCatalogPublicationRepository(
             baseURL: environment.baseURL, tokenStore: tokenStore, organizationStore: organizationSelectionStore)
         self.adminCatalogArchiveRepository = RemoteAdminCatalogArchiveRepository(
+            baseURL: environment.baseURL, tokenStore: tokenStore, organizationStore: organizationSelectionStore)
+        self.adminCatalogCategoryRepository = RemoteAdminCatalogCategoryRepository(
             baseURL: environment.baseURL, tokenStore: tokenStore, organizationStore: organizationSelectionStore)
         self.adminCatalogControlRepository = RemoteAdminCatalogControlRepository(
             baseURL: environment.baseURL, tokenStore: tokenStore, organizationStore: organizationSelectionStore)

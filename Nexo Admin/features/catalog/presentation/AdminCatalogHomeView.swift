@@ -264,6 +264,7 @@ struct AdminCatalogControlView: View {
     let canPublish: Bool
     let canArchive: Bool
     @Environment(\.adminCatalogArchiveRepository) private var archiveRepository
+    @Environment(\.adminCatalogCategoryRepository) private var categoryRepository
     @State private var archiveItem: AdminCatalogControlItem?
     @Environment(\.adminCatalogPublicationRepository) private var publicationRepository
     @State private var publicationItem: AdminCatalogControlItem?
@@ -285,6 +286,9 @@ struct AdminCatalogControlView: View {
                         NavigationLink("Agregar desde catálogo maestro") {
                             AdminCatalogMasterView(repository:adoptionRepository,organizationId:organizationId)
                         }
+                    }
+                    if let categoryRepository {
+                        NavigationLink("Categorías") { AdminCatalogCategoryView(repository:categoryRepository,organizationId:organizationId) }
                     }
                     TextField("Buscar por nombre o código",text:$query).submitLabel(.search).onSubmit { reload() }
                     Button("Buscar") { reload() }.disabled(model.isLoading)
@@ -1083,4 +1087,125 @@ struct AdminCatalogArchiveView:View {
         .onChange(of:scenePhase) { _,phase in if phase == .active { model.checkContext(organization:organizationId,item:item) } }
     }
     private func confirm() { Task { await model.confirm(organization:organizationId,item:item) } }
+}
+
+// Canonical category references and tenant usage
+import SwiftUI
+import Combine
+
+private struct AdminCatalogCategoryRepositoryKey: EnvironmentKey {
+    static let defaultValue: (any AdminCatalogCategoryRepository)?=nil
+}
+extension EnvironmentValues {
+    var adminCatalogCategoryRepository: (any AdminCatalogCategoryRepository)? {
+        get { self[AdminCatalogCategoryRepositoryKey.self] }
+        set { self[AdminCatalogCategoryRepositoryKey.self]=newValue }
+    }
+}
+@MainActor final class AdminCatalogCategoryViewModel: ObservableObject {
+    @Published private(set) var items: [AdminCatalogCategory]=[]
+    @Published private(set) var page: AdminCatalogCategoryPage?
+    @Published private(set) var nextCursor: String?
+    @Published private(set) var isLoading=false
+    @Published private(set) var message: String?
+    @Published private(set) var verified=false
+    private let repository: any AdminCatalogCategoryRepository
+    private var generation=0
+    private var frozen: String?
+    private var appliedQuery=""
+    private var membership: String?
+    init(repository: any AdminCatalogCategoryRepository) { self.repository=repository }
+    func invalidate() {
+        generation+=1;items=[];page=nil;nextCursor=nil;isLoading=false;message=nil;verified=false;frozen=nil;membership=nil;appliedQuery=""
+    }
+    func load(organization: String,item: String?=nil,query: String="",more: Bool=false) async {
+        if more && (isLoading || nextCursor==nil) { return }
+        let cursor=more ? nextCursor : nil
+        if !more { invalidate() }
+        generation+=1;let request=generation;isLoading=true;message=nil
+        defer { if request==generation { isLoading=false } }
+        do {
+            let context=try repository.context(organizationId:organization)
+            if more && (frozen != context || appliedQuery != query) { throw AdminCatalogControlError.contextChanged }
+            let value=try await repository.read(organizationId:organization,item:item,query:query,after:cursor)
+            try value.validate(organization:organization,item:item,after:cursor)
+            guard request==generation,!Task.isCancelled else { return }
+            guard try repository.context(organizationId:organization)==context,!more || membership==value.actorMembershipId else { throw AdminCatalogControlError.contextChanged }
+            if more {
+                guard Set(items.map(\.id)).isDisjoint(with:value.items.map(\.id)) else { throw AdminCatalogControlError.invalidResponse }
+                items+=value.items
+            } else { items=value.items }
+            page=value;nextCursor=value.nextCursor;frozen=context;membership=value.actorMembershipId;appliedQuery=query;verified=true
+        } catch {
+            guard request==generation,!Task.isCancelled else { return }
+            items=[];page=nil;nextCursor=nil;verified=false;frozen=nil;membership=nil
+            message=(error as? AdminCatalogControlError)?.errorDescription ?? AdminCatalogControlError.unavailable.errorDescription
+        }
+    }
+}
+private enum AdminCatalogCategoryRoute:Hashable { case category(String) }
+struct AdminCatalogCategoryView:View {
+    let repository:any AdminCatalogCategoryRepository;let organizationId:String;let categoryId:String?
+    @StateObject private var model:AdminCatalogCategoryViewModel
+    @State private var query=""
+    @Environment(\.scenePhase) private var scenePhase
+    init(repository:any AdminCatalogCategoryRepository,organizationId:String,categoryId:String?=nil) {
+        self.repository=repository;self.organizationId=organizationId;self.categoryId=categoryId
+        _model=StateObject(wrappedValue:AdminCatalogCategoryViewModel(repository:repository))
+    }
+    var body:some View {
+        List {
+            Section {
+                if categoryId==nil {
+                    TextField("Buscar categoría o código",text:$query).submitLabel(.search).onSubmit { reload() }
+                    Button("Buscar") { reload() }.disabled(model.isLoading)
+                }
+                Text("Categorías compartidas de la plataforma. El número de productos corresponde a este negocio e incluye los archivados.").font(.footnote).foregroundStyle(.secondary)
+                if model.isLoading { ProgressView("Consultando categorías…") }
+                if let message=model.message {
+                    Text(message).foregroundStyle(.red)
+                    Button("Intentar otra vez") { reload() }.disabled(model.isLoading)
+                }
+                if model.verified && model.items.isEmpty { Text("No hay categorías para esta búsqueda.").foregroundStyle(.secondary) }
+            }
+            ForEach(model.items) { category in
+                if categoryId==nil {
+                    NavigationLink(value:AdminCatalogCategoryRoute.category(category.id)) {
+                        VStack(alignment:.leading,spacing:6) {
+                            Text(category.name).font(.headline)
+                            Text(category.statusTitle+" · "+String(category.assignedItemCount)+" productos").font(.caption)
+                            if !category.activePath { Text(category.hierarchyTitle).font(.caption).foregroundStyle(.orange) }
+                        }
+                    }
+                } else {
+                    Section(category.name) {
+                        LabeledContent("Código",value:category.code)
+                        LabeledContent("Estado",value:category.statusTitle)
+                        LabeledContent("Productos del negocio",value:String(category.assignedItemCount))
+                        LabeledContent("Versión",value:String(category.version))
+                        if let description=category.description,!description.isEmpty { Text(description) }
+                        Text(category.hierarchyTitle).foregroundStyle(category.activePath ? Color.secondary : Color.orange)
+                    }
+                    Section("Categorías superiores") {
+                        if category.ancestors.isEmpty { Text(category.hierarchyState=="VALID" ? "Categoría principal" : "No hay una jerarquía completa disponible.") }
+                        ForEach(category.ancestors.reversed()) { parent in
+                            NavigationLink(parent.name,value:AdminCatalogCategoryRoute.category(parent.id))
+                        }
+                    }
+                }
+            }
+            if model.nextCursor != nil {
+                Button("Cargar más categorías") { Task { await model.load(organization:organizationId,query:query,more:true) } }.disabled(model.isLoading)
+            }
+        }
+        .navigationDestination(for:AdminCatalogCategoryRoute.self) { route in
+            switch route { case .category(let id): AdminCatalogCategoryView(repository:repository,organizationId:organizationId,categoryId:id) }
+        }
+        .navigationTitle(categoryId==nil ? "Categorías" : "Detalle de categoría").navigationBarTitleDisplayMode(.inline)
+        .task(id:organizationId+"|"+(categoryId ?? "")) { await model.load(organization:organizationId,item:categoryId,query:query) }
+        .refreshable { await model.load(organization:organizationId,item:categoryId,query:query) }
+        .onChange(of:scenePhase) { _,phase in if phase == .active { reload() } else { model.invalidate() } }
+        .onDisappear { model.invalidate() }
+    }
+    private func reload() { Task { await model.load(organization:organizationId,item:categoryId,query:query) } }
 }

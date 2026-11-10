@@ -431,3 +431,61 @@ import Foundation
         return data
     }
 }
+
+// Canonical category references and tenant usage
+import Foundation
+
+@MainActor final class RemoteAdminCatalogCategoryRepository: AdminCatalogCategoryRepository {
+    private let baseURL: URL
+    private let tokenStore: AuthTokenStorage
+    private let organizationStore: OrganizationSelectionStoring
+    private let session: URLSession
+    init(baseURL: URL,tokenStore: AuthTokenStorage,organizationStore: OrganizationSelectionStoring,protocolClasses: [AnyClass]?=nil) {
+        self.baseURL=baseURL; self.tokenStore=tokenStore; self.organizationStore=organizationStore
+        let config=URLSessionConfiguration.ephemeral
+        config.urlCache=nil; config.httpCookieStorage=nil; config.urlCredentialStorage=nil
+        config.httpShouldSetCookies=false; config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest=20; config.timeoutIntervalForResource=30
+        if let protocolClasses { config.protocolClasses=protocolClasses }
+        session=URLSession(configuration:config)
+    }
+    deinit { session.invalidateAndCancel() }
+    func context(organizationId: String) throws -> String {
+        guard let tokens=try tokenStore.readTokens() else { throw AdminCatalogControlError.contextChanged }
+        let user: String?=tokens.userId; let sessionId: String?=tokens.sessionId
+        guard let user, let sessionId else { throw AdminCatalogControlError.contextChanged }
+        do { try APICommandContext(organizationId:organizationId,userId:user,sessionId:sessionId).validate(tokens:tokens,organizationId:organizationStore.selectedOrganizationId) }
+        catch { throw AdminCatalogControlError.contextChanged }
+        return organizationId+"|"+user+"|"+sessionId
+    }
+    func read(organizationId: String,item: String?,query: String,after: String?) async throws -> AdminCatalogCategoryPage {
+        let frozen=try context(organizationId:organizationId)
+        guard let parts=URLComponents(url:baseURL,resolvingAgainstBaseURL:false),parts.user==nil,parts.password==nil,parts.query==nil,parts.fragment==nil,
+              parts.scheme=="https" || (parts.scheme=="http" && ["localhost","127.0.0.1","::1","[::1]"].contains(parts.host ?? "")),
+              let tokens=try tokenStore.readTokens(), query.count<=128,
+              !query.unicodeScalars.contains(where:CharacterSet.controlCharacters.contains),
+              item.map(AdminCatalogControlWire.id) ?? true, after.map(AdminCatalogControlWire.id) ?? true else { throw AdminCatalogControlError.invalidResponse }
+        let path="/api/v1/admin/catalog/control/categories"+(item.map { "/"+$0 } ?? "")
+        guard var url=URLComponents(url:baseURL.appendingNexoPath(path),resolvingAgainstBaseURL:false) else { throw AdminCatalogControlError.invalidResponse }
+        if item==nil {
+            url.queryItems=[URLQueryItem(name:"q",value:query.trimmingCharacters(in:.whitespacesAndNewlines)),URLQueryItem(name:"limit",value:"25")]
+            if let after { url.queryItems?.append(URLQueryItem(name:"after",value:after)) }
+        }
+        guard let address=url.url else { throw AdminCatalogControlError.invalidResponse }
+        var request=URLRequest(url:address,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:20)
+        request.httpMethod="GET"; request.httpShouldHandleCookies=false
+        request.setValue("Bearer "+tokens.accessToken,forHTTPHeaderField:"Authorization")
+        request.setValue(organizationId,forHTTPHeaderField:"X-Organization-Id")
+        request.setValue("application/json",forHTTPHeaderField:"Accept");request.setValue("no-store",forHTTPHeaderField:"Cache-Control")
+        let data: Data; let response: URLResponse
+        do { (data,response)=try await session.data(for:request,delegate:APICommandRedirectPolicy()) }
+        catch { guard try context(organizationId:organizationId)==frozen else { throw AdminCatalogControlError.contextChanged }; throw AdminCatalogControlError.unavailable }
+        guard try context(organizationId:organizationId)==frozen, !Task.isCancelled else { throw AdminCatalogControlError.contextChanged }
+        guard let http=response as? HTTPURLResponse else { throw AdminCatalogControlError.invalidResponse }
+        guard http.statusCode==200 else { throw AdminCatalogControlError.rejected(http.statusCode) }
+        guard data.count<=2097152, http.mimeType=="application/json",http.value(forHTTPHeaderField:"Cache-Control")?.lowercased().contains("no-store")==true,
+              let page=try? JSONDecoder().decode(AdminCatalogCategoryPage.self,from:data) else { throw AdminCatalogControlError.invalidResponse }
+        try page.validate(organization:organizationId,item:item,after:after)
+        return page
+    }
+}

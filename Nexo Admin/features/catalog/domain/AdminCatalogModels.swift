@@ -1117,3 +1117,67 @@ struct AdminCatalogArchiveReceipt:Codable,Equatable,Sendable {
     func preview(organizationId:String,item:AdminCatalogControlItem,proposal:AdminCatalogArchiveProposal) async throws -> AdminCatalogArchivePreview
     func confirm(organizationId:String,itemId:String,preview:AdminCatalogArchivePreview,key:String) async throws -> AdminCatalogArchiveReceipt
 }
+
+// Canonical category references and tenant usage
+import Foundation
+
+struct AdminCatalogCategoryAncestor:Codable,Equatable,Identifiable,Sendable {
+    let id:String;let name:String;let status:String;let parentId:String?;let version:Int
+    func validate() throws {
+        guard AdminCatalogControlWire.id(id),!name.isEmpty,name.count<=256,
+              AdminCatalogCategory.statuses.contains(status),version>0,
+              parentId.map(AdminCatalogControlWire.id) ?? true else { throw AdminCatalogControlError.invalidResponse }
+    }
+}
+struct AdminCatalogCategory:Codable,Equatable,Identifiable,Sendable {
+    static let statuses=["DRAFT","ACTIVE","PAUSED","ARCHIVED"]
+    let id:String;let code:String;let name:String;let description:String?;let status:String;let version:Int
+    let parentId:String?;let ancestors:[AdminCatalogCategoryAncestor];let hierarchyState:String;let activePath:Bool
+    let assignedItemCount:Int;let updatedAt:String
+    var statusTitle:String { ["DRAFT":"Borrador","ACTIVE":"Activa","PAUSED":"Pausada","ARCHIVED":"Archivada"][status] ?? status }
+    var hierarchyTitle:String {
+        switch hierarchyState {
+        case "VALID":return activePath ? "Jerarquía activa" : "Contiene categorías inactivas"
+        case "CYCLE":return "Jerarquía circular: requiere revisión"
+        case "DEPTH_LIMIT":return "Jerarquía demasiado extensa: requiere revisión"
+        default:return "Falta una categoría superior: requiere revisión"
+        }
+    }
+    func validate() throws {
+        guard AdminCatalogControlWire.id(id),!code.isEmpty,code.count<=128,!name.isEmpty,name.count<=256,
+              description.map({$0.count<=1024}) ?? true,Self.statuses.contains(status),version>0,assignedItemCount>=0,
+              AdminCatalogControlWire.timestamp(updatedAt) != nil,ancestors.count<=16,
+              Set(ancestors.map(\.id)).count==ancestors.count,!ancestors.contains(where:{$0.id==id}),
+              parentId.map(AdminCatalogControlWire.id) ?? true,
+              ["VALID","CYCLE","DEPTH_LIMIT","MISSING_PARENT"].contains(hierarchyState) else { throw AdminCatalogControlError.invalidResponse }
+        for a in ancestors { try a.validate() }
+        if let first=ancestors.first { guard parentId==first.id else { throw AdminCatalogControlError.invalidResponse } }
+        for (a,b) in zip(ancestors,ancestors.dropFirst()) { guard a.parentId==b.id else { throw AdminCatalogControlError.invalidResponse } }
+        let tail=ancestors.last?.parentId ?? (ancestors.isEmpty ? parentId : nil)
+        switch hierarchyState {
+        case "VALID":guard tail==nil else { throw AdminCatalogControlError.invalidResponse }
+        case "CYCLE":guard let tail,Set(ancestors.map(\.id)+[id]).contains(tail) else { throw AdminCatalogControlError.invalidResponse }
+        case "DEPTH_LIMIT":guard ancestors.count==16,let tail,!Set(ancestors.map(\.id)+[id]).contains(tail) else { throw AdminCatalogControlError.invalidResponse }
+        default:break
+        }
+        guard activePath==(hierarchyState=="VALID" && status=="ACTIVE" && ancestors.allSatisfy({$0.status=="ACTIVE"})) else { throw AdminCatalogControlError.invalidResponse }
+    }
+}
+struct AdminCatalogCategoryPage:Codable,Equatable,Sendable {
+    let schemaVersion:Int;let organizationId:String;let actorMembershipId:String
+    let readOnly:Bool;let canMutate:Bool;let referenceScope:String;let usageScope:String
+    let items:[AdminCatalogCategory];let hasMore:Bool;let nextCursor:String?
+    func validate(organization:String,item:String?=nil,after:String?=nil,limit:Int=25) throws {
+        guard schemaVersion==1,readOnly,!canMutate,!organization.isEmpty,organizationId==organization,
+              AdminCatalogControlWire.id(actorMembershipId),referenceScope=="PLATFORM",usageScope=="ORGANIZATION",
+              (1...50).contains(limit),items.count<=limit,Set(items.map(\.id)).count==items.count,
+              hasMore ? (items.count==limit && nextCursor==items.last?.id) : nextCursor==nil else { throw AdminCatalogControlError.invalidResponse }
+        if let item { guard items.count==1,items[0].id==item,!hasMore,after==nil else { throw AdminCatalogControlError.invalidResponse } }
+        for value in items { try value.validate();if let after { guard value.id>after else { throw AdminCatalogControlError.invalidResponse } } }
+        for (a,b) in zip(items,items.dropFirst()) { guard a.id<b.id else { throw AdminCatalogControlError.invalidResponse } }
+    }
+}
+@MainActor protocol AdminCatalogCategoryRepository {
+    func context(organizationId:String) throws -> String
+    func read(organizationId:String,item:String?,query:String,after:String?) async throws -> AdminCatalogCategoryPage
+}
