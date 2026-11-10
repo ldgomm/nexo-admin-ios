@@ -1181,3 +1181,100 @@ struct AdminCatalogCategoryPage:Codable,Equatable,Sendable {
     func context(organizationId:String) throws -> String
     func read(organizationId:String,item:String?,query:String,after:String?) async throws -> AdminCatalogCategoryPage
 }
+
+// Reviewed category assignment for simple manual items
+import Foundation
+
+enum AdminCatalogClassificationError:Error,LocalizedError {
+    case invalidProposal,invalidResponse,contextChanged,unavailable,rejected(Int)
+    var errorDescription:String? {
+        switch self {
+        case .invalidProposal:return "Selecciona un producto manual simple, una categoría activa y un motivo de al menos tres caracteres."
+        case .invalidResponse:return "No se pudo verificar la respuesta."
+        case .contextChanged:return "La sesión o el negocio cambió. Vuelve a consultar el producto."
+        case .unavailable:return "No se pudo conectar. Inténtalo otra vez."
+        case .rejected(let code):
+            switch code {
+            case 401:return "Tu sesión terminó. Inicia sesión otra vez."
+            case 403:return "No tienes permiso para cambiar la categoría de este producto."
+            case 409:return "El producto o la categoría cambiaron, o necesitan una revisión más amplia. Actualiza los datos."
+            case 429:return "Hay demasiadas revisiones pendientes. Espera unos minutos."
+            default:return "No se pudo preparar el cambio de categoría. Revisa los datos."
+            }
+        }
+    }
+    var knownRejection:Bool { if case .rejected(let code)=self { return [400,401,403,409,413,415,429].contains(code) };return false }
+}
+enum AdminCatalogClassificationWire {
+    static let statuses=["DRAFT","ACTIVE","PAUSED","OUT_OF_STOCK"]
+    static func canReview(_ item:AdminCatalogControlItem)->Bool {
+        statuses.contains(item.status) && ["PRODUCT","SERVICE"].contains(item.type) && item.visibility=="PRIVATE" && item.sourceType=="MANUAL" && item.templateReference==nil && item.globalCatalogId==nil
+    }
+}
+struct AdminCatalogClassificationProposal:Codable,Equatable,Sendable {
+    let expectedVersion:Int;let categoryId:String;let categoryVersion:Int;let reason:String
+    func validate() throws {
+        guard expectedVersion>0,expectedVersion<Int.max,AdminCatalogControlWire.id(categoryId),categoryVersion>0,AdminCatalogPriceWire.reason(reason) else { throw AdminCatalogClassificationError.invalidProposal }
+    }
+}
+struct AdminCatalogClassificationCategory:Codable,Equatable,Sendable {
+    let id:String;let code:String;let name:String;let status:String;let version:Int
+    func validate() throws {
+        guard AdminCatalogControlWire.id(id),!code.isEmpty,code.count<=128,!name.isEmpty,name.count<=256,
+              AdminCatalogCategory.statuses.contains(status),version>0 else { throw AdminCatalogClassificationError.invalidResponse }
+    }
+}
+struct AdminCatalogClassificationCandidate:Codable,Equatable,Sendable {
+    let itemId:String;let name:String;let expectedVersion:Int;let nextVersion:Int
+    let branchId:String?;let branchName:String?;let activityId:String
+    let amount:String;let currency:String;let reason:String
+    let status:String;let visibility:String;let effectiveMode:String;let sourceHash:String;let scopeHash:String;let categoryHash:String
+    let previousCategory:AdminCatalogClassificationCategory?;let category:AdminCatalogClassificationCategory;let categoryPath:[AdminCatalogClassificationCategory]
+    func validate() throws {
+        guard [itemId,activityId].allSatisfy(AdminCatalogControlWire.id),
+              branchId.map(AdminCatalogControlWire.id) ?? true,(branchId == nil)==(branchName == nil),
+              branchName.map({ !$0.isEmpty }) ?? true,
+              !name.isEmpty,name.count<=256,expectedVersion>0,expectedVersion<Int.max,nextVersion==expectedVersion+1,
+              AdminCatalogPriceWire.amount(amount)==amount,currency.range(of:"^[A-Z]{3}$",options:.regularExpression) != nil,
+              AdminCatalogPriceWire.reason(reason),AdminCatalogClassificationWire.statuses.contains(status),
+              category.status=="ACTIVE",visibility=="PRIVATE",effectiveMode=="ON_CONFIRMATION",
+              AdminCatalogPriceWire.hash(sourceHash),AdminCatalogPriceWire.hash(scopeHash),AdminCatalogPriceWire.hash(categoryHash),
+              !categoryPath.isEmpty,categoryPath.count<=17,categoryPath.first==category,
+              Set(categoryPath.map(\.id)).count==categoryPath.count,categoryPath.allSatisfy({$0.status=="ACTIVE"}),
+              previousCategory?.id != category.id else { throw AdminCatalogClassificationError.invalidResponse }
+        try category.validate();try previousCategory?.validate();for value in categoryPath { try value.validate() }
+    }
+}
+struct AdminCatalogClassificationPreview:Codable,Equatable,Sendable {
+    let schemaVersion:Int;let organizationId:String;let previewId:String;let previewHash:String;let expiresAt:String
+    let candidate:AdminCatalogClassificationCandidate;let assigned:Bool
+    func validate(organization:String,item:AdminCatalogControlItem,proposal:AdminCatalogClassificationProposal,now:Date=Date()) throws {
+        try candidate.validate();try proposal.validate()
+        guard schemaVersion==1,organizationId==organization,!assigned,AdminCatalogPriceWire.uuid(previewId),AdminCatalogPriceWire.hash(previewHash),
+              let expiry=AdminCatalogControlWire.timestamp(expiresAt),expiry>now,expiry.timeIntervalSince(now)<=330,
+              AdminCatalogClassificationWire.canReview(item),candidate.status==item.status,
+              candidate.category.id==proposal.categoryId,candidate.category.version==proposal.categoryVersion,
+              candidate.itemId==item.id,candidate.name==item.localName,candidate.expectedVersion==item.version,candidate.expectedVersion==proposal.expectedVersion,
+              candidate.amount==AdminCatalogPriceWire.amount(item.priceAmount),candidate.currency==item.currency,candidate.reason==proposal.reason,
+              candidate.branchId==item.branchId,candidate.branchName==item.branchName,candidate.activityId==item.activityId else { throw AdminCatalogClassificationError.invalidResponse }
+    }
+}
+struct AdminCatalogClassificationReceipt:Codable,Equatable,Sendable {
+    let schemaVersion:Int;let organizationId:String;let itemId:String;let previewId:String;let previewHash:String;let requestKey:String
+    let commandId:String;let auditId:String;let catalogRevision:String;let catalogRevisionId:String
+    let previousVersion:Int;let version:Int;let candidate:AdminCatalogClassificationCandidate;let effectiveAt:String;let assigned:Bool
+    func validate(organization:String,preview:AdminCatalogClassificationPreview,key:String) throws {
+        try candidate.validate()
+        guard schemaVersion==1,organizationId==organization,organizationId==preview.organizationId,assigned,candidate==preview.candidate,
+              itemId==candidate.itemId,previousVersion==candidate.expectedVersion,version==candidate.nextVersion,
+              previewId==preview.previewId,previewHash==preview.previewHash,requestKey==key,
+              [key,commandId,auditId,catalogRevisionId].allSatisfy(AdminCatalogPriceWire.uuid),
+              catalogRevision.range(of:"^category:[1-9][0-9]*:[0-9a-f]{32}$",options:.regularExpression) != nil,
+              AdminCatalogControlWire.timestamp(effectiveAt) != nil else { throw AdminCatalogClassificationError.invalidResponse }
+    }
+}
+@MainActor protocol AdminCatalogClassificationRepository {
+    func context(organizationId:String) throws -> String
+    func preview(organizationId:String,item:AdminCatalogControlItem,proposal:AdminCatalogClassificationProposal) async throws -> AdminCatalogClassificationPreview
+    func confirm(organizationId:String,itemId:String,preview:AdminCatalogClassificationPreview,key:String) async throws -> AdminCatalogClassificationReceipt
+}

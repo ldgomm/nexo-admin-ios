@@ -432,7 +432,8 @@ struct AdminBusinessHomeView: View {
                 canChangePrices: sessionStore.effectivePermissions.contains("catalog.price.manage"),
                 canAdopt: sessionStore.effectivePermissions.contains("catalog.adopt"),
                 canPublish: sessionStore.effectivePermissions.contains("catalog.local.publish"),
-                canArchive: sessionStore.effectivePermissions.contains("catalog.local.archive"))
+                canArchive: sessionStore.effectivePermissions.contains("catalog.local.archive"),
+                canChangeCategory: sessionStore.effectivePermissions.contains("catalog.category.change"))
                 .id(organization + "|" + (sessionStore.currentUser?.id ?? "") + "|" + (sessionStore.currentSession?.id ?? "") + "|" +
                     sessionStore.effectivePermissions.sorted().joined(separator: ","))
         } else { Text("Selecciona un negocio para consultar su catálogo.") }

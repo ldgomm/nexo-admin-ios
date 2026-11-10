@@ -262,7 +262,10 @@ struct AdminCatalogControlView: View {
     let canChangePrices: Bool
     let canAdopt: Bool
     let canPublish: Bool
+    let canChangeCategory: Bool
     let canArchive: Bool
+    @Environment(\.adminCatalogClassificationRepository) private var classificationRepository
+    @State private var classificationItem: AdminCatalogControlItem?
     @Environment(\.adminCatalogArchiveRepository) private var archiveRepository
     @Environment(\.adminCatalogCategoryRepository) private var categoryRepository
     @State private var archiveItem: AdminCatalogControlItem?
@@ -274,8 +277,8 @@ struct AdminCatalogControlView: View {
     @StateObject private var model: AdminCatalogControlViewModel
     @State private var query=""
     @Environment(\.scenePhase) private var scenePhase
-    init(repository: any AdminCatalogControlRepository,organizationId: String,itemId: String?=nil,canChangePrices: Bool=false,canAdopt: Bool=false,canPublish: Bool=false,canArchive: Bool=false) {
-        self.repository=repository;self.organizationId=organizationId;self.itemId=itemId;self.canChangePrices=canChangePrices;self.canAdopt=canAdopt;self.canPublish=canPublish;self.canArchive=canArchive
+    init(repository: any AdminCatalogControlRepository,organizationId: String,itemId: String?=nil,canChangePrices: Bool=false,canAdopt: Bool=false,canPublish: Bool=false,canArchive: Bool=false,canChangeCategory: Bool=false) {
+        self.repository=repository;self.organizationId=organizationId;self.itemId=itemId;self.canChangePrices=canChangePrices;self.canAdopt=canAdopt;self.canPublish=canPublish;self.canArchive=canArchive;self.canChangeCategory=canChangeCategory
         _model=StateObject(wrappedValue:AdminCatalogControlViewModel(repository:repository))
     }
     var body: some View {
@@ -320,6 +323,9 @@ struct AdminCatalogControlView: View {
                         if canPublish,publicationRepository != nil,item.effectiveNow,item.status=="DRAFT",item.sourceType=="ADOPTED",item.visibility=="PRIVATE" {
                             Button("Activar en catálogo") { publicationItem=item }
                         }
+                        if canChangeCategory,classificationRepository != nil,categoryRepository != nil,AdminCatalogClassificationWire.canReview(item) {
+                            Button("Cambiar categoría") { classificationItem=item }
+                        }
                         if canArchive,archiveRepository != nil,AdminCatalogArchiveWire.canReview(item) {
                             Button("Retirar del catálogo",role:.destructive) { archiveItem=item }
                         }
@@ -356,7 +362,12 @@ struct AdminCatalogControlView: View {
         }
         .navigationDestination(for:AdminCatalogControlRoute.self) { route in
             switch route {
-            case .item(let id): AdminCatalogControlView(repository:repository,organizationId:organizationId,itemId:id,canChangePrices:canChangePrices,canAdopt:canAdopt,canPublish:canPublish,canArchive:canArchive)
+            case .item(let id): AdminCatalogControlView(repository:repository,organizationId:organizationId,itemId:id,canChangePrices:canChangePrices,canAdopt:canAdopt,canPublish:canPublish,canArchive:canArchive,canChangeCategory:canChangeCategory)
+            }
+        }
+        .sheet(item:$classificationItem,onDismiss: { reload() }) { item in
+            if let repository=classificationRepository,let categories=categoryRepository {
+                AdminCatalogClassificationView(repository:repository,categories:categories,organizationId:organizationId,item:item)
             }
         }
         .sheet(item:$archiveItem,onDismiss: { reload() }) { item in
@@ -1208,4 +1219,203 @@ struct AdminCatalogCategoryView:View {
         .onDisappear { model.invalidate() }
     }
     private func reload() { Task { await model.load(organization:organizationId,item:categoryId,query:query) } }
+}
+
+// Reviewed category assignment for simple manual items
+import SwiftUI
+import Combine
+
+private struct AdminCatalogClassificationRepositoryKey:EnvironmentKey { static let defaultValue:(any AdminCatalogClassificationRepository)?=nil }
+extension EnvironmentValues {
+    var adminCatalogClassificationRepository:(any AdminCatalogClassificationRepository)? {
+        get { self[AdminCatalogClassificationRepositoryKey.self] }
+        set { self[AdminCatalogClassificationRepositoryKey.self]=newValue }
+    }
+}
+@MainActor final class AdminCatalogClassificationAttempts {
+    struct Attempt { let preview:AdminCatalogClassificationPreview;let key:String }
+    static let shared=AdminCatalogClassificationAttempts()
+    var values:[String:Attempt]=[:]
+}
+@MainActor final class AdminCatalogClassificationViewModel:ObservableObject {
+    enum Phase:Equatable { case editing,preparing,review,confirming,uncertain,receipt,blocked }
+    @Published private(set) var phase:Phase = .editing
+    @Published private(set) var preview:AdminCatalogClassificationPreview?
+    @Published private(set) var receipt:AdminCatalogClassificationReceipt?
+    @Published private(set) var message:String?
+    private(set) var key:String?
+    private let repository:any AdminCatalogClassificationRepository
+    private let attempts:AdminCatalogClassificationAttempts
+    private var frozen:String?
+    private var generation=0
+    init(repository:any AdminCatalogClassificationRepository,attempts:AdminCatalogClassificationAttempts? = nil) { self.repository=repository;self.attempts=attempts ?? .shared }
+    var busy:Bool { phase == .preparing || phase == .confirming }
+    private func storageKey(_ context:String,_ item:String)->String { context+"|"+item }
+    func restore(organization:String,item:AdminCatalogControlItem) {
+        guard phase == .editing else { return }
+        do {
+            let context=try repository.context(organizationId:organization)
+            if let pending=attempts.values[storageKey(context,item.id)] {
+                frozen=context;preview=pending.preview;key=pending.key;phase = .uncertain;message="Hay una confirmación sin verificar. Comprueba su resultado antes de preparar otro cambio."
+            }
+        } catch { block(error) }
+    }
+    func prepare(organization:String,item:AdminCatalogControlItem,category:AdminCatalogCategory,reason:String) async {
+        guard phase == .editing else { return }
+        restore(organization:organization,item:item);guard phase == .editing else { return }
+        generation+=1;let request=generation;phase = .preparing;message=nil
+        do {
+            guard AdminCatalogClassificationWire.canReview(item) else { throw AdminCatalogClassificationError.invalidProposal }
+            try category.validate();guard category.activePath else { throw AdminCatalogClassificationError.invalidProposal }
+            let proposal=AdminCatalogClassificationProposal(expectedVersion:item.version,categoryId:category.id,categoryVersion:category.version,reason:reason.trimmingCharacters(in:.whitespacesAndNewlines))
+            try proposal.validate();let context=try repository.context(organizationId:organization)
+            let value=try await repository.preview(organizationId:organization,item:item,proposal:proposal)
+            guard request==generation else { return }
+            guard try repository.context(organizationId:organization)==context,!Task.isCancelled else { throw AdminCatalogClassificationError.contextChanged }
+            try value.validate(organization:organization,item:item,proposal:proposal)
+            guard value.candidate.category.name==category.name,value.candidate.category.code==category.code,
+                  value.candidate.categoryPath.map(\.id)==[category.id]+category.ancestors.map(\.id),
+                  value.candidate.categoryPath.map(\.version)==[category.version]+category.ancestors.map(\.version) else { throw AdminCatalogClassificationError.invalidResponse }
+            frozen=context;preview=value;key=UUID().uuidString.lowercased();phase = .review
+        } catch {
+            guard request==generation else { return }
+            preview=nil;key=nil;frozen=nil
+            if case AdminCatalogClassificationError.contextChanged=error { block(error) }
+            else { phase = .editing;message=(error as? LocalizedError)?.errorDescription ?? AdminCatalogClassificationError.unavailable.errorDescription }
+        }
+    }
+    func edit() { guard phase == .review else { return };generation+=1;preview=nil;key=nil;frozen=nil;message=nil;phase = .editing }
+    func confirm(organization:String,item:AdminCatalogControlItem) async {
+        guard phase == .review || phase == .uncertain,let preview,let key,let frozen else { return }
+        let retry=phase == .uncertain
+        if !retry && (AdminCatalogControlWire.timestamp(preview.expiresAt).map { $0<=Date() } ?? true) {
+            edit();message="La vista previa venció. Prepara una nueva revisión.";return
+        }
+        generation+=1;let request=generation;phase = .confirming;message=nil
+        do {
+            guard try repository.context(organizationId:organization)==frozen else { throw AdminCatalogClassificationError.contextChanged }
+            attempts.values[storageKey(frozen,item.id)] = .init(preview:preview,key:key)
+            let value=try await repository.confirm(organizationId:organization,itemId:item.id,preview:preview,key:key)
+            guard request==generation else { return }
+            guard try repository.context(organizationId:organization)==frozen,!Task.isCancelled else { throw AdminCatalogClassificationError.contextChanged }
+            try value.validate(organization:organization,preview:preview,key:key)
+            attempts.values.removeValue(forKey:storageKey(frozen,item.id));receipt=value;phase = .receipt
+        } catch {
+            guard request==generation else { return }
+            if case AdminCatalogClassificationError.contextChanged=error {
+                attempts.values.removeValue(forKey:storageKey(frozen,item.id));block(error)
+            } else if let known=error as? AdminCatalogClassificationError,known.knownRejection {
+                attempts.values.removeValue(forKey:storageKey(frozen,item.id));block(known)
+            } else {
+                phase = .uncertain;message="No se pudo verificar la confirmación. Comprueba el resultado con el mismo intento."
+            }
+        }
+    }
+    func checkContext(organization:String,item:AdminCatalogControlItem) {
+        guard let frozen else { return }
+        do { guard try repository.context(organizationId:organization)==frozen else { throw AdminCatalogClassificationError.contextChanged } }
+        catch { attempts.values.removeValue(forKey:storageKey(frozen,item.id));block(error) }
+    }
+    private func block(_ error:Error) {
+        generation+=1;preview=nil;receipt=nil;key=nil;frozen=nil;phase = .blocked
+        message=(error as? LocalizedError)?.errorDescription ?? AdminCatalogClassificationError.contextChanged.errorDescription
+    }
+}
+struct AdminCatalogClassificationView:View {
+    let organizationId:String;let item:AdminCatalogControlItem
+    @StateObject private var model:AdminCatalogClassificationViewModel
+    @StateObject private var categories:AdminCatalogCategoryViewModel
+    @State private var reason=""
+    @State private var query=""
+    @State private var selected:AdminCatalogCategory?
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    init(repository:any AdminCatalogClassificationRepository,categories:any AdminCatalogCategoryRepository,organizationId:String,item:AdminCatalogControlItem) {
+        self.organizationId=organizationId;self.item=item
+        _model=StateObject(wrappedValue:AdminCatalogClassificationViewModel(repository:repository))
+        _categories=StateObject(wrappedValue:AdminCatalogCategoryViewModel(repository:categories))
+    }
+    var body:some View {
+        NavigationStack {
+            Form {
+                Section(item.name) {
+                    LabeledContent("Precio",value:item.priceText)
+                    Text("Cambiar la categoría conserva el precio, la unidad y las operaciones anteriores. Los productos con variantes o atributos necesitan una revisión adicional.").font(.footnote).foregroundStyle(.secondary)
+                }
+                if model.phase == .editing || model.phase == .preparing {
+                    Section("Elegir categoría") {
+                        TextField("Buscar categoría o código",text:$query).submitLabel(.search).onSubmit { search() }
+                        Button("Buscar") { search() }.disabled(categories.isLoading)
+                        if let selected { LabeledContent("Seleccionada",value:selected.name) }
+                        if categories.isLoading { ProgressView("Consultando categorías…") }
+                        if let message=categories.message { Text(message).foregroundStyle(.orange) }
+                        if categories.verified && categories.items.isEmpty { Text("No hay categorías para esta búsqueda.") }
+                        ForEach(categories.items) { category in
+                            Button { selected=category } label: {
+                                VStack(alignment:.leading,spacing:4) {
+                                    Text(category.name)
+                                    Text(category.statusTitle+" · "+category.hierarchyTitle).font(.caption).foregroundStyle(.secondary)
+                                }
+                            }.disabled(!category.activePath)
+                        }
+                        if categories.nextCursor != nil {
+                            Button("Cargar más categorías") { Task { await categories.load(organization:organizationId,query:query,more:true) } }.disabled(categories.isLoading)
+                        }
+                    }.disabled(model.busy)
+                    Section("Motivo") {
+                        TextField("Motivo del cambio",text:$reason,axis:.vertical).lineLimit(2...5)
+                        Button("Preparar vista previa") {
+                            guard let selected else { return }
+                            Task { await model.prepare(organization:organizationId,item:item,category:selected,reason:reason) }
+                        }.disabled(selected==nil || categories.isLoading || !categories.verified)
+                    }.disabled(model.busy)
+                }
+                if let preview=model.preview,model.phase != .receipt {
+                    Section("Revisar cambio") {
+                        LabeledContent("Categoría actual",value:preview.candidate.previousCategory?.name ?? "Sin categoría")
+                        LabeledContent("Nueva categoría",value:preview.candidate.category.name)
+                        Text(preview.candidate.categoryPath.reversed().map(\.name).joined(separator:" / ")).font(.footnote)
+                        LabeledContent("Precio conservado",value:preview.candidate.currency+" "+preview.candidate.amount)
+                        LabeledContent("Sucursal",value:preview.candidate.branchName ?? "Compartido en la actividad")
+                        Text(preview.candidate.reason)
+                        if model.phase == .review {
+                            Button("Confirmar categoría") { confirm() }
+                            Button("Editar propuesta") { model.edit();search() }
+                        } else if model.phase == .uncertain {
+                            Button("Comprobar confirmación") { confirm() }
+                        }
+                    }.disabled(model.busy)
+                }
+                if let receipt=model.receipt {
+                    Section("Categoría actualizada") {
+                        LabeledContent("Categoría",value:receipt.candidate.category.name)
+                        Text("El cambio quedó registrado.")
+                        LabeledContent("Versión",value:String(receipt.version))
+                        Button("Volver al producto") { dismiss() }
+                    }
+                }
+                if model.busy { ProgressView(model.phase == .preparing ? "Preparando revisión…" : "Confirmando categoría…") }
+                if let message=model.message { Text(message).foregroundStyle(.orange) }
+                if model.phase == .blocked { Button("Volver y actualizar producto") { dismiss() } }
+            }
+            .navigationTitle("Cambiar categoría").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if !model.busy && model.phase != .uncertain {
+                    ToolbarItem(placement:.cancellationAction) { Button("Cerrar") { dismiss() } }
+                }
+            }
+        }
+        .interactiveDismissDisabled(model.busy || model.phase == .uncertain)
+        .task {
+            model.restore(organization:organizationId,item:item)
+            if model.phase == .editing { await categories.load(organization:organizationId) }
+        }
+        .onChange(of:scenePhase) { _,phase in
+            if phase == .active { model.checkContext(organization:organizationId,item:item);if model.phase == .editing { search() } }
+            else { selected=nil;categories.invalidate() }
+        }
+        .onChange(of:query) { _,_ in selected=nil;categories.invalidate() }
+    }
+    private func search() { selected=nil;Task { await categories.load(organization:organizationId,query:query) } }
+    private func confirm() { Task { await model.confirm(organization:organizationId,item:item) } }
 }
