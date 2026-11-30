@@ -186,7 +186,8 @@ class AdminInventoryViewModelTests: XCTestCase {
                 warehouseId: nil,
                 reasonCode: "ADMIN_MANUAL_ADJUSTMENT",
                 unitCost: "6.50",
-                requestId: "request_1"
+                requestId: "request_1",
+                balanceId: original.id
             )
         )
 
@@ -194,7 +195,7 @@ class AdminInventoryViewModelTests: XCTestCase {
         XCTAssertEqual(repository.adjustmentRequests.first?.branchId, "br_main")
         XCTAssertEqual(repository.adjustmentRequests.first?.kind, .set)
         XCTAssertEqual(repository.adjustmentRequests.first?.requestId, "request_1")
-        XCTAssertEqual(viewModel.movements(catalogItemId: "item_1").first?.balanceTransitionTitle, "0 unidades → 12 unidades")
+        XCTAssertEqual(viewModel.movements(balanceId: original.id).first?.balanceTransitionTitle, "0 unidades → 12 unidades")
         XCTAssertEqual(viewModel.successMessage, "Stock actualizado y movimiento auditado.")
     }
 
@@ -242,11 +243,11 @@ class AdminInventoryViewModelTests: XCTestCase {
         await model.loadMovements(for: item)
         await model.exportConsolidatedKardex()
         XCTAssertEqual(model.items, [item])
-        XCTAssertEqual(model.movements(catalogItemId: item.catalogItemId), [movement])
+        XCTAssertEqual(model.movements(balanceId: item.id), [movement])
         XCTAssertEqual(model.downloadedKardexFile, file)
         model.selectedBranchId = "br_other"
         XCTAssertTrue(model.items.isEmpty)
-        XCTAssertTrue(model.movementsByCatalogItem.isEmpty)
+        XCTAssertTrue(model.movementsByBalance.isEmpty)
         XCTAssertNil(model.downloadedKardexFile)
         XCTAssertNil(model.successMessage)
         XCTAssertEqual(model.readiness.total, 0)
@@ -296,7 +297,7 @@ class AdminInventoryViewModelTests: XCTestCase {
         let old = Task { await model.loadMovements(for: item) }; await delay.started()
         model.selectedBranchId = "br_other"; await model.refresh(); await model.loadMovements(for: item)
         await delay.release(); await old.value
-        XCTAssertTrue(model.movements(catalogItemId: item.catalogItemId).isEmpty)
+        XCTAssertTrue(model.movements(balanceId: item.id).isEmpty)
     }
 
     func testPreviousKardexCannotReplaceNewExportOrClearItsBusyState() async {
@@ -325,17 +326,18 @@ class AdminInventoryViewModelTests: XCTestCase {
     func testCompletedAdjustmentDoesNotPublishIntoNewBranch() async {
         let delay = InventoryTestPause(), changed = scopeItem("producto-ajustado")
         let movement = inventoryMovement(catalogItemId: changed.catalogItemId, before: "1", after: "2")
-        let model = scopeModel(InventoryScopeRepository(adjustment: { _ in
+        let model = scopeModel(InventoryScopeRepository(list: { _, _ in [changed] }, adjustment: { _ in
             await delay.park()
             return AdminInventoryAdjustmentResult(balance: changed, movement: movement, idempotencyReplayed: false)
         }))
+        await model.refresh()
         let original = scopeAdjustment(branch: "br_main", product: changed.catalogItemId)
         let saving = Task { await model.adjust(original) }; await delay.started()
         model.selectedBranchId = "br_other"
         await delay.release(); let accepted = await saving.value
         XCTAssertTrue(accepted)
         XCTAssertTrue(model.items.isEmpty)
-        XCTAssertTrue(model.movementsByCatalogItem.isEmpty)
+        XCTAssertTrue(model.movementsByBalance.isEmpty)
         XCTAssertNil(model.successMessage)
         XCTAssertFalse(model.isSaving)
     }
@@ -371,7 +373,7 @@ class AdminInventoryViewModelTests: XCTestCase {
     }
 
     private func scopeAdjustment(branch: String, product: String) -> AdminInventoryAdjustmentInput {
-        AdminInventoryAdjustmentInput(branchId: branch, catalogItemId: product, kind: .set, quantity: "2", reason: "Conteo", notes: nil, unitCode: "unit", allowNegativeStock: false, warehouseId: nil, reasonCode: nil, unitCost: nil, requestId: "scope-test")
+        AdminInventoryAdjustmentInput(branchId: branch, catalogItemId: product, kind: .set, quantity: "2", reason: "Conteo", notes: nil, unitCode: "unit", allowNegativeStock: false, warehouseId: nil, reasonCode: nil, unitCost: nil, requestId: "scope-test", balanceId: product)
     }
 
     private func scopeModel(_ repository: any AdminInventoryRepository) -> AdminInventoryViewModel {
@@ -489,13 +491,15 @@ private func inventoryItem(
     quantity: String,
     tracksInventory: Bool,
     hasStockProfile: Bool,
-    status: String
+    status: String,
+    balanceId: String? = nil,
+    warehouse: String? = nil
 ) -> AdminInventoryItem {
     AdminInventoryItem(
-        id: id,
+        id: balanceId ?? id,
         catalogItemId: id,
         branchId: hasStockProfile ? "br_main" : nil,
-        warehouseId: nil,
+        warehouseId: warehouse,
         name: name,
         sku: sku,
         barcode: nil,
@@ -520,12 +524,12 @@ private func inventoryItem(
     )
 }
 
-private func inventoryMovement(catalogItemId: String, before: String, after: String) -> AdminInventoryMovement {
+private func inventoryMovement(catalogItemId: String, before: String, after: String, warehouse: String? = nil, id: String = "mov_1") -> AdminInventoryMovement {
     AdminInventoryMovement(
-        id: "mov_1",
+        id: id,
         branchId: "br_main",
         catalogItemId: catalogItemId,
-        warehouseId: nil,
+        warehouseId: warehouse,
         type: "manual_adjustment",
         direction: "in",
         quantity: after,
@@ -795,6 +799,10 @@ private final class InventoryPageFixture: @unchecked Sendable {
         try await api.listInventory(branchId: "matriz", activityId: "restaurante", query: query)
     }
 
+    func adjust(_ input: AdminInventoryAdjustmentInput) async throws -> AdminInventoryAdjustmentResult {
+        try await RemoteAdminInventoryRepository(api: api).adjust(input)
+    }
+
     func close() {
         InventoryPageURLProtocol.register(host, handler: nil)
         session.invalidateAndCancel()
@@ -829,4 +837,113 @@ private final class InventoryPageURLProtocol: URLProtocol, @unchecked Sendable {
         } catch { client?.urlProtocol(self, didFailWithError: error) }
     }
     override func stopLoading() { }
+}
+
+extension AdminInventoryViewModelTests {
+    private func balance(_ number: Int, warehouse: String, quantity: String = "4") -> AdminInventoryItem {
+        inventoryItem(id: "cafe", name: "Café", quantity: quantity, tracksInventory: true, hasStockProfile: true,
+                      status: "available", balanceId: inventoryBalanceID(number), warehouse: warehouse)
+    }
+
+    private func command(_ item: AdminInventoryItem) -> AdminInventoryAdjustmentInput {
+        AdminInventoryAdjustmentInput(branchId: "br_main", catalogItemId: item.catalogItemId,
+                kind: .increase, quantity: "2", reason: "Conteo", notes: nil, unitCode: item.stockUnit,
+                allowNegativeStock: false, warehouseId: item.warehouseId, reasonCode: nil, unitCost: nil,
+                requestId: UUID().uuidString.lowercased(), balanceId: item.id)
+    }
+
+    func testDetailUsesSelectedBalanceWhenOneProductHasTwoWarehouses() async throws {
+        let a = balance(1, warehouse: "principal"), b = balance(2, warehouse: "cocina", quantity: "12")
+        let repo = AdminInventoryTestRepository(items: [a,b])
+        let model = makeViewModel(repository: repo)
+        await model.refresh()
+        XCTAssertEqual(model.item(balanceId: b.id), b)
+        XCTAssertEqual(model.item(balanceId: a.id), a)
+        XCTAssertNil(model.item(balanceId: a.catalogItemId))
+    }
+
+    func testInterleavedWarehouseHistoriesStayWithTheirOwnBalances() async {
+        let a = balance(1, warehouse: "principal"), b = balance(2, warehouse: "cocina")
+        let first = inventoryMovement(catalogItemId: a.catalogItemId, before: "1", after: "2", warehouse: a.warehouseId, id: "m1")
+        let second = inventoryMovement(catalogItemId: b.catalogItemId, before: "7", after: "9", warehouse: b.warehouseId, id: "m2")
+        let old = InventoryTestPause()
+        let repo = WarehouseHistoryRepository(items: [a,b]) { warehouse in
+            if warehouse == a.warehouseId { await old.park() }
+            return [first,second]
+        }
+        let model = scopeModel(repo)
+        await model.refresh()
+        let task = Task { await model.loadMovements(for: a) }
+        await old.started()
+        await model.loadMovements(for: b)
+        XCTAssertEqual(model.movements(balanceId: b.id), [second])
+        await old.release()
+        await task.value
+        XCTAssertEqual(model.movements(balanceId: a.id), [first])
+        XCTAssertEqual(model.movements(balanceId: b.id), [second])
+    }
+
+    func testMismatchedWarehouseOrMissingBalanceStopsBeforePosting() async {
+        let a = balance(1, warehouse: "principal"), b = balance(2, warehouse: "cocina")
+        let repo = AdminInventoryTestRepository(items: [a,b])
+        let model = makeViewModel(repository: repo)
+        await model.refresh()
+        var wrong = command(b)
+        wrong.warehouseId = a.warehouseId
+        let postedWrong = await model.adjust(wrong)
+        var missing = command(b)
+        missing.balanceId = nil
+        let postedMissing = await model.adjust(missing)
+        XCTAssertFalse(postedWrong)
+        XCTAssertFalse(postedMissing)
+        XCTAssertTrue(repo.adjustmentRequests.isEmpty)
+    }
+
+    func testAdjustmentReceiptForAnotherWarehouseIsDiscarded() async {
+        let a = balance(1, warehouse: "principal"), b = balance(2, warehouse: "cocina")
+        let movement = inventoryMovement(catalogItemId: a.catalogItemId, before: "4", after: "6", warehouse: a.warehouseId)
+        let repo = AdminInventoryTestRepository(items: [a,b], adjustmentResult:
+                AdminInventoryAdjustmentResult(balance: a, movement: movement, idempotencyReplayed: false))
+        let model = makeViewModel(repository: repo)
+        await model.refresh()
+        let ok = await model.adjust(command(b))
+        XCTAssertFalse(ok)
+        XCTAssertEqual(repo.adjustmentRequests.first?.balanceId, b.id)
+        XCTAssertEqual(model.item(balanceId: b.id), b)
+        XCTAssertTrue(model.movements(balanceId: b.id).isEmpty)
+        XCTAssertNil(model.successMessage)
+    }
+
+    func testRemoteAdjustmentPostsToBalanceURLWithSelectedWarehouseAndOriginalKey() async throws {
+        let b = balance(2, warehouse: "cocina")
+        let input = command(b)
+        let fixture = InventoryPageFixture { request in
+            XCTAssertEqual(request.url?.path, "/api/v1/business/inventory/balances/\(b.id)/adjustments")
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Idempotency-Key"), input.requestId)
+            let dto: [String: Any] = [
+                "balance": ["id": b.id, "itemId": b.catalogItemId, "warehouseId": "cocina", "branchId": "br_main"],
+                "movement": ["id": "m2", "inventoryItemId": b.catalogItemId, "catalogItemId": b.catalogItemId,
+                             "quantity": ["quantity": "2.25", "unitCode": "kg"], "warehouseId": "cocina", "branchId": "br_main",
+                             "occurredAt": "2026-11-30T12:00:00Z"], "idempotencyReplayed": false
+            ]
+            return (200, try JSONSerialization.data(withJSONObject: dto))
+        }
+        defer { fixture.close() }
+        let response = try await fixture.adjust(input)
+        XCTAssertEqual(response.balance.id, b.id)
+        XCTAssertEqual(response.movement.warehouseId, b.warehouseId)
+        XCTAssertEqual(response.movement.quantity, "2.25")
+        XCTAssertEqual(response.movement.unitCode, "kg")
+        XCTAssertEqual(fixture.requests, 1)
+    }
+}
+
+private struct WarehouseHistoryRepository: AdminInventoryRepository {
+    let items: [AdminInventoryItem]
+    let rows: @Sendable (String?) async -> [AdminInventoryMovement]
+    func listInventory(branchId: String?, activityId: String, query: String?) async throws -> [AdminInventoryItem] { items }
+    func listMovements(branchId: String, catalogItemId: String, warehouseId: String?) async throws -> [AdminInventoryMovement] { await rows(warehouseId) }
+    func updatePolicy(catalogItemId: String, input: AdminInventoryPolicyInput) async throws { throw URLError(.unsupportedURL) }
+    func adjust(_ input: AdminInventoryAdjustmentInput) async throws -> AdminInventoryAdjustmentResult { throw URLError(.unsupportedURL) }
 }

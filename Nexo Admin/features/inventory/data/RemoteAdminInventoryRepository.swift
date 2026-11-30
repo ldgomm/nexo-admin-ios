@@ -57,7 +57,8 @@ struct RemoteAdminInventoryRepository: AdminInventoryRepository {
                 allowNegativeStock: input.allowNegativeStock,
                 warehouseId: input.warehouseId,
                 reasonCode: input.reasonCode,
-                unitCost: input.unitCost
+                unitCost: input.unitCost,
+                balanceId: input.balanceId
             )
         )
         return AdminInventoryAdjustmentResult(

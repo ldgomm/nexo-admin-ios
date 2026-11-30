@@ -22,7 +22,7 @@ class AdminInventoryViewModel: ObservableObject {
     @Published var query = ""
     @Published var selectedFilter: AdminInventoryFilter = .all
     @Published private(set) var items: [AdminInventoryItem] = []
-    @Published private(set) var movementsByCatalogItem: [String: [AdminInventoryMovement]] = [:]
+    @Published private(set) var movementsByBalance: [String: [AdminInventoryMovement]] = [:]
     @Published private(set) var isLoading = false
     @Published private(set) var isSaving = false
     @Published private(set) var isExportingKardex = false
@@ -120,12 +120,12 @@ class AdminInventoryViewModel: ObservableObject {
         return "La salud resume todos los productos de la actividad y sucursal seleccionadas."
     }
 
-    func item(catalogItemId: String) -> AdminInventoryItem? {
-        items.first(where: { $0.catalogItemId == catalogItemId })
+    func item(balanceId: String) -> AdminInventoryItem? {
+        items.first(where: { $0.id == balanceId })
     }
 
-    func movements(catalogItemId: String) -> [AdminInventoryMovement] {
-        movementsByCatalogItem[catalogItemId] ?? []
+    func movements(balanceId: String) -> [AdminInventoryMovement] {
+        movementsByBalance[balanceId] ?? []
     }
 
     private func resetInventoryContext() {
@@ -133,7 +133,7 @@ class AdminInventoryViewModel: ObservableObject {
         currentRefresh = nil
         movementRequests.removeAll()
         items = []
-        movementsByCatalogItem = [:]
+        movementsByBalance = [:]
         downloadedKardexFile = nil
         isLoading = false
         isExportingKardex = false
@@ -176,6 +176,9 @@ class AdminInventoryViewModel: ObservableObject {
                 query: nil
             )
             guard currentRefresh == request, !Task.isCancelled else { return }
+            let liveIDs = Set(result.map(\.id))
+            movementsByBalance = movementsByBalance.filter { liveIDs.contains($0.key) }
+            movementRequests = movementRequests.filter { liveIDs.contains($0.key) }
             items = result.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
         } catch {
             guard currentRefresh == request, !Task.isCancelled else { return }
@@ -184,12 +187,12 @@ class AdminInventoryViewModel: ObservableObject {
     }
 
     func loadMovements(for item: AdminInventoryItem) async {
-        guard canView, self.item(catalogItemId: item.catalogItemId) == item else { return }
+        guard canView, self.item(balanceId: item.id) == item else { return }
         let request = UUID()
-        movementRequests[item.catalogItemId] = request
+        movementRequests[item.id] = request
         defer {
-            if movementRequests[item.catalogItemId] == request {
-                movementRequests[item.catalogItemId] = nil
+            if movementRequests[item.id] == request {
+                movementRequests[item.id] = nil
             }
         }
         do {
@@ -198,10 +201,12 @@ class AdminInventoryViewModel: ObservableObject {
                 catalogItemId: item.catalogItemId,
                 warehouseId: item.warehouseId
             )
-            guard movementRequests[item.catalogItemId] == request, !Task.isCancelled else { return }
-            movementsByCatalogItem[item.catalogItemId] = result
+            guard movementRequests[item.id] == request, !Task.isCancelled else { return }
+            movementsByBalance[item.id] = result.filter {
+                $0.catalogItemId == item.catalogItemId && $0.branchId == selectedBranchId && $0.warehouseId == item.warehouseId
+            }
         } catch {
-            guard movementRequests[item.catalogItemId] == request, !Task.isCancelled else { return }
+            guard movementRequests[item.id] == request, !Task.isCancelled else { return }
             errorMessage = error.userFriendlyMessage
         }
     }
@@ -291,6 +296,12 @@ class AdminInventoryViewModel: ObservableObject {
             errorMessage = "Selecciona el producto en la sucursal actual antes de ajustar existencias."
             return false
         }
+        guard let balanceId = input.balanceId, let selected = item(balanceId: balanceId),
+              selected.catalogItemId == input.catalogItemId, selected.branchId == selectedBranchId,
+              selected.warehouseId == input.warehouseId else {
+            errorMessage = "Actualiza el inventario y selecciona el saldo de la bodega antes de ajustar."
+            return false
+        }
         guard validPositiveNumber(input.quantity) else {
             errorMessage = "La cantidad debe ser un número mayor que cero."
             return false
@@ -309,13 +320,21 @@ class AdminInventoryViewModel: ObservableObject {
         do {
             let result = try await repository.adjust(input)
             guard contextID == context else { return true }
+            guard result.balance.id == balanceId, result.balance.catalogItemId == selected.catalogItemId,
+                  result.balance.branchId == selected.branchId, result.balance.warehouseId == selected.warehouseId,
+                  result.movement.catalogItemId == selected.catalogItemId, result.movement.branchId == selectedBranchId,
+                  result.movement.warehouseId == selected.warehouseId else {
+                errorMessage = "El servidor devolvió otro saldo. Actualiza el inventario antes de volver a operar."
+                return false
+            }
             replace(result.balance)
-            movementsByCatalogItem[input.catalogItemId] = [result.movement] + movements(catalogItemId: input.catalogItemId)
+            movementRequests[balanceId] = nil
+            movementsByBalance[balanceId] = [result.movement] + movements(balanceId: balanceId).filter { $0.id != result.movement.id }
             successMessage = result.idempotencyReplayed
                 ? "El ajuste ya había sido aplicado; se recuperó el mismo resultado."
                 : "Stock actualizado y movimiento auditado."
             await refresh()
-            if contextID == context, let refreshed = item(catalogItemId: input.catalogItemId) {
+            if contextID == context, let refreshed = item(balanceId: balanceId) {
                 await loadMovements(for: refreshed)
             }
             return true
@@ -336,7 +355,7 @@ class AdminInventoryViewModel: ObservableObject {
     }
 
     private func replace(_ item: AdminInventoryItem) {
-        if let index = items.firstIndex(where: { $0.catalogItemId == item.catalogItemId }) {
+        if let index = items.firstIndex(where: { $0.id == item.id }) {
             items[index] = item
         } else {
             items.append(item)

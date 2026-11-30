@@ -90,9 +90,12 @@ struct RemoteAdminInventoryAPI: AdminInventoryAPI {
     }
 
     func adjust(_ request: AdminInventoryAdjustmentRequestDTO) async throws -> AdminInventoryAdjustmentResponseDTO {
-        try await apiClient.send(
+        guard let id = request.balanceId, let balance = UUID(uuidString: id) else {
+            throw AppError.validation("Selecciona un saldo vigente antes de ajustar existencias.")
+        }
+        return try await apiClient.send(
             APIEndpoint(
-                path: "/api/v1/business/inventory/adjustments",
+                path: "/api/v1/business/inventory/balances/\(balance.uuidString.lowercased())/adjustments",
                 method: .post,
                 requiresOrganization: true
             )
@@ -253,25 +256,34 @@ struct AdminInventoryMovementDTO: Decodable, Sendable {
     let createdBy: String?
 
     private enum CodingKeys: String, CodingKey {
-        case id, branchId, itemId, catalogItemId, movementType, type, direction, quantity, quantityDelta
+        case id, branchId, itemId, inventoryItemId, catalogItemId, movementType, type, direction, quantity, quantityDelta
         case quantityBefore, quantityAfter, unitCode, sourceType, sourceId, reason, occurredAt, warehouseId
         case reasonCode, createdBy
     }
+
+    private enum QuantityKeys: String, CodingKey { case quantity, unitCode }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(String.self, forKey: .id)
         branchId = try container.decode(String.self, forKey: .branchId)
-        itemId = try container.decode(String.self, forKey: .itemId)
+        itemId = try container.decodeIfPresent(String.self, forKey: .itemId)
+            ?? container.decodeIfPresent(String.self, forKey: .catalogItemId)
+            ?? container.decode(String.self, forKey: .inventoryItemId)
         catalogItemId = try container.decodeIfPresent(String.self, forKey: .catalogItemId) ?? itemId
         movementType = try container.decodeIfPresent(String.self, forKey: .movementType) ?? "movement"
         type = try container.decodeIfPresent(String.self, forKey: .type) ?? movementType
         direction = try container.decodeIfPresent(String.self, forKey: .direction) ?? "neutral"
-        quantity = try container.decodeIfPresent(String.self, forKey: .quantity) ?? "0"
+        if let amount = try? container.nestedContainer(keyedBy: QuantityKeys.self, forKey: .quantity) {
+            quantity = try amount.decode(String.self, forKey: .quantity)
+            unitCode = try amount.decode(String.self, forKey: .unitCode)
+        } else {
+            quantity = try container.decodeIfPresent(String.self, forKey: .quantity) ?? "0"
+            unitCode = try container.decodeIfPresent(String.self, forKey: .unitCode) ?? "unit"
+        }
         quantityDelta = try container.decodeIfPresent(String.self, forKey: .quantityDelta) ?? quantity
         quantityBefore = try container.decodeIfPresent(String.self, forKey: .quantityBefore)
         quantityAfter = try container.decodeIfPresent(String.self, forKey: .quantityAfter)
-        unitCode = try container.decodeIfPresent(String.self, forKey: .unitCode) ?? "unit"
         sourceType = try container.decodeIfPresent(String.self, forKey: .sourceType)
         sourceId = try container.decodeIfPresent(String.self, forKey: .sourceId)
         reason = try container.decodeIfPresent(String.self, forKey: .reason)
@@ -346,6 +358,7 @@ struct AdminInventoryAdjustmentRequestDTO: Encodable, Sendable {
     let warehouseId: String?
     let reasonCode: String?
     let unitCost: String?
+    var balanceId: String? = nil
 }
 
 struct AdminInventoryAdjustmentResponseDTO: Decodable, Sendable {

@@ -185,9 +185,9 @@ struct AdminInventoryView: View {
                         NavigationLink {
                             AdminInventoryItemDetailView(
                                 viewModel: viewModel,
-                                catalogItemId: item.catalogItemId
+                                balanceId: item.id
                             )
-                            .id(viewModel.contextID)
+                            .id(viewModel.contextID.uuidString + "/" + item.id)
                         } label: {
                             AdminInventoryItemRow(item: item)
                         }
@@ -280,6 +280,9 @@ private struct AdminInventoryItemRow: View {
             VStack(alignment: .leading, spacing: 5) {
                 Text(item.displayName)
                     .font(.headline)
+                if let warehouse = item.warehouseId {
+                    Text("Bodega · \(warehouse)").font(.caption).foregroundStyle(.secondary)
+                }
                 if let sku = item.sku, !sku.isEmpty {
                     Text("SKU: \(sku)")
                         .font(.caption)
@@ -348,7 +351,7 @@ private struct InventoryFeedbackRow: View {
 
 struct AdminInventoryItemDetailView: View {
     @ObservedObject var viewModel: AdminInventoryViewModel
-    let catalogItemId: String
+    let balanceId: String
 
     @State private var tracksInventory = false
     @State private var stockUnit = "unit"
@@ -367,10 +370,10 @@ struct AdminInventoryItemDetailView: View {
 
     var body: some View {
         Group {
-            if let item = viewModel.item(catalogItemId: catalogItemId) {
+            if let item = viewModel.item(balanceId: balanceId) {
                 detailList(item)
                     .navigationTitle(item.displayName)
-                    .task(id: item.catalogItemId) {
+                    .task(id: item.id) {
                         configure(from: item)
                         await viewModel.loadMovements(for: item)
                     }
@@ -508,6 +511,9 @@ struct AdminInventoryItemDetailView: View {
                     )
                     .foregroundStyle(.orange)
                 } else {
+                    if let warehouse = item.warehouseId {
+                        LabeledContent("Bodega del ajuste", value: warehouse)
+                    }
                     Picker("Operación", selection: $adjustmentKind) {
                         ForEach(AdminInventoryAdjustmentKind.allCases) { kind in
                             Text(kind.title).tag(kind)
@@ -534,12 +540,13 @@ struct AdminInventoryItemDetailView: View {
                                     quantity: adjustmentQuantity,
                                     reason: adjustmentReason,
                                     notes: adjustmentNotes.trimmedOrNil,
-                                    unitCode: stockUnit,
-                                    allowNegativeStock: allowNegativeStock,
-                                    warehouseId: defaultWarehouseId.trimmedOrNil ?? item.warehouseId,
+                                    unitCode: item.stockUnit,
+                                    allowNegativeStock: item.allowNegativeStock,
+                                    warehouseId: item.warehouseId,
                                     reasonCode: "ADMIN_MANUAL_ADJUSTMENT",
-                                    unitCost: referenceCost.trimmedOrNil,
-                                    requestId: UUID().uuidString.lowercased()
+                                    unitCost: item.lastCost ?? item.averageCost,
+                                    requestId: UUID().uuidString.lowercased(),
+                                    balanceId: item.id
                                 )
                             )
                             if ok, viewModel.contextID == context { adjustmentQuantity = "" }
@@ -558,7 +565,7 @@ struct AdminInventoryItemDetailView: View {
             }
 
             Section("Movimientos recientes") {
-                let movements = viewModel.movements(catalogItemId: item.catalogItemId)
+                let movements = viewModel.movements(balanceId: item.id)
                 if movements.isEmpty {
                     ContentUnavailableView(
                         "Sin movimientos",

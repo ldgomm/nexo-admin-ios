@@ -183,6 +183,7 @@ struct AdminInventoryAdjustmentInput: Equatable, Sendable {
     var reasonCode: String?
     var unitCost: String?
     var requestId: String
+    var balanceId: String? = nil
 }
 
 struct AdminInventoryAdjustmentResult: Equatable, Sendable {
