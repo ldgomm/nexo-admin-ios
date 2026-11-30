@@ -10,8 +10,15 @@ import Foundation
 
 @MainActor
 class AdminInventoryViewModel: ObservableObject {
-    @Published var selectedBranchId: String
-    @Published var selectedActivityId: String
+    @Published var selectedBranchId: String {
+        didSet { if selectedBranchId != oldValue { resetInventoryContext() } }
+    }
+    @Published var selectedActivityId: String {
+        didSet { if selectedActivityId != oldValue { resetInventoryContext() } }
+    }
+    private(set) var contextID = UUID()
+    private var currentRefresh: UUID?
+    private var movementRequests: [String: UUID] = [:]
     @Published var query = ""
     @Published var selectedFilter: AdminInventoryFilter = .all
     @Published private(set) var items: [AdminInventoryItem] = []
@@ -121,6 +128,18 @@ class AdminInventoryViewModel: ObservableObject {
         movementsByCatalogItem[catalogItemId] ?? []
     }
 
+    private func resetInventoryContext() {
+        contextID = UUID()
+        currentRefresh = nil
+        movementRequests.removeAll()
+        items = []
+        movementsByCatalogItem = [:]
+        downloadedKardexFile = nil
+        isLoading = false
+        isExportingKardex = false
+        clearMessages()
+    }
+
     func loadIfNeeded() async {
         guard items.isEmpty else { return }
         await refresh()
@@ -140,30 +159,49 @@ class AdminInventoryViewModel: ObservableObject {
             return
         }
 
+        let request = UUID()
+        currentRefresh = request
         isLoading = true
         errorMessage = nil
-        defer { isLoading = false }
+        defer {
+            if currentRefresh == request {
+                currentRefresh = nil
+                isLoading = false
+            }
+        }
         do {
-            items = try await repository.listInventory(
+            let result = try await repository.listInventory(
                 branchId: selectedBranchId,
                 activityId: selectedActivityId,
                 query: nil
             )
-                .sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+            guard currentRefresh == request, !Task.isCancelled else { return }
+            items = result.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
         } catch {
+            guard currentRefresh == request, !Task.isCancelled else { return }
             errorMessage = error.userFriendlyMessage
         }
     }
 
     func loadMovements(for item: AdminInventoryItem) async {
-        guard canView else { return }
+        guard canView, self.item(catalogItemId: item.catalogItemId) == item else { return }
+        let request = UUID()
+        movementRequests[item.catalogItemId] = request
+        defer {
+            if movementRequests[item.catalogItemId] == request {
+                movementRequests[item.catalogItemId] = nil
+            }
+        }
         do {
-            movementsByCatalogItem[item.catalogItemId] = try await repository.listMovements(
+            let result = try await repository.listMovements(
                 branchId: selectedBranchId,
                 catalogItemId: item.catalogItemId,
                 warehouseId: item.warehouseId
             )
+            guard movementRequests[item.catalogItemId] == request, !Task.isCancelled else { return }
+            movementsByCatalogItem[item.catalogItemId] = result
         } catch {
+            guard movementRequests[item.catalogItemId] == request, !Task.isCancelled else { return }
             errorMessage = error.userFriendlyMessage
         }
     }
@@ -178,19 +216,23 @@ class AdminInventoryViewModel: ObservableObject {
             return
         }
         guard !isExportingKardex else { return }
+        let context = contextID
         isExportingKardex = true
         errorMessage = nil
         successMessage = nil
         downloadedKardexFile = nil
-        defer { isExportingKardex = false }
+        defer { if contextID == context { isExportingKardex = false } }
         let period = Self.defaultKardexPeriod()
         do {
-            downloadedKardexFile = try await repository.downloadConsolidatedKardex(
+            let file = try await repository.downloadConsolidatedKardex(
                 branchId: selectedBranchId, activityId: selectedActivityId,
                 from: period.from, to: period.to, warehouseId: nil, movementType: nil
             )
+            guard contextID == context else { return }
+            downloadedKardexFile = file
             successMessage = "Kardex consolidado listo para compartir."
         } catch {
+            guard contextID == context else { return }
             errorMessage = error.userFriendlyMessage
         }
     }
@@ -219,19 +261,22 @@ class AdminInventoryViewModel: ObservableObject {
             return false
         }
 
+        guard !isSaving else { return false }
+        let context = contextID
         isSaving = true
         errorMessage = nil
         successMessage = nil
         defer { isSaving = false }
         do {
             try await repository.updatePolicy(catalogItemId: catalogItemId, input: input)
+            guard contextID == context else { return true }
             successMessage = input.tracksInventory
                 ? "Política guardada. Ya puedes fijar el stock inicial."
                 : "Control de inventario desactivado."
             await refresh()
             return true
         } catch {
-            errorMessage = error.userFriendlyMessage
+            if contextID == context { errorMessage = error.userFriendlyMessage }
             return false
         }
     }
@@ -240,6 +285,10 @@ class AdminInventoryViewModel: ObservableObject {
     func adjust(_ input: AdminInventoryAdjustmentInput) async -> Bool {
         guard canAdjust else {
             errorMessage = "Tu usuario no tiene permiso para ajustar inventario."
+            return false
+        }
+        guard input.branchId == selectedBranchId, !selectedBranchId.isEmpty else {
+            errorMessage = "Selecciona el producto en la sucursal actual antes de ajustar existencias."
             return false
         }
         guard validPositiveNumber(input.quantity) else {
@@ -251,24 +300,27 @@ class AdminInventoryViewModel: ObservableObject {
             return false
         }
 
+        guard !isSaving else { return false }
+        let context = contextID
         isSaving = true
         errorMessage = nil
         successMessage = nil
         defer { isSaving = false }
         do {
             let result = try await repository.adjust(input)
+            guard contextID == context else { return true }
             replace(result.balance)
             movementsByCatalogItem[input.catalogItemId] = [result.movement] + movements(catalogItemId: input.catalogItemId)
             successMessage = result.idempotencyReplayed
                 ? "El ajuste ya había sido aplicado; se recuperó el mismo resultado."
                 : "Stock actualizado y movimiento auditado."
             await refresh()
-            if let refreshed = item(catalogItemId: input.catalogItemId) {
+            if contextID == context, let refreshed = item(catalogItemId: input.catalogItemId) {
                 await loadMovements(for: refreshed)
             }
             return true
         } catch {
-            errorMessage = error.userFriendlyMessage
+            if contextID == context { errorMessage = error.userFriendlyMessage }
             return false
         }
     }

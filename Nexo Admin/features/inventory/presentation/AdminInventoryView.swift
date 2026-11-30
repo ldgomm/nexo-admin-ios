@@ -68,13 +68,7 @@ struct AdminInventoryView: View {
                 .accessibilityLabel("Actualizar inventario")
             }
         }
-        .task { await viewModel.loadIfNeeded() }
-        .onChange(of: viewModel.selectedBranchId) { _, _ in
-            Task { await viewModel.refresh() }
-        }
-        .onChange(of: viewModel.selectedActivityId) { _, _ in
-            Task { await viewModel.refresh() }
-        }
+        .task(id: viewModel.contextID) { await viewModel.loadIfNeeded() }
     }
 
     private var inventoryList: some View {
@@ -147,7 +141,11 @@ struct AdminInventoryView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Button {
-                    Task { await viewModel.exportConsolidatedKardex() }
+                    let context = viewModel.contextID
+                    Task {
+                        guard viewModel.contextID == context else { return }
+                        await viewModel.exportConsolidatedKardex()
+                    }
                 } label: {
                     HStack(spacing: 8) {
                         if viewModel.isExportingKardex {
@@ -189,6 +187,7 @@ struct AdminInventoryView: View {
                                 viewModel: viewModel,
                                 catalogItemId: item.catalogItemId
                             )
+                            .id(viewModel.contextID)
                         } label: {
                             AdminInventoryItemRow(item: item)
                         }
@@ -471,7 +470,9 @@ struct AdminInventoryItemDetailView: View {
                     .lineLimit(2...4)
 
                 Button {
+                    let context = viewModel.contextID
                     Task {
+                        guard viewModel.contextID == context else { return }
                         _ = await viewModel.savePolicy(
                             catalogItemId: item.catalogItemId,
                             input: AdminInventoryPolicyInput(
@@ -522,7 +523,9 @@ struct AdminInventoryItemDetailView: View {
                         .lineLimit(2...4)
 
                     Button {
+                        let context = viewModel.contextID
                         Task {
+                            guard viewModel.contextID == context else { return }
                             let ok = await viewModel.adjust(
                                 AdminInventoryAdjustmentInput(
                                     branchId: viewModel.selectedBranchId,
@@ -539,7 +542,7 @@ struct AdminInventoryItemDetailView: View {
                                     requestId: UUID().uuidString.lowercased()
                                 )
                             )
-                            if ok { adjustmentQuantity = "" }
+                            if ok, viewModel.contextID == context { adjustmentQuantity = "" }
                         }
                     } label: {
                         Label("Aplicar ajuste", systemImage: "plusminus.circle.fill")

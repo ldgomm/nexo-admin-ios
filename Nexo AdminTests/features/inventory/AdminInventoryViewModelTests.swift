@@ -232,6 +232,154 @@ class AdminInventoryViewModelTests: XCTestCase {
         )
     }
 
+    func testBranchChangeClearsPublishedStockMovementsAndExportImmediately() async {
+        let item = scopeItem("compartido")
+        let movement = inventoryMovement(catalogItemId: item.catalogItemId, before: "1", after: "2")
+        let file = scopeFile("matriz.csv")
+        let repository = InventoryScopeRepository(list: { _, _ in [item] }, movements: { _, _ in [movement] }, export: { _, _ in file })
+        let model = scopeModel(repository)
+        await model.refresh()
+        await model.loadMovements(for: item)
+        await model.exportConsolidatedKardex()
+        XCTAssertEqual(model.items, [item])
+        XCTAssertEqual(model.movements(catalogItemId: item.catalogItemId), [movement])
+        XCTAssertEqual(model.downloadedKardexFile, file)
+        model.selectedBranchId = "br_other"
+        XCTAssertTrue(model.items.isEmpty)
+        XCTAssertTrue(model.movementsByCatalogItem.isEmpty)
+        XCTAssertNil(model.downloadedKardexFile)
+        XCTAssertNil(model.successMessage)
+        XCTAssertEqual(model.readiness.total, 0)
+    }
+
+    func testReturningToSameActivityDiscardsEarlierResponseAndPreservesLoading() async {
+        let first = InventoryTestPause(), second = InventoryTestPause()
+        let stale = scopeItem("anterior"), current = scopeItem("actual")
+        let order = InventoryReadOrder()
+        let model = scopeModel(InventoryScopeRepository(list: { _, _ in
+            if await order.next() == 1 { await first.park(); return [stale] }
+            await second.park(); return [current]
+        }))
+        let old = Task { await model.refresh() }
+        await first.started()
+        model.selectedActivityId = "restaurant"
+        model.selectedActivityId = "retail_store"
+        let fresh = Task { await model.refresh() }
+        await second.started()
+        await first.release(); await old.value
+        XCTAssertTrue(model.items.isEmpty)
+        XCTAssertTrue(model.isLoading)
+        await second.release(); await fresh.value
+        XCTAssertEqual(model.items, [current])
+        XCTAssertFalse(model.isLoading)
+    }
+
+    func testOlderRefreshErrorDoesNotOverwriteNewerSuccessInSameBranch() async {
+        let delay = InventoryTestPause(), order = InventoryReadOrder(), current = scopeItem("actual")
+        let model = scopeModel(InventoryScopeRepository(list: { _, _ in
+            if await order.next() == 1 { await delay.park(); throw AppError.server("Respuesta anterior") }
+            return [current]
+        }))
+        let old = Task { await model.refresh() }; await delay.started()
+        await model.refresh(); await delay.release(); await old.value
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(model.items, [current])
+    }
+
+    func testLateMovementsDoNotReappearForSameProductInAnotherBranch() async {
+        let delay = InventoryTestPause(), item = scopeItem("compartido")
+        let oldMovement = inventoryMovement(catalogItemId: item.catalogItemId, before: "1", after: "5")
+        let model = scopeModel(InventoryScopeRepository(list: { _, _ in [item] }, movements: { branch, _ in
+            if branch == "br_main" { await delay.park(); return [oldMovement] }; return []
+        }))
+        await model.refresh()
+        let old = Task { await model.loadMovements(for: item) }; await delay.started()
+        model.selectedBranchId = "br_other"; await model.refresh(); await model.loadMovements(for: item)
+        await delay.release(); await old.value
+        XCTAssertTrue(model.movements(catalogItemId: item.catalogItemId).isEmpty)
+    }
+
+    func testPreviousKardexCannotReplaceNewExportOrClearItsBusyState() async {
+        let before = InventoryTestPause(), after = InventoryTestPause()
+        let stale = scopeFile("primero.csv"), current = scopeFile("segundo.csv")
+        let model = scopeModel(InventoryScopeRepository(export: { _, activity in
+            if activity == "retail_store" { await before.park(); return stale }
+            await after.park(); return current
+        }))
+        let old = Task { await model.exportConsolidatedKardex() }; await before.started()
+        model.selectedActivityId = "restaurant"
+        // This assertion also keeps a broken implementation from waiting on an export it never starts.
+        let ready = !model.isExportingKardex
+        XCTAssertTrue(ready)
+        guard ready else { await before.release(); await old.value; return }
+        let fresh = Task { await model.exportConsolidatedKardex() }; await after.started()
+        await before.release(); await old.value
+        XCTAssertTrue(model.isExportingKardex)
+        XCTAssertNil(model.downloadedKardexFile)
+        XCTAssertNil(model.successMessage)
+        await after.release(); await fresh.value
+        XCTAssertEqual(model.downloadedKardexFile, current)
+        XCTAssertFalse(model.isExportingKardex)
+    }
+
+    func testCompletedAdjustmentDoesNotPublishIntoNewBranch() async {
+        let delay = InventoryTestPause(), changed = scopeItem("producto-ajustado")
+        let movement = inventoryMovement(catalogItemId: changed.catalogItemId, before: "1", after: "2")
+        let model = scopeModel(InventoryScopeRepository(adjustment: { _ in
+            await delay.park()
+            return AdminInventoryAdjustmentResult(balance: changed, movement: movement, idempotencyReplayed: false)
+        }))
+        let original = scopeAdjustment(branch: "br_main", product: changed.catalogItemId)
+        let saving = Task { await model.adjust(original) }; await delay.started()
+        model.selectedBranchId = "br_other"
+        await delay.release(); let accepted = await saving.value
+        XCTAssertTrue(accepted)
+        XCTAssertTrue(model.items.isEmpty)
+        XCTAssertTrue(model.movementsByCatalogItem.isEmpty)
+        XCTAssertNil(model.successMessage)
+        XCTAssertFalse(model.isSaving)
+    }
+
+    func testOldPolicyErrorIsDiscardedAfterActivityChange() async {
+        let delay = InventoryTestPause()
+        let model = scopeModel(InventoryScopeRepository(policy: { _, _ in
+            await delay.park(); throw AppError.server("Error de la actividad anterior")
+        }))
+        let input = policyInput(reason: "Verificar cambio de actividad")
+        let old = Task { await model.savePolicy(catalogItemId: "producto", input: input) }; await delay.started()
+        model.selectedActivityId = "restaurant"; await delay.release(); let accepted = await old.value
+        XCTAssertFalse(accepted)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertFalse(model.isSaving)
+    }
+
+    func testAdjustmentForPreviousBranchStopsBeforeRepository() async {
+        let repository = AdminInventoryTestRepository(items: [])
+        let model = scopeModel(repository)
+        model.selectedBranchId = "br_other"
+        let adjusted = await model.adjust(scopeAdjustment(branch: "br_main", product: "producto"))
+        XCTAssertFalse(adjusted)
+        XCTAssertTrue(repository.adjustmentRequests.isEmpty)
+    }
+
+    private func scopeItem(_ identifier: String) -> AdminInventoryItem {
+        inventoryItem(id: identifier, name: identifier, quantity: "1", tracksInventory: true, hasStockProfile: true, status: "available")
+    }
+
+    private func scopeFile(_ name: String) -> AdminInventoryDownloadedFile {
+        AdminInventoryDownloadedFile(localURL: FileManager.default.temporaryDirectory.appendingPathComponent(name), fileName: name, contentType: "text/csv", sizeBytes: 5)
+    }
+
+    private func scopeAdjustment(branch: String, product: String) -> AdminInventoryAdjustmentInput {
+        AdminInventoryAdjustmentInput(branchId: branch, catalogItemId: product, kind: .set, quantity: "2", reason: "Conteo", notes: nil, unitCode: "unit", allowNegativeStock: false, warehouseId: nil, reasonCode: nil, unitCost: nil, requestId: "scope-test")
+    }
+
+    private func scopeModel(_ repository: any AdminInventoryRepository) -> AdminInventoryViewModel {
+        let secondBranch = AdminBusinessBranch(id: "br_other", organizationId: "org_1", code: "OTRA", name: "Otra sucursal", type: "branch", status: .active, location: nil, businessHoursId: nil, createdAt: nil, updatedAt: nil)
+        let secondActivity = AdminBusinessActivity(id: "restaurant", organizationId: "org_1", code: "REST", name: "Restaurante", description: nil, activityType: "restaurant", workflowMode: "restaurant", status: .active, requiresScheduling: false, tracksInventory: true, allowsReceivables: true, sortOrder: 1, createdAt: nil, updatedAt: nil)
+        return AdminInventoryViewModel(repository: repository, branches: [branch, secondBranch], activities: [activity, secondActivity], permissions: [PermissionCatalog.inventoryView, PermissionCatalog.inventoryAdjust])
+    }
+
     private func makeViewModel(repository: AdminInventoryTestRepository) -> AdminInventoryViewModel {
         AdminInventoryViewModel(
             repository: repository,
@@ -392,4 +540,56 @@ private func inventoryMovement(catalogItemId: String, before: String, after: Str
         occurredAt: "2026-07-13T13:00:00Z",
         createdBy: "usr_admin"
     )
+}
+
+private actor InventoryTestPause {
+    private var waiting: CheckedContinuation<Void, Never>?
+    private var observer: CheckedContinuation<Void, Never>?
+
+    func park() async {
+        await withCheckedContinuation { continuation in
+            waiting = continuation
+            observer?.resume()
+            observer = nil
+        }
+    }
+
+    func started() async {
+        if waiting != nil { return }
+        await withCheckedContinuation { observer = $0 }
+    }
+
+    func release() {
+        waiting?.resume()
+        waiting = nil
+    }
+}
+
+private actor InventoryReadOrder {
+    private var count = 0
+    func next() -> Int { count += 1; return count }
+}
+
+private struct InventoryScopeRepository: AdminInventoryRepository {
+    var list: @Sendable (String?, String) async throws -> [AdminInventoryItem] = { _, _ in [] }
+    var movements: @Sendable (String, String) async throws -> [AdminInventoryMovement] = { _, _ in [] }
+    var export: @Sendable (String, String) async throws -> AdminInventoryDownloadedFile = { _, _ in throw AppError.transport("Unexpected export") }
+    var adjustment: @Sendable (AdminInventoryAdjustmentInput) async throws -> AdminInventoryAdjustmentResult = { _ in throw AppError.transport("Unexpected adjustment") }
+    var policy: @Sendable (String, AdminInventoryPolicyInput) async throws -> Void = { _, _ in }
+
+    func listInventory(branchId: String?, activityId: String, query: String?) async throws -> [AdminInventoryItem] {
+        try await list(branchId, activityId)
+    }
+    func listMovements(branchId: String, catalogItemId: String, warehouseId: String?) async throws -> [AdminInventoryMovement] {
+        try await movements(branchId, catalogItemId)
+    }
+    func downloadConsolidatedKardex(branchId: String, activityId: String, from: String, to: String, warehouseId: String?, movementType: String?) async throws -> AdminInventoryDownloadedFile {
+        try await export(branchId, activityId)
+    }
+    func updatePolicy(catalogItemId: String, input: AdminInventoryPolicyInput) async throws {
+        try await policy(catalogItemId, input)
+    }
+    func adjust(_ input: AdminInventoryAdjustmentInput) async throws -> AdminInventoryAdjustmentResult {
+        try await adjustment(input)
+    }
 }
