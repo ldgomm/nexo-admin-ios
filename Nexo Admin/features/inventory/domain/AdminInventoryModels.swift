@@ -27,7 +27,7 @@ enum AdminInventoryFilter: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-enum AdminInventoryAdjustmentKind: String, CaseIterable, Identifiable, Sendable {
+enum AdminInventoryAdjustmentKind: String, Codable, CaseIterable, Identifiable, Sendable {
     case increase = "INCREASE"
     case decrease = "DECREASE"
     case set = "SET"
@@ -170,7 +170,7 @@ struct AdminInventoryPolicyInput: Equatable, Sendable {
     var referenceCost: String?
 }
 
-struct AdminInventoryAdjustmentInput: Equatable, Sendable {
+struct AdminInventoryAdjustmentInput: Codable, Equatable, Sendable {
     var branchId: String
     var catalogItemId: String
     var kind: AdminInventoryAdjustmentKind
@@ -182,7 +182,7 @@ struct AdminInventoryAdjustmentInput: Equatable, Sendable {
     var warehouseId: String?
     var reasonCode: String?
     var unitCost: String?
-    var requestId: String
+    var requestId: String = UUID().uuidString.lowercased()
     var balanceId: String? = nil
 }
 
@@ -190,6 +190,13 @@ struct AdminInventoryAdjustmentResult: Equatable, Sendable {
     let balance: AdminInventoryItem
     let movement: AdminInventoryMovement
     let idempotencyReplayed: Bool
+
+    func matches(_ input: AdminInventoryAdjustmentInput) -> Bool {
+        balance.id == input.balanceId && balance.catalogItemId == input.catalogItemId &&
+        balance.branchId == input.branchId && balance.warehouseId == input.warehouseId &&
+        movement.catalogItemId == input.catalogItemId && movement.branchId == input.branchId &&
+        movement.warehouseId == input.warehouseId
+    }
 }
 
 struct AdminInventoryReadiness: Equatable, Sendable {

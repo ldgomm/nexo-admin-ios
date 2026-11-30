@@ -11,7 +11,8 @@ protocol AdminInventoryAPI: Sendable {
     func listInventory(branchId: String?, activityId: String, query: String?) async throws -> AdminInventoryStockResponseDTO
     func listMovements(branchId: String, catalogItemId: String, warehouseId: String?) async throws -> AdminInventoryMovementsResponseDTO
     func updatePolicy(catalogItemId: String, request: AdminInventoryPolicyRequestDTO) async throws -> AdminInventoryPolicyResponseDTO
-    func adjust(_ request: AdminInventoryAdjustmentRequestDTO) async throws -> AdminInventoryAdjustmentResponseDTO
+    func adjustmentContext() throws -> AdminInventoryAdjustmentContext
+    func adjust(_ request: AdminInventoryAdjustmentRequestDTO, session: APICommandContext) async throws -> AdminInventoryAdjustmentResponseDTO
     func downloadConsolidatedKardex(
         branchId: String, activityId: String, from: String, to: String,
         warehouseId: String?, movementType: String?
@@ -89,19 +90,31 @@ struct RemoteAdminInventoryAPI: AdminInventoryAPI {
         )
     }
 
-    func adjust(_ request: AdminInventoryAdjustmentRequestDTO) async throws -> AdminInventoryAdjustmentResponseDTO {
+    func adjustmentContext() throws -> AdminInventoryAdjustmentContext {
+        guard let client = apiClient as? any APIInventoryContextProviding else { throw APICommandError.contextChanged }
+        guard var location = URLComponents(url: client.inventoryServerURL, resolvingAgainstBaseURL: false),
+              let scheme = location.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = location.host?.lowercased(), !host.isEmpty else { throw AppError.invalidURL }
+        location.scheme = scheme
+        location.host = host
+        location.user = nil
+        location.password = nil
+        location.query = nil
+        location.fragment = nil
+        guard let server = location.string else { throw AppError.invalidURL }
+        return try AdminInventoryAdjustmentContext(server: server, session: client.currentReadContext())
+    }
+
+    func adjust(_ request: AdminInventoryAdjustmentRequestDTO, session: APICommandContext) async throws -> AdminInventoryAdjustmentResponseDTO {
         guard let id = request.balanceId, let balance = UUID(uuidString: id) else {
             throw AppError.validation("Selecciona un saldo vigente antes de ajustar existencias.")
         }
-        return try await apiClient.send(
-            APIEndpoint(
-                path: "/api/v1/business/inventory/balances/\(balance.uuidString.lowercased())/adjustments",
-                method: .post,
-                requiresOrganization: true
-            )
-            .withIdempotencyKey(request.requestId),
-            body: request
+        var endpoint = APIEndpoint(
+            path: "/api/v1/business/inventory/balances/\(balance.uuidString.lowercased())/adjustments",
+            method: .post, requiresOrganization: true, idempotencyKey: request.requestId
         )
+        endpoint.inventoryAdjustmentContext = session
+        return try await apiClient.send(endpoint, body: request)
     }
 
     func downloadConsolidatedKardex(

@@ -9,6 +9,12 @@ import Foundation
 
 struct RemoteAdminInventoryRepository: AdminInventoryRepository {
     let api: AdminInventoryAPI
+    let adjustmentJournal: AdminInventoryAdjustmentJournal
+
+    init(api: AdminInventoryAPI, adjustmentJournal: AdminInventoryAdjustmentJournal = .shared) {
+        self.api = api
+        self.adjustmentJournal = adjustmentJournal
+    }
 
     func listInventory(branchId: String?, activityId: String, query: String?) async throws -> [AdminInventoryItem] {
         try await api.listInventory(
@@ -43,7 +49,57 @@ struct RemoteAdminInventoryRepository: AdminInventoryRepository {
         )
     }
 
+    func pendingAdjustment(for balance: String) async throws -> AdminPendingInventoryAdjustment? {
+        let context = try api.adjustmentContext()
+        let pending = try await adjustmentJournal.pending(context, balance: balance)
+        guard try api.adjustmentContext().session == context.session else { throw APICommandError.contextChanged }
+        return pending
+    }
+
+    func acknowledge(_ record: AdminPendingInventoryAdjustment) async throws {
+        try await adjustmentJournal.acknowledge(record, in: api.adjustmentContext())
+    }
+
     func adjust(_ input: AdminInventoryAdjustmentInput) async throws -> AdminInventoryAdjustmentResult {
+        try await submit(input, retry: nil)
+    }
+
+    func retry(_ record: AdminPendingInventoryAdjustment) async throws -> AdminInventoryAdjustmentResult {
+        try await submit(record.input, retry: record)
+    }
+
+    private func submit(_ input: AdminInventoryAdjustmentInput, retry: AdminPendingInventoryAdjustment?) async throws -> AdminInventoryAdjustmentResult {
+        let context = try api.adjustmentContext()
+        let ticket = try await adjustmentJournal.begin(input, in: context, retry: retry)
+        let result: AdminInventoryAdjustmentResult
+        do {
+            result = try await post(ticket.record.input, session: context.session)
+            guard result.matches(ticket.record.input) else {
+                throw AppError.decoding("El recibo corresponde a otro saldo. Revisa el historial de la bodega.")
+            }
+        } catch {
+            try await adjustmentJournal.finish(ticket, resolved: ticket.fresh && definitelyRejected(error))
+            throw error
+        }
+        try await adjustmentJournal.finish(ticket, resolved: true)
+        guard try api.adjustmentContext().session == context.session else { throw APICommandError.contextChanged }
+        return result
+    }
+
+    private func definitelyRejected(_ error: Error) -> Bool {
+        guard let error = error as? AppError else { return false }
+        switch error {
+        case .forbidden, .unauthorized, .notFound, .missingSession, .invalidURL: return true
+        case .validation(let code):
+            return ["INVENTORY_ADJUSTMENT_NO_CHANGE", "INVENTORY_ADJUSTMENT_TYPE_INVALID",
+                    "INVENTORY_ADJUSTMENT_QUANTITY_INVALID", "INVENTORY_ADJUSTMENT_REASON_REQUIRED",
+                    "INVENTORY_ADJUSTMENT_NOTES_TOO_LONG", "INVENTORY_BALANCE_NOT_FOUND",
+                    "INVENTORY_WAREHOUSE_ID_INVALID", "INVENTORY_BALANCE_ID_INVALID"].contains(code)
+        default: return false
+        }
+    }
+
+    private func post(_ input: AdminInventoryAdjustmentInput, session: APICommandContext) async throws -> AdminInventoryAdjustmentResult {
         let response = try await api.adjust(
             AdminInventoryAdjustmentRequestDTO(
                 branchId: input.branchId,
@@ -59,7 +115,7 @@ struct RemoteAdminInventoryRepository: AdminInventoryRepository {
                 reasonCode: input.reasonCode,
                 unitCost: input.unitCost,
                 balanceId: input.balanceId
-            )
+            ), session: session
         )
         return AdminInventoryAdjustmentResult(
             balance: response.balance.toDomain(),
@@ -67,6 +123,7 @@ struct RemoteAdminInventoryRepository: AdminInventoryRepository {
             idempotencyReplayed: response.idempotencyReplayed
         )
     }
+
     func downloadConsolidatedKardex(
         branchId: String, activityId: String, from: String, to: String,
         warehouseId: String?, movementType: String?

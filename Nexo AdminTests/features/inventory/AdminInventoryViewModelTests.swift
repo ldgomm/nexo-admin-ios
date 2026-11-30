@@ -440,7 +440,14 @@ class AdminInventoryViewModelTests: XCTestCase {
     }
 }
 
-private class AdminInventoryTestRepository: AdminInventoryRepository, @unchecked Sendable {
+private protocol InventoryFixtureRepository: AdminInventoryRepository {}
+private extension InventoryFixtureRepository {
+    func pendingAdjustment(for balance: String) async throws -> AdminPendingInventoryAdjustment? { nil }
+    func retry(_ record: AdminPendingInventoryAdjustment) async throws -> AdminInventoryAdjustmentResult { throw URLError(.unsupportedURL) }
+    func acknowledge(_ record: AdminPendingInventoryAdjustment) async throws { throw URLError(.unsupportedURL) }
+}
+
+private class AdminInventoryTestRepository: InventoryFixtureRepository, @unchecked Sendable {
     var items: [AdminInventoryItem]
     var movements: [AdminInventoryMovement]
     var adjustmentResult: AdminInventoryAdjustmentResult?
@@ -574,12 +581,17 @@ private actor InventoryReadOrder {
     func next() -> Int { count += 1; return count }
 }
 
-private struct InventoryScopeRepository: AdminInventoryRepository {
+private struct InventoryScopeRepository: InventoryFixtureRepository {
     var list: @Sendable (String?, String) async throws -> [AdminInventoryItem] = { _, _ in [] }
     var movements: @Sendable (String, String) async throws -> [AdminInventoryMovement] = { _, _ in [] }
     var export: @Sendable (String, String) async throws -> AdminInventoryDownloadedFile = { _, _ in throw AppError.transport("Unexpected export") }
     var adjustment: @Sendable (AdminInventoryAdjustmentInput) async throws -> AdminInventoryAdjustmentResult = { _ in throw AppError.transport("Unexpected adjustment") }
     var policy: @Sendable (String, AdminInventoryPolicyInput) async throws -> Void = { _, _ in }
+
+    var readPending: @Sendable (String) async throws -> AdminPendingInventoryAdjustment? = { _ in nil }
+
+    func pendingAdjustment(for balance: String) async throws -> AdminPendingInventoryAdjustment? { try await readPending(balance) }
+    func retry(_ record: AdminPendingInventoryAdjustment) async throws -> AdminInventoryAdjustmentResult { try await adjustment(record.input) }
 
     func listInventory(branchId: String?, activityId: String, query: String?) async throws -> [AdminInventoryItem] {
         try await list(branchId, activityId)
@@ -773,7 +785,7 @@ private final class InventoryPageFixture: @unchecked Sendable {
     private var count = 0
     var requests: Int { lock.lock(); defer { lock.unlock() }; return count }
 
-    init(tokens: InMemoryAuthTokenStore = InMemoryAuthTokenStore(tokens: inventorySession("primera")),
+    init(maxRequests: Int = 4, tokens: InMemoryAuthTokenStore = InMemoryAuthTokenStore(tokens: inventorySession("primera")),
          organizations: InMemoryOrganizationSelectionStore = InMemoryOrganizationSelectionStore(selectedOrganizationId: "org-matriz"),
          handler: @escaping InventoryPageURLProtocol.Handler) {
         self.organizations = organizations
@@ -790,9 +802,13 @@ private final class InventoryPageFixture: @unchecked Sendable {
             self.count += 1
             let calls = self.count
             self.lock.unlock()
-            guard calls <= 4 else { throw URLError(.badServerResponse) }
+            guard calls <= maxRequests else { throw URLError(.badServerResponse) }
             return try handler(request)
         }
+    }
+
+    func repository(at directory: URL) -> RemoteAdminInventoryRepository {
+        RemoteAdminInventoryRepository(api: api, adjustmentJournal: AdminInventoryAdjustmentJournal(directory: directory))
     }
 
     func load(query: String? = nil) async throws -> AdminInventoryStockResponseDTO {
@@ -939,11 +955,217 @@ extension AdminInventoryViewModelTests {
     }
 }
 
-private struct WarehouseHistoryRepository: AdminInventoryRepository {
+private struct WarehouseHistoryRepository: InventoryFixtureRepository {
     let items: [AdminInventoryItem]
     let rows: @Sendable (String?) async -> [AdminInventoryMovement]
     func listInventory(branchId: String?, activityId: String, query: String?) async throws -> [AdminInventoryItem] { items }
     func listMovements(branchId: String, catalogItemId: String, warehouseId: String?) async throws -> [AdminInventoryMovement] { await rows(warehouseId) }
     func updatePolicy(catalogItemId: String, input: AdminInventoryPolicyInput) async throws { throw URLError(.unsupportedURL) }
     func adjust(_ input: AdminInventoryAdjustmentInput) async throws -> AdminInventoryAdjustmentResult { throw URLError(.unsupportedURL) }
+}
+
+extension AdminInventoryViewModelTests {
+    private func isolatedJournal() throws -> URL {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("inventory-retry-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        return folder
+    }
+
+    private func retryReceipt(_ input: AdminInventoryAdjustmentInput, replay: Bool = true, warehouse: String? = nil) throws -> Data {
+        let w = warehouse ?? input.warehouseId ?? ""
+        let balance: [String: String] = ["id": input.balanceId!, "branchId": input.branchId, "itemId": input.catalogItemId, "warehouseId": w]
+        let movement: [String: String] = ["id": "m-actual", "branchId": input.branchId, "catalogItemId": input.catalogItemId,
+            "warehouseId": w, "occurredAt": "2026-11-30T14:00:00Z", "quantity": input.quantity]
+        return try JSONSerialization.data(withJSONObject: ["balance": balance, "movement": movement, "idempotencyReplayed": replay])
+    }
+
+    func testLostAdjustmentResponseSurvivesReopeningAndReusesTheSameCommand() async throws {
+        let folder = try isolatedJournal(), b = balance(2, warehouse: "cocina")
+        let input = command(b), receipt = try retryReceipt(input)
+        let lock = NSLock()
+        var keys: [String] = []
+        let fixture = InventoryPageFixture { request in
+            lock.lock(); defer { lock.unlock() }
+            let key = try XCTUnwrap(request.value(forHTTPHeaderField: "Idempotency-Key"))
+            keys.append(key)
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/json")
+            if keys.count == 1 { throw URLError(.networkConnectionLost) }
+            return (200, receipt)
+        }
+        defer { fixture.close() }
+        let first = fixture.repository(at: folder)
+        do { _ = try await first.adjust(input); XCTFail("La respuesta debía perderse") } catch {}
+        let reopened = fixture.repository(at: folder)
+        let stored = try await reopened.pendingAdjustment(for: b.id)
+        let pending = try XCTUnwrap(stored)
+        XCTAssertEqual(pending.input, input)
+        var edited = input; edited.requestId = UUID().uuidString; edited.quantity = "15"
+        do { _ = try await reopened.adjust(edited); XCTFail("Debe conservar el ajuste pendiente") } catch {}
+        do { _ = try await reopened.adjust(input); XCTFail("El reintento debe ser explícito") } catch {}
+        XCTAssertEqual(fixture.requests, 1)
+        let result = try await reopened.retry(pending)
+        XCTAssertTrue(result.idempotencyReplayed)
+        XCTAssertEqual(result.balance.id, b.id)
+        XCTAssertEqual(keys, [input.requestId, input.requestId])
+        let cleared = try await first.pendingAdjustment(for: b.id)
+        XCTAssertNil(cleared)
+    }
+
+    func testUncertainAdjustmentIsIsolatedByAccountServerAndBalance() async throws {
+        let folder = try isolatedJournal(), b = balance(2, warehouse: "cocina")
+        let input = command(b), tokens = InMemoryAuthTokenStore(tokens: inventorySession("original"))
+        let fixture = InventoryPageFixture(tokens: tokens) { _ in throw URLError(.timedOut) }
+        defer { fixture.close() }
+        let repo = fixture.repository(at: folder)
+        do { _ = try await repo.adjust(input); XCTFail("Debe quedar pendiente") } catch {}
+        let old = try await repo.pendingAdjustment(for: b.id)
+        let pending = try XCTUnwrap(old)
+        let anotherBalance = try await repo.pendingAdjustment(for: UUID().uuidString)
+        XCTAssertNil(anotherBalance)
+        fixture.organizations.selectOrganization(id: "otra")
+        let foreign = try await repo.pendingAdjustment(for: b.id)
+        XCTAssertNil(foreign)
+        do { _ = try await repo.retry(pending); XCTFail("Cuenta distinta") } catch {}
+        do { try await repo.acknowledge(pending); XCTFail("Cuenta distinta") } catch {}
+        fixture.organizations.selectOrganization(id: "org-matriz")
+        let anotherServer = InventoryPageFixture { _ in XCTFail("Servidor distinto"); throw URLError(.cancelled) }
+        defer { anotherServer.close() }
+        let other = anotherServer.repository(at: folder)
+        let foreignServer = try await other.pendingAdjustment(for: b.id)
+        XCTAssertNil(foreignServer)
+        do { _ = try await other.retry(pending); XCTFail("Servidor distinto") } catch {}
+        try tokens.saveTokens(inventorySession("renovada"))
+        let restored = try await repo.pendingAdjustment(for: b.id)
+        XCTAssertEqual(restored, pending)
+        XCTAssertEqual(fixture.requests, 1)
+    }
+
+    func testLateUnauthorizedAdjustmentResponsePreservesNewLoginAndPendingKey() async throws {
+        let folder = try isolatedJournal(), b = balance(2, warehouse: "cocina")
+        let tokens = InMemoryAuthTokenStore(tokens: inventorySession("antes"))
+        let fixture = InventoryPageFixture(tokens: tokens) { _ in
+            try tokens.saveTokens(inventorySession("despues"))
+            return (401, Data(#"{"error":"AUTHORIZATION_REQUIRED"}"#.utf8))
+        }
+        defer { fixture.close() }
+        let repo = fixture.repository(at: folder)
+        do { _ = try await repo.adjust(command(b)); XCTFail("Se aceptó una respuesta de otra sesión") }
+        catch { XCTAssertEqual(error as? APICommandError, .contextChanged) }
+        XCTAssertEqual(try tokens.readTokens()?.sessionId, "despues")
+        let stored = try await repo.pendingAdjustment(for: b.id)
+        XCTAssertNotNil(stored)
+        XCTAssertEqual(fixture.requests, 1)
+    }
+
+    func testDefinitiveRefusalAllowsCorrectionAndWrongReceiptKeepsPending() async throws {
+        let folder = try isolatedJournal(), b = balance(2, warehouse: "cocina")
+        let input = command(b), wrong = try retryReceipt(input, warehouse: "otra")
+        var calls = 0
+        let fixture = InventoryPageFixture { _ in
+            calls += 1
+            if calls == 1 { return (403, Data(#"{"error":"BUSINESS_INVENTORY_ADJUST_ACCESS_DENIED"}"#.utf8)) }
+            return (200, wrong)
+        }
+        defer { fixture.close() }
+        let repo = fixture.repository(at: folder)
+        do { _ = try await repo.adjust(input); XCTFail() } catch {}
+        let refused = try await repo.pendingAdjustment(for: b.id)
+        XCTAssertNil(refused)
+        var second = input; second.requestId = UUID().uuidString.lowercased()
+        do { _ = try await repo.adjust(second); XCTFail("No corresponde a la bodega") } catch {}
+        let unresolved = try await repo.pendingAdjustment(for: b.id)
+        let pending = try XCTUnwrap(unresolved)
+        XCTAssertEqual(pending.input.requestId, second.requestId)
+        try await repo.acknowledge(pending)
+        let reviewed = try await repo.pendingAdjustment(for: b.id)
+        XCTAssertNil(reviewed)
+        XCTAssertEqual(fixture.requests, 2)
+    }
+
+    func testExpiredUnconfirmedAdjustmentRequiresHistoryReviewWithoutAnotherPost() async throws {
+        let folder = try isolatedJournal(), b = balance(2, warehouse: "cocina")
+        let input = command(b)
+        let fixture = InventoryPageFixture { _ in XCTFail("No debe enviar el ajuste vencido"); throw URLError(.cancelled) }
+        defer { fixture.close() }
+        let repo = fixture.repository(at: folder), context = try repo.api.adjustmentContext()
+        let ticket = try repo.adjustmentJournal.begin(input, in: context, now: Date().addingTimeInterval(-31 * 86400))
+        try repo.adjustmentJournal.finish(ticket, resolved: false)
+        do { _ = try await repo.retry(ticket.record); XCTFail() } catch {}
+        let old = try await repo.pendingAdjustment(for: b.id)
+        XCTAssertEqual(old?.input, input)
+        try await repo.acknowledge(ticket.record)
+        XCTAssertEqual(fixture.requests, 0)
+    }
+
+    func testUnreadableJournalAndConcurrentAttemptsDoNotIssueAnExtraPost() async throws {
+        let folder = try isolatedJournal(), b = balance(2, warehouse: "cocina")
+        let fixture = InventoryPageFixture { _ in XCTFail("No debe publicar"); throw URLError(.cancelled) }
+        defer { fixture.close() }
+        let repo = fixture.repository(at: folder), context = try repo.api.adjustmentContext(), input = command(b)
+        let lease = try repo.adjustmentJournal.begin(input, in: context)
+        do { _ = try await repo.retry(lease.record); XCTFail("Otro envío sigue en curso") } catch {}
+        do { try await repo.acknowledge(lease.record); XCTFail("No debe borrar una operación en curso") } catch {}
+        try repo.adjustmentJournal.finish(lease, resolved: true)
+        try Data("incompleto".utf8).write(to: folder.appendingPathComponent("pending.json"))
+        do { _ = try await repo.adjust(input); XCTFail("El registro no se puede leer") } catch {}
+        XCTAssertEqual(fixture.requests, 0)
+    }
+}
+
+extension AdminInventoryViewModelTests {
+    func testInventoryScreenRestoresThePendingAdjustmentAndConfirmsItOnce() async throws {
+        let folder = try isolatedJournal(), b = balance(2, warehouse: "cocina")
+        let input = command(b), receipt = try retryReceipt(input)
+        let list = try JSONSerialization.data(withJSONObject: ["stock": [
+            ["id": b.id, "itemId": b.catalogItemId, "branchId": input.branchId, "warehouseId": "cocina",
+             "tracksInventory": true, "stockUnit": input.unitCode] as [String:Any]
+        ], "hasMore":false] as [String:Any])
+        var writes = 0
+        let fixture = InventoryPageFixture(maxRequests: 12) { request in
+            if request.httpMethod == "GET" {
+                if request.url?.path.hasSuffix("/movements") == true { return (200, Data(#"{"movements":[]}"#.utf8)) }
+                return (200,list)
+            }
+            writes += 1
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Idempotency-Key"),input.requestId)
+            if writes == 1 { throw URLError(.networkConnectionLost) }
+            return (200,receipt)
+        }
+        defer { fixture.close() }
+        let first = scopeModel(fixture.repository(at: folder))
+        await first.refresh()
+        let ok = await first.adjust(input)
+        XCTAssertFalse(ok)
+        XCTAssertEqual(first.pendingAdjustments[b.id]?.input,input)
+        let reopened = scopeModel(fixture.repository(at: folder))
+        await reopened.refresh()
+        await reopened.loadPendingAdjustment(for: b.id)
+        let pending = try XCTUnwrap(reopened.pendingAdjustments[b.id])
+        let done = await reopened.retry(pending)
+        XCTAssertTrue(done)
+        XCTAssertNil(reopened.pendingAdjustments[b.id])
+        XCTAssertNotNil(reopened.successMessage)
+        XCTAssertEqual(writes,2)
+    }
+
+    func testLatePendingReadCannotRestoreAnAlreadyConfirmedAdjustment() async throws {
+        let b = balance(2,warehouse: "cocina"), input = command(b)
+        let record = AdminPendingInventoryAdjustment(server: "http://localhost", organization: "org", operatorId: "op", input: input, createdAt: Date())
+        let movement = inventoryMovement(catalogItemId: b.catalogItemId, before: "4", after: "6", warehouse: b.warehouseId)
+        let wait = InventoryTestPause()
+        let repo = InventoryScopeRepository(list: { _,_ in [b] },adjustment: { _ in
+            AdminInventoryAdjustmentResult(balance: b,movement: movement,idempotencyReplayed: true)
+        },readPending: { _ in await wait.park(); return record })
+        let model = scopeModel(repo)
+        await model.refresh()
+        let old = Task { await model.loadPendingAdjustment(for: b.id) }
+        await wait.started()
+        let ok = await model.retry(record)
+        XCTAssertTrue(ok)
+        await wait.release()
+        await old.value
+        XCTAssertNil(model.pendingAdjustments[b.id])
+    }
 }

@@ -12,6 +12,9 @@ protocol AdminInventoryRepository: Sendable {
     func listMovements(branchId: String, catalogItemId: String, warehouseId: String?) async throws -> [AdminInventoryMovement]
     func updatePolicy(catalogItemId: String, input: AdminInventoryPolicyInput) async throws
     func adjust(_ input: AdminInventoryAdjustmentInput) async throws -> AdminInventoryAdjustmentResult
+    func pendingAdjustment(for balance: String) async throws -> AdminPendingInventoryAdjustment?
+    func retry(_ record: AdminPendingInventoryAdjustment) async throws -> AdminInventoryAdjustmentResult
+    func acknowledge(_ record: AdminPendingInventoryAdjustment) async throws
     func downloadConsolidatedKardex(
         branchId: String, activityId: String, from: String, to: String,
         warehouseId: String?, movementType: String?

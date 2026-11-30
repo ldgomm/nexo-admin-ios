@@ -21,6 +21,10 @@ protocol APIReadContextProviding: Sendable {
     func currentReadContext() throws -> APICommandContext
 }
 
+protocol APIInventoryContextProviding: APIReadContextProviding {
+    var inventoryServerURL: URL { get }
+}
+
 struct APIDataResponse: Sendable {
     let data: Data
     let statusCode: Int
@@ -44,7 +48,7 @@ protocol APIDataClient: APIClient {
 
 struct EmptyRequestBody: Encodable, Sendable {}
 
-class DefaultAPIClient: APIDataClient, APIReadContextProviding, @unchecked Sendable {
+class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked Sendable {
     private let environment: AppEnvironment
     private let session: URLSession
     private let decoder: JSONDecoder
@@ -87,6 +91,8 @@ class DefaultAPIClient: APIDataClient, APIReadContextProviding, @unchecked Senda
         try await performData(endpoint)
     }
 
+    var inventoryServerURL: URL { environment.baseURL }
+
     func currentReadContext() throws -> APICommandContext {
         guard let tokens = try tokenStore.readTokens(),
               let organization = organizationSelectionStore.selectedOrganizationId else {
@@ -105,7 +111,7 @@ class DefaultAPIClient: APIDataClient, APIReadContextProviding, @unchecked Senda
         #endif
 
         do {
-            let delegate = (endpoint.bodylessCommandContext == nil && endpoint.readContext == nil) ? nil : APICommandRedirectPolicy()
+            let delegate = endpoint.frozenContext == nil ? nil : APICommandRedirectPolicy()
             let (data, response) = try await session.data(for: request, delegate: delegate)
             // A late response from the previous session must not clear or update the new one.
             try validateResponseContext(endpoint)
@@ -155,7 +161,7 @@ class DefaultAPIClient: APIDataClient, APIReadContextProviding, @unchecked Senda
         #endif
         
         do {
-            let delegate = (endpoint.bodylessCommandContext == nil && endpoint.readContext == nil) ? nil : APICommandRedirectPolicy()
+            let delegate = endpoint.frozenContext == nil ? nil : APICommandRedirectPolicy()
             let (data, response) = try await session.data(for: request, delegate: delegate)
             // A late response from the previous session must not clear or update the new one.
             try validateResponseContext(endpoint)
@@ -212,7 +218,7 @@ class DefaultAPIClient: APIDataClient, APIReadContextProviding, @unchecked Senda
     }
     
     private func validateResponseContext(_ endpoint: APIEndpoint) throws {
-        if let context = endpoint.bodylessCommandContext ?? endpoint.readContext {
+        if let context = endpoint.frozenContext {
             try context.validate(tokens: tokenStore.readTokens(), organizationId: organizationSelectionStore.selectedOrganizationId)
         }
     }
@@ -225,6 +231,16 @@ class DefaultAPIClient: APIDataClient, APIReadContextProviding, @unchecked Senda
             requestTokens = nil
         }
         let selectedOrganization = organizationSelectionStore.selectedOrganizationId
+        if let context = endpoint.inventoryAdjustmentContext {
+            let parts = endpoint.path.split(separator: "/")
+            guard endpoint.method == .post, body != nil, endpoint.requiresAuth, endpoint.requiresOrganization,
+                  endpoint.readContext == nil, endpoint.bodylessCommandContext == nil, endpoint.headers.isEmpty,
+                  endpoint.queryItems.isEmpty, endpoint.branchId == nil, endpoint.catalogRevision == nil,
+                  parts.count == 7, Array(parts.prefix(5)) == ["api", "v1", "business", "inventory", "balances"],
+                  UUID(uuidString: String(parts[5])) != nil, parts[6] == "adjustments",
+                  endpoint.idempotencyKey.flatMap(UUID.init(uuidString:)) != nil else { throw APICommandError.invalidRequest }
+            try context.validate(tokens: requestTokens, organizationId: selectedOrganization)
+        }
         if let context = endpoint.readContext {
             guard endpoint.method == .get, body == nil, endpoint.requiresAuth, endpoint.requiresOrganization,
                   endpoint.bodylessCommandContext == nil else { throw APICommandError.invalidRequest }
@@ -268,6 +284,7 @@ class DefaultAPIClient: APIDataClient, APIReadContextProviding, @unchecked Senda
         } else {
             request.cachePolicy = .reloadIgnoringLocalCacheData
         }
+        if endpoint.inventoryAdjustmentContext != nil { request.cachePolicy = .reloadIgnoringLocalCacheData }
         request.setValue("NexoAdminIOS", forHTTPHeaderField: APIRequestHeaders.clientApp)
         request.setValue(deviceInfoProvider.deviceId, forHTTPHeaderField: APIRequestHeaders.deviceId)
         request.setValue(deviceInfoProvider.appType, forHTTPHeaderField: APIRequestHeaders.appType)

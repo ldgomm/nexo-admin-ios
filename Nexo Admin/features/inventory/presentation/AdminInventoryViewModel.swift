@@ -23,6 +23,8 @@ class AdminInventoryViewModel: ObservableObject {
     @Published var selectedFilter: AdminInventoryFilter = .all
     @Published private(set) var items: [AdminInventoryItem] = []
     @Published private(set) var movementsByBalance: [String: [AdminInventoryMovement]] = [:]
+    private var pendingReads: [String: UUID] = [:]
+    @Published private(set) var pendingAdjustments: [String: AdminPendingInventoryAdjustment] = [:]
     @Published private(set) var isLoading = false
     @Published private(set) var isSaving = false
     @Published private(set) var isExportingKardex = false
@@ -134,6 +136,8 @@ class AdminInventoryViewModel: ObservableObject {
         movementRequests.removeAll()
         items = []
         movementsByBalance = [:]
+        pendingAdjustments = [:]
+        pendingReads = [:]
         downloadedKardexFile = nil
         isLoading = false
         isExportingKardex = false
@@ -286,8 +290,46 @@ class AdminInventoryViewModel: ObservableObject {
         }
     }
 
+    func loadPendingAdjustment(for balance: String) async {
+        let request = UUID()
+        pendingReads[balance] = request
+        defer { if pendingReads[balance] == request { pendingReads[balance] = nil } }
+        do {
+            let record = try await repository.pendingAdjustment(for: balance)
+            if pendingReads[balance] == request { pendingAdjustments[balance] = record }
+        } catch {
+            if pendingReads[balance] == request { errorMessage = error.userFriendlyMessage }
+        }
+    }
+
+    func acknowledge(_ record: AdminPendingInventoryAdjustment) async {
+        guard !isSaving, let balance = record.input.balanceId, pendingAdjustments[balance] == record else { return }
+        let context = contextID
+        isSaving = true
+        defer { isSaving = false }
+        do {
+            try await repository.acknowledge(record)
+            if contextID == context {
+                pendingReads[balance] = nil
+                pendingAdjustments[balance] = nil
+                clearMessages()
+            }
+        } catch {
+            if contextID == context { errorMessage = error.userFriendlyMessage }
+        }
+    }
+
     @discardableResult
     func adjust(_ input: AdminInventoryAdjustmentInput) async -> Bool {
+        await submit(input, retry: nil)
+    }
+
+    @discardableResult
+    func retry(_ record: AdminPendingInventoryAdjustment) async -> Bool {
+        await submit(record.input, retry: record)
+    }
+
+    private func submit(_ input: AdminInventoryAdjustmentInput, retry: AdminPendingInventoryAdjustment?) async -> Bool {
         guard canAdjust else {
             errorMessage = "Tu usuario no tiene permiso para ajustar inventario."
             return false
@@ -318,15 +360,16 @@ class AdminInventoryViewModel: ObservableObject {
         successMessage = nil
         defer { isSaving = false }
         do {
-            let result = try await repository.adjust(input)
+            let result: AdminInventoryAdjustmentResult
+            if let retry { result = try await repository.retry(retry) }
+            else { result = try await repository.adjust(input) }
             guard contextID == context else { return true }
-            guard result.balance.id == balanceId, result.balance.catalogItemId == selected.catalogItemId,
-                  result.balance.branchId == selected.branchId, result.balance.warehouseId == selected.warehouseId,
-                  result.movement.catalogItemId == selected.catalogItemId, result.movement.branchId == selectedBranchId,
-                  result.movement.warehouseId == selected.warehouseId else {
+            guard result.matches(input) else {
                 errorMessage = "El servidor devolvió otro saldo. Actualiza el inventario antes de volver a operar."
                 return false
             }
+            pendingReads[balanceId] = nil
+            pendingAdjustments[balanceId] = nil
             replace(result.balance)
             movementRequests[balanceId] = nil
             movementsByBalance[balanceId] = [result.movement] + movements(balanceId: balanceId).filter { $0.id != result.movement.id }
@@ -339,7 +382,10 @@ class AdminInventoryViewModel: ObservableObject {
             }
             return true
         } catch {
-            if contextID == context { errorMessage = error.userFriendlyMessage }
+            if contextID == context {
+                errorMessage = error.userFriendlyMessage
+                await loadPendingAdjustment(for: balanceId)
+            }
             return false
         }
     }

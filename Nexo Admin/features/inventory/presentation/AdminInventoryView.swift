@@ -366,6 +366,7 @@ struct AdminInventoryItemDetailView: View {
     @State private var adjustmentQuantity = ""
     @State private var adjustmentReason = "Stock inicial confirmado"
     @State private var adjustmentNotes = ""
+    @State private var reviewedAdjustment: AdminPendingInventoryAdjustment?
     @State private var didConfigure = false
 
     var body: some View {
@@ -375,6 +376,7 @@ struct AdminInventoryItemDetailView: View {
                     .navigationTitle(item.displayName)
                     .task(id: item.id) {
                         configure(from: item)
+                        await viewModel.loadPendingAdjustment(for: item.id)
                         await viewModel.loadMovements(for: item)
                     }
                     .onChange(of: item) { _, updated in
@@ -389,6 +391,21 @@ struct AdminInventoryItemDetailView: View {
             }
         }
         .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog("¿Terminaste de revisar el movimiento en esta bodega?",
+                            isPresented: Binding(get: { reviewedAdjustment != nil },
+                                                 set: { if !$0 { reviewedAdjustment = nil } }),
+                            presenting: reviewedAdjustment) { record in
+            Button("Marcar como revisado") {
+                let context = viewModel.contextID
+                Task {
+                    await viewModel.acknowledge(record)
+                    if viewModel.contextID == context, viewModel.pendingAdjustments[balanceId] == nil { adjustmentQuantity = "" }
+                }
+            }
+            Button("Volver", role: .cancel) {}
+        } message: { _ in
+            Text("Cierra el aviso en este dispositivo. Hacer otro ajuste registrará una operación distinta.")
+        }
     }
 
     private func detailList(_ item: AdminInventoryItem) -> some View {
@@ -504,7 +521,25 @@ struct AdminInventoryItemDetailView: View {
             }
 
             Section {
-                if !item.tracksInventory {
+                if let pending = viewModel.pendingAdjustments[item.id] {
+                    LabeledContent("Ajuste por confirmar", value: pending.input.kind.title)
+                    LabeledContent("Cantidad", value: pending.input.quantity + " " + pending.input.unitCode)
+                    LabeledContent("Motivo", value: pending.input.reason)
+                    if let notes = pending.input.notes { LabeledContent("Nota", value: notes) }
+                    Text("Reintenta este ajuste para recuperar el recibo, o revisa los movimientos de esta bodega.")
+                    if pending.canRetry() {
+                        Button("Reintentar este ajuste") {
+                            let context = viewModel.contextID
+                            Task {
+                                guard viewModel.contextID == context else { return }
+                                if await viewModel.retry(pending), viewModel.contextID == context { adjustmentQuantity = "" }
+                            }
+                        }
+                        .disabled(!viewModel.canAdjust || viewModel.isSaving)
+                    }
+                    Button("Ya revisé el historial") { reviewedAdjustment = pending }
+                        .disabled(viewModel.isSaving)
+                } else if !item.tracksInventory {
                     Label(
                         "Activa y guarda primero el control de inventario.",
                         systemImage: "info.circle.fill"
@@ -545,7 +580,6 @@ struct AdminInventoryItemDetailView: View {
                                     warehouseId: item.warehouseId,
                                     reasonCode: "ADMIN_MANUAL_ADJUSTMENT",
                                     unitCost: item.lastCost ?? item.averageCost,
-                                    requestId: UUID().uuidString.lowercased(),
                                     balanceId: item.id
                                 )
                             )
@@ -561,7 +595,7 @@ struct AdminInventoryItemDetailView: View {
             } header: {
                 Text("Actualizar existencias")
             } footer: {
-                Text("Cada operación exige motivo, usa idempotencia y crea un movimiento auditable en backend.")
+                Text("Cada ajuste confirmado queda registrado en el historial de esta bodega.")
             }
 
             Section("Movimientos recientes") {
