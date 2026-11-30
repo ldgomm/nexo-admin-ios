@@ -30,18 +30,36 @@ struct RemoteAdminInventoryAPI: AdminInventoryAPI {
     let apiClient: APIClient
 
     func listInventory(branchId: String?, activityId: String, query: String?) async throws -> AdminInventoryStockResponseDTO {
-        var queryItems = [URLQueryItem(name: "limit", value: "100")]
-        append(&queryItems, name: "branchId", value: branchId)
-        append(&queryItems, name: "activityId", value: activityId)
-        append(&queryItems, name: "q", value: query)
-        return try await apiClient.send(
-            APIEndpoint(
-                path: "/api/v1/business/inventory/stock",
-                method: .get,
-                queryItems: queryItems,
-                requiresOrganization: true
-            )
-        )
+        var filters = [URLQueryItem(name: "limit", value: "100")]
+        append(&filters, name: "branchId", value: branchId)
+        append(&filters, name: "activityId", value: activityId)
+        append(&filters, name: "q", value: query)
+        let provider = apiClient as? APIReadContextProviding
+        let context = try provider?.currentReadContext()
+        var endpoint = APIEndpoint(path: "/api/v1/business/inventory/stock", method: .get, requiresOrganization: true)
+        endpoint.readContext = context
+        var stock: [AdminInventoryStockItemDTO] = []
+        var balances = Set<String>()
+        var cursor: String?
+
+        repeat {
+            try Task.checkCancellation()
+            endpoint.queryItems = filters
+            append(&endpoint.queryItems, name: "cursor", value: cursor)
+            let page: AdminInventoryStockPage = try await apiClient.send(endpoint)
+            try Task.checkCancellation()
+            if let provider, try provider.currentReadContext() != context {
+                throw APICommandError.contextChanged
+            }
+            for row in page.stock {
+                guard balances.insert(row.id).inserted else {
+                    throw AppError.decoding("La consulta de existencias repitió un saldo. Vuelve a cargar el inventario.")
+                }
+                stock.append(row)
+            }
+            cursor = try page.continuation(after: cursor)
+        } while cursor != nil
+        return AdminInventoryStockResponseDTO(stock: stock)
     }
 
     func listMovements(branchId: String, catalogItemId: String, warehouseId: String?) async throws -> AdminInventoryMovementsResponseDTO {
@@ -117,6 +135,27 @@ struct RemoteAdminInventoryAPI: AdminInventoryAPI {
 
 struct AdminInventoryStockResponseDTO: Decodable, Sendable {
     let stock: [AdminInventoryStockItemDTO]
+}
+
+private struct AdminInventoryStockPage: Decodable, Sendable {
+    let stock: [AdminInventoryStockItemDTO]
+    let hasMore: Bool?
+    let nextCursor: String?
+
+    func continuation(after previous: String?) throws -> String? {
+        switch (hasMore, nextCursor) {
+        case (false, nil):
+            return nil
+        case (nil, nil) where previous == nil && stock.count < 100:
+            // A short legacy response is complete. At the page limit its completeness is unknown.
+            return nil
+        case let (true, cursor?) where !cursor.isEmpty && cursor == stock.last?.id &&
+            cursor == cursor.trimmingCharacters(in: .whitespacesAndNewlines):
+            return cursor
+        default:
+            throw AppError.decoding("El servidor devolvió una página de existencias sin una continuación válida.")
+        }
+    }
 }
 
 struct AdminInventoryStockItemDTO: Decodable, Sendable {

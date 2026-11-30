@@ -17,6 +17,10 @@ protocol APIClient: Sendable {
     func send<Body: Encodable & Sendable, Response: Decodable & Sendable>(_ endpoint: APIEndpoint, body: Body) async throws -> Response
 }
 
+protocol APIReadContextProviding: Sendable {
+    func currentReadContext() throws -> APICommandContext
+}
+
 struct APIDataResponse: Sendable {
     let data: Data
     let statusCode: Int
@@ -40,7 +44,7 @@ protocol APIDataClient: APIClient {
 
 struct EmptyRequestBody: Encodable, Sendable {}
 
-class DefaultAPIClient: APIDataClient, @unchecked Sendable {
+class DefaultAPIClient: APIDataClient, APIReadContextProviding, @unchecked Sendable {
     private let environment: AppEnvironment
     private let session: URLSession
     private let decoder: JSONDecoder
@@ -83,6 +87,16 @@ class DefaultAPIClient: APIDataClient, @unchecked Sendable {
         try await performData(endpoint)
     }
 
+    func currentReadContext() throws -> APICommandContext {
+        guard let tokens = try tokenStore.readTokens(),
+              let organization = organizationSelectionStore.selectedOrganizationId else {
+            throw APICommandError.contextChanged
+        }
+        let context = APICommandContext(organizationId: organization, userId: tokens.userId, sessionId: tokens.sessionId)
+        try context.validate(tokens: tokens, organizationId: organization)
+        return context
+    }
+
     private func performData(_ endpoint: APIEndpoint) async throws -> APIDataResponse {
         let request = try buildRequest(endpoint, body: Optional<EmptyRequestBody>.none)
 
@@ -91,10 +105,10 @@ class DefaultAPIClient: APIDataClient, @unchecked Sendable {
         #endif
 
         do {
-            let delegate = endpoint.bodylessCommandContext == nil ? nil : APICommandRedirectPolicy()
+            let delegate = (endpoint.bodylessCommandContext == nil && endpoint.readContext == nil) ? nil : APICommandRedirectPolicy()
             let (data, response) = try await session.data(for: request, delegate: delegate)
             // A late response from the previous session must not clear or update the new one.
-            try validateCommandContext(endpoint)
+            try validateResponseContext(endpoint)
 
             guard let httpResponse = response as? HTTPURLResponse else {
                 throw AppError.transport("Respuesta HTTP inválida.")
@@ -141,10 +155,10 @@ class DefaultAPIClient: APIDataClient, @unchecked Sendable {
         #endif
         
         do {
-            let delegate = endpoint.bodylessCommandContext == nil ? nil : APICommandRedirectPolicy()
+            let delegate = (endpoint.bodylessCommandContext == nil && endpoint.readContext == nil) ? nil : APICommandRedirectPolicy()
             let (data, response) = try await session.data(for: request, delegate: delegate)
             // A late response from the previous session must not clear or update the new one.
-            try validateCommandContext(endpoint)
+            try validateResponseContext(endpoint)
             
             guard let httpResponse = response as? HTTPURLResponse else {
                 throw AppError.transport("Respuesta HTTP inválida.")
@@ -197,8 +211,8 @@ class DefaultAPIClient: APIDataClient, @unchecked Sendable {
         }
     }
     
-    private func validateCommandContext(_ endpoint: APIEndpoint) throws {
-        if let context = endpoint.bodylessCommandContext {
+    private func validateResponseContext(_ endpoint: APIEndpoint) throws {
+        if let context = endpoint.bodylessCommandContext ?? endpoint.readContext {
             try context.validate(tokens: tokenStore.readTokens(), organizationId: organizationSelectionStore.selectedOrganizationId)
         }
     }
@@ -211,6 +225,11 @@ class DefaultAPIClient: APIDataClient, @unchecked Sendable {
             requestTokens = nil
         }
         let selectedOrganization = organizationSelectionStore.selectedOrganizationId
+        if let context = endpoint.readContext {
+            guard endpoint.method == .get, body == nil, endpoint.requiresAuth, endpoint.requiresOrganization,
+                  endpoint.bodylessCommandContext == nil else { throw APICommandError.invalidRequest }
+            try context.validate(tokens: requestTokens, organizationId: selectedOrganization)
+        }
         if let context = endpoint.bodylessCommandContext {
             try context.validate(tokens: requestTokens, organizationId: selectedOrganization)
             let allowedHeaders: Set<String> = AdminPeriodicCommand.allowedHeaders(path: endpoint.path) ?? ["if-match", "x-reason-code"]
@@ -244,7 +263,7 @@ class DefaultAPIClient: APIDataClient, @unchecked Sendable {
         var request = URLRequest(url: url)
         request.httpMethod = endpoint.method.rawValue
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if endpoint.bodylessCommandContext == nil {
+        if endpoint.bodylessCommandContext == nil && endpoint.readContext == nil {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         } else {
             request.cachePolicy = .reloadIgnoringLocalCacheData
@@ -283,7 +302,7 @@ class DefaultAPIClient: APIDataClient, @unchecked Sendable {
             request.httpBody = try encoder.encode(body)
         }
         
-        try validateCommandContext(endpoint)
+        try validateResponseContext(endpoint)
         return request
     }
     

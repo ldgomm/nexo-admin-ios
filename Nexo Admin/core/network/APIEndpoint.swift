@@ -19,6 +19,7 @@ struct APIEndpoint: Sendable {
     var catalogRevision: String?
     var correlationId: String?
     var bodylessCommandContext: APICommandContext? = nil
+    var readContext: APICommandContext? = nil
     
     init(
         path: String,

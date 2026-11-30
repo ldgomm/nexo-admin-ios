@@ -593,3 +593,240 @@ private struct InventoryScopeRepository: AdminInventoryRepository {
         try await adjustment(input)
     }
 }
+
+extension AdminInventoryViewModelTests {
+    func testInventoryLoads205BalancesWithTheSameFiltersOnAllThreePages() async throws {
+        let fixture = InventoryPageFixture { request in
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertNil(request.httpBody)
+            XCTAssertEqual(request.url?.path, "/api/v1/business/inventory/stock")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Organization-Id"), "org-matriz")
+            XCTAssertTrue(request.value(forHTTPHeaderField: "Authorization")?.hasPrefix("Bearer ") == true)
+            let pairs = URLComponents(url: try XCTUnwrap(request.url), resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let values = Dictionary(grouping: pairs, by: \.name)
+            XCTAssertTrue(values.values.allSatisfy { $0.count == 1 })
+            XCTAssertEqual(values["limit"]?.first?.value, "100")
+            XCTAssertEqual(values["q"]?.first?.value, "café & pan")
+            XCTAssertEqual(values["branchId"]?.first?.value, "matriz")
+            XCTAssertEqual(values["activityId"]?.first?.value, "restaurante")
+            switch values["cursor"]?.first?.value {
+            case nil: return (200, try inventoryPage(1...100, more: true))
+            case inventoryBalanceID(100): return (200, try inventoryPage(101...200, more: true))
+            case inventoryBalanceID(200): return (200, try inventoryPage(201...205, more: false))
+            default: throw URLError(.badURL)
+            }
+        }
+        defer { fixture.close() }
+        let result = try await fixture.load(query: "  café & pan ")
+        XCTAssertEqual(result.stock.map(\.id), (1...205).map(inventoryBalanceID))
+        let first = try XCTUnwrap(result.stock.first)
+        let second = try XCTUnwrap(result.stock.dropFirst().first)
+        XCTAssertEqual(first.catalogItemId, second.catalogItemId)
+        XCTAssertNotEqual(first.warehouseId, second.warehouseId)
+        XCTAssertEqual(fixture.requests, 3)
+    }
+
+    func testInventoryExactPageAndLegacyResponseFinishWithoutAnotherRequest() async throws {
+        let legacyRow: [String: String] = ["id": inventoryBalanceID(1), "itemId": "item"]
+        let responses: [(Data, Int)] = [
+            (try inventoryPage(1...100, more: false), 100),
+            (try JSONSerialization.data(withJSONObject: ["stock": [legacyRow]]), 1),
+            (Data(#"{"stock":[],"hasMore":false,"nextCursor":null}"#.utf8), 0)
+        ]
+        for (response, count) in responses {
+            let fixture = InventoryPageFixture { _ in (200, response) }
+            defer { fixture.close() }
+            let result = try await fixture.load()
+            XCTAssertEqual(result.stock.count, count)
+            XCTAssertEqual(fixture.requests, 1)
+        }
+    }
+
+    func testInventoryRejectsMalformedContinuationMetadata() async throws {
+        let id = inventoryBalanceID(1)
+        let base: [String: Any] = ["stock": [["id": id, "itemId": "item"]]]
+        for extra: [String: Any] in [
+            ["hasMore": true], ["hasMore": true, "nextCursor": " "],
+            ["hasMore": true, "nextCursor": inventoryBalanceID(2)],
+            ["hasMore": false, "nextCursor": id], ["nextCursor": id],
+            ["hasMore": true, "nextCursor": id, "stock": []],
+            ["stock": (1...100).map { ["id": inventoryBalanceID($0), "itemId": "item"] }]
+        ] {
+            let data = try JSONSerialization.data(withJSONObject: base.merging(extra) { _, b in b })
+            let fixture = InventoryPageFixture { _ in (200, data) }
+            defer { fixture.close() }
+            do { _ = try await fixture.load(); XCTFail("Se esperaba un error de paginación") }
+            catch AppError.decoding { }
+            XCTAssertEqual(fixture.requests, 1)
+        }
+    }
+
+    func testInventoryRejectsRepeatedBalancesAndMissingMetadataOnLaterPage() async throws {
+        for tail in [
+            try inventoryPage(100...101, more: false),
+            try inventoryPage(1...100, more: true),
+            Data(#"{"stock":[]}"#.utf8)
+        ] {
+            let fixture = InventoryPageFixture { request in
+                (200, inventoryHasCursor(request) ? tail : try inventoryPage(1...100, more: true))
+            }
+            defer { fixture.close() }
+            do { _ = try await fixture.load(); XCTFail("Se esperaba un error de continuación") }
+            catch AppError.decoding { }
+            XCTAssertEqual(fixture.requests, 2)
+        }
+    }
+
+    func testInventorySecondPageHTTPFailureDoesNotPublishPartialStock() async throws {
+        let fixture = InventoryPageFixture { request in
+            inventoryHasCursor(request) ? (503, Data(#"{"message":"temporal"}"#.utf8)) :
+                (200, try inventoryPage(1...100, more: true))
+        }
+        defer { fixture.close() }
+        do { _ = try await fixture.load(); XCTFail("La primera página no es una lista completa") }
+        catch AppError.server { }
+        XCTAssertEqual(fixture.requests, 2)
+    }
+
+    func testInventorySessionChangeDuringSecondPagePreservesReplacementLogin() async throws {
+        let store = InMemoryAuthTokenStore(tokens: inventorySession("primera"))
+        let replacement = inventorySession("segunda")
+        let fixture = InventoryPageFixture(tokens: store) { request in
+            if inventoryHasCursor(request) {
+                try store.saveTokens(replacement)
+                return (401, Data())
+            }
+            return (200, try inventoryPage(1...100, more: true))
+        }
+        defer { fixture.close() }
+        do { _ = try await fixture.load(); XCTFail("Se esperaba cambio de sesión") }
+        catch { XCTAssertEqual(error as? APICommandError, .contextChanged) }
+        XCTAssertEqual(try store.readTokens()?.sessionId, replacement.sessionId)
+        XCTAssertEqual(fixture.organizations.selectedOrganizationId, "org-matriz")
+        XCTAssertEqual(fixture.requests, 2)
+    }
+
+    func testInventoryScopeChangeDuringFirstResponseStopsBeforeNextPage() async throws {
+        let org = InMemoryOrganizationSelectionStore(selectedOrganizationId: "org-matriz")
+        let fixture = InventoryPageFixture(organizations: org) { _ in
+            org.selectOrganization(id: "otra-org")
+            return (200, try inventoryPage(1...100, more: true))
+        }
+        defer { fixture.close() }
+        do { _ = try await fixture.load(); XCTFail("Se esperaba cambio de organización") }
+        catch { XCTAssertEqual(error as? APICommandError, .contextChanged) }
+        XCTAssertEqual(org.selectedOrganizationId, "otra-org")
+        XCTAssertEqual(fixture.requests, 1)
+    }
+
+    func testInventoryCancelledLoadMakesNoPageRequest() async throws {
+        let fixture = InventoryPageFixture { _ in
+            XCTFail("Una carga cancelada no debe solicitar páginas")
+            return (200, Data())
+        }
+        defer { fixture.close() }
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await fixture.load()
+        }
+        do { _ = try await task.value; XCTFail("Se esperaba cancelación") }
+        catch is CancellationError { }
+        XCTAssertEqual(fixture.requests, 0)
+    }
+}
+
+private func inventoryBalanceID(_ number: Int) -> String {
+    String(format: "00000000-0000-0000-0000-%012d", number)
+}
+
+private func inventoryPage(_ numbers: ClosedRange<Int>, more: Bool) throws -> Data {
+    let rows = numbers.map {
+        ["id": inventoryBalanceID($0), "itemId": "item-\(($0 + 1) / 2)",
+         "warehouseId": "warehouse-\($0 % 2)", "name": "Producto \($0)"]
+    }
+    let cursor: Any = more ? inventoryBalanceID(numbers.upperBound) as Any : NSNull()
+    return try JSONSerialization.data(withJSONObject: ["stock": rows, "hasMore": more, "nextCursor": cursor])
+}
+
+private func inventoryHasCursor(_ request: URLRequest) -> Bool {
+    guard let url = request.url else { return false }
+    return URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains { $0.name == "cursor" } == true
+}
+
+private func inventorySession(_ session: String) -> SessionTokens {
+    let expiry = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600))
+    return SessionTokens(accessToken: UUID().uuidString, accessTokenExpiresAt: expiry,
+                         refreshToken: UUID().uuidString, refreshTokenExpiresAt: expiry,
+                         sessionId: session, userId: "inventario", mustChangePassword: false)
+}
+
+private final class InventoryPageFixture: @unchecked Sendable {
+    let organizations: InMemoryOrganizationSelectionStore
+    private let host = UUID().uuidString.lowercased() + ".invalid"
+    private let session: URLSession
+    private let api: RemoteAdminInventoryAPI
+    private let lock = NSLock()
+    private var count = 0
+    var requests: Int { lock.lock(); defer { lock.unlock() }; return count }
+
+    init(tokens: InMemoryAuthTokenStore = InMemoryAuthTokenStore(tokens: inventorySession("primera")),
+         organizations: InMemoryOrganizationSelectionStore = InMemoryOrganizationSelectionStore(selectedOrganizationId: "org-matriz"),
+         handler: @escaping InventoryPageURLProtocol.Handler) {
+        self.organizations = organizations
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [InventoryPageURLProtocol.self]
+        session = URLSession(configuration: config)
+        let environment = AppEnvironment(baseURL: URL(string: "https://" + host)!, appName: "Nexo Admin",
+                                         apiVersion: "v1", buildConfiguration: .debug)
+        api = RemoteAdminInventoryAPI(apiClient: DefaultAPIClient(environment: environment, session: session,
+                tokenStore: tokens, organizationSelectionStore: organizations, tokenRefreshCoordinator: TokenRefreshCoordinator()))
+        InventoryPageURLProtocol.register(host) { [weak self] request in
+            guard let self else { throw URLError(.cancelled) }
+            self.lock.lock()
+            self.count += 1
+            let calls = self.count
+            self.lock.unlock()
+            guard calls <= 4 else { throw URLError(.badServerResponse) }
+            return try handler(request)
+        }
+    }
+
+    func load(query: String? = nil) async throws -> AdminInventoryStockResponseDTO {
+        try await api.listInventory(branchId: "matriz", activityId: "restaurante", query: query)
+    }
+
+    func close() {
+        InventoryPageURLProtocol.register(host, handler: nil)
+        session.invalidateAndCancel()
+    }
+}
+
+private final class InventoryPageURLProtocol: URLProtocol, @unchecked Sendable {
+    typealias Handler = (URLRequest) throws -> (Int, Data)
+    private static let lock = NSLock()
+    private static var handlers = [String: Handler]()
+    static func register(_ host: String, handler: Handler?) {
+        lock.lock()
+        defer { lock.unlock() }
+        handlers[host] = handler
+    }
+    private static func handler(for host: String?) -> Handler? {
+        lock.lock()
+        defer { lock.unlock() }
+        return host.flatMap { handlers[$0] }
+    }
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        do {
+            guard let url = request.url, let handler = Self.handler(for: url.host) else { throw URLError(.badURL) }
+            let (status, data) = try handler(request)
+            let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
+                                           headerFields: ["Content-Type": "application/json", "Cache-Control": "no-store"])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch { client?.urlProtocol(self, didFailWithError: error) }
+    }
+    override func stopLoading() { }
+}
