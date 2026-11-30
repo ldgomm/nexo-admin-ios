@@ -8,6 +8,12 @@
 import Combine
 import Foundation
 
+enum AdminWarehouseDirectoryState {
+    case loading
+    case ready([AdminInventoryWarehouse])
+    case failed(String)
+}
+
 @MainActor
 class AdminInventoryViewModel: ObservableObject {
     @Published var selectedBranchId: String {
@@ -17,6 +23,9 @@ class AdminInventoryViewModel: ObservableObject {
         didSet { if selectedActivityId != oldValue { resetInventoryContext() } }
     }
     private(set) var contextID = UUID()
+    private var warehouseRequest: UUID?
+    @Published private(set) var warehouseDirectory: AdminWarehouseDirectoryState = .loading
+    @Published private(set) var selectedWarehouse: AdminInventoryWarehouse?
     private var currentRefresh: UUID?
     private var movementRequests: [String: UUID] = [:]
     @Published var query = ""
@@ -80,6 +89,7 @@ class AdminInventoryViewModel: ObservableObject {
         )
 
         return items.filter { item in
+            if let selectedWarehouse, item.warehouseId != selectedWarehouse.id { return false }
             let matchesQuery: Bool
             if normalizedQuery.isEmpty {
                 matchesQuery = true
@@ -106,7 +116,7 @@ class AdminInventoryViewModel: ObservableObject {
     var readiness: AdminInventoryReadiness { AdminInventoryReadiness(items: items) }
 
     var hasActiveFilters: Bool {
-        !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || selectedFilter != .all
+        !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || selectedFilter != .all || selectedWarehouse != nil
     }
 
     var visibleResultTitle: String {
@@ -132,6 +142,9 @@ class AdminInventoryViewModel: ObservableObject {
 
     private func resetInventoryContext() {
         contextID = UUID()
+        warehouseRequest = nil
+        warehouseDirectory = .loading
+        selectedWarehouse = nil
         currentRefresh = nil
         movementRequests.removeAll()
         items = []
@@ -142,6 +155,34 @@ class AdminInventoryViewModel: ObservableObject {
         isLoading = false
         isExportingKardex = false
         clearMessages()
+    }
+
+
+    func loadWarehouses() async {
+        guard canView, !selectedBranchId.isEmpty else { return }
+        let request = UUID()
+        warehouseRequest = request
+        warehouseDirectory = .loading
+        do {
+            let options = try await repository.listWarehouses(branchId: selectedBranchId)
+            guard warehouseRequest == request, !Task.isCancelled else { return }
+            warehouseDirectory = .ready(options)
+            if let selectedWarehouse { self.selectedWarehouse = options.first { $0.id == selectedWarehouse.id } }
+        } catch {
+            guard warehouseRequest == request, !Task.isCancelled else { return }
+            selectedWarehouse = nil
+            warehouseDirectory = .failed(error.userFriendlyMessage)
+        }
+    }
+
+    func selectWarehouse(_ warehouse: AdminInventoryWarehouse?) {
+        if let warehouse {
+            guard case let .ready(options) = warehouseDirectory, warehouse.branchId == selectedBranchId,
+                  let current = options.first(where: { $0.id == warehouse.id }) else { return }
+            selectedWarehouse = current
+        } else {
+            selectedWarehouse = nil
+        }
     }
 
     func loadIfNeeded() async {
@@ -396,6 +437,7 @@ class AdminInventoryViewModel: ObservableObject {
     }
 
     func clearFilters() {
+        selectedWarehouse = nil
         query = ""
         selectedFilter = .all
     }

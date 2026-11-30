@@ -43,6 +43,14 @@ enum AdminInventoryAdjustmentKind: String, Codable, CaseIterable, Identifiable, 
     }
 }
 
+struct AdminInventoryWarehouse: Decodable, Identifiable, Equatable, Sendable {
+    let id: String
+    let branchId: String
+    let code: String
+    let name: String
+    let isDefault: Bool
+}
+
 struct AdminInventoryItem: Identifiable, Equatable, Sendable {
     let id: String
     let catalogItemId: String

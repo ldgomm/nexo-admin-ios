@@ -442,12 +442,17 @@ class AdminInventoryViewModelTests: XCTestCase {
 
 private protocol InventoryFixtureRepository: AdminInventoryRepository {}
 private extension InventoryFixtureRepository {
+    func listWarehouses(branchId: String) async throws -> [AdminInventoryWarehouse] { [] }
     func pendingAdjustment(for balance: String) async throws -> AdminPendingInventoryAdjustment? { nil }
     func retry(_ record: AdminPendingInventoryAdjustment) async throws -> AdminInventoryAdjustmentResult { throw URLError(.unsupportedURL) }
     func acknowledge(_ record: AdminPendingInventoryAdjustment) async throws { throw URLError(.unsupportedURL) }
 }
 
 private class AdminInventoryTestRepository: InventoryFixtureRepository, @unchecked Sendable {
+    var warehouses: @Sendable (String) async throws -> [AdminInventoryWarehouse] = { _ in [] }
+    func listWarehouses(branchId: String) async throws -> [AdminInventoryWarehouse] {
+        try await warehouses(branchId)
+    }
     var items: [AdminInventoryItem]
     var movements: [AdminInventoryMovement]
     var adjustmentResult: AdminInventoryAdjustmentResult?
@@ -1168,4 +1173,134 @@ extension AdminInventoryViewModelTests {
         await old.value
         XCTAssertNil(model.pendingAdjustments[b.id])
     }
+}
+
+extension AdminInventoryViewModelTests {
+    private func warehouse(_ id: String, _ code: String, branch: String = "br_main") -> AdminInventoryWarehouse {
+        AdminInventoryWarehouse(id: id, branchId: branch, code: code, name: code, isDefault: id == "principal")
+    }
+
+    func testWarehouseSelectionFiltersBalancesAndKeepsTheBranchReadiness() async {
+        let a = balance(1, warehouse: "principal"), b = balance(2, warehouse: "cocina")
+        let repo = AdminInventoryTestRepository(items: [a,b])
+        let kitchen = warehouse("cocina","COC"), empty = warehouse("terraza","TER")
+        repo.warehouses = { _ in [kitchen, empty] }
+        let model = scopeModel(repo)
+        await model.refresh()
+        await model.loadWarehouses()
+        let branchReadiness = model.readiness
+        model.selectWarehouse(kitchen)
+        XCTAssertEqual(model.visibleItems.map(\.id), [b.id])
+        XCTAssertEqual(model.readiness, branchReadiness)
+        model.query = "sin coincidencias"
+        XCTAssertTrue(model.visibleItems.isEmpty)
+        model.query = ""
+        model.selectWarehouse(empty)
+        XCTAssertTrue(model.visibleItems.isEmpty)
+        XCTAssertTrue(model.hasActiveFilters)
+        model.clearFilters()
+        XCTAssertEqual(Set(model.visibleItems.map(\.id)), [a.id, b.id])
+        XCTAssertFalse(model.hasActiveFilters)
+    }
+
+    func testChangingBranchDropsSelectionAndIgnoresLateWarehouseResponse() async {
+        let pause = InventoryTestPause()
+        let repo = AdminInventoryTestRepository(items: [])
+        let old = warehouse("antigua","ANT"), newer = warehouse("nueva","NUE",branch: "br_other")
+        repo.warehouses = { _ in [old] }
+        let model = scopeModel(repo)
+        await model.loadWarehouses(); model.selectWarehouse(old)
+        XCTAssertEqual(model.selectedWarehouse, old)
+        repo.warehouses = { branch in
+            if branch == "br_main" { await pause.park(); return [old] }
+            return [newer]
+        }
+        let loading = Task { await model.loadWarehouses() }; await pause.started()
+        model.selectedBranchId = "br_other"
+        XCTAssertNil(model.selectedWarehouse)
+        await model.loadWarehouses(); await pause.release(); await loading.value
+        guard case let .ready(options) = model.warehouseDirectory else { return XCTFail("Faltan bodegas") }
+        XCTAssertEqual(options,[newer])
+        model.selectWarehouse(old); XCTAssertNil(model.selectedWarehouse)
+    }
+
+    func testWarehouseReadFailureCanRetryAndPreservesStock() async {
+        let row = balance(1, warehouse: "principal")
+        let option = warehouse("principal","MAIN")
+        let repo = AdminInventoryTestRepository(items: [row])
+        repo.warehouses = { _ in throw URLError(.notConnectedToInternet) }
+        let model = scopeModel(repo); await model.refresh(); await model.loadWarehouses()
+        guard case .failed = model.warehouseDirectory else { return XCTFail("Faltó el error de consulta") }
+        XCTAssertEqual(model.items, [row]); XCTAssertNil(model.errorMessage)
+        repo.warehouses = { _ in [option] }
+        await model.loadWarehouses(); model.selectWarehouse(option)
+        XCTAssertEqual(model.selectedWarehouse, option)
+        repo.warehouses = { _ in [] }
+        await model.loadWarehouses(); XCTAssertNil(model.selectedWarehouse)
+    }
+
+    func testDirectoryUsesAuthenticatedBranchPagesAndPreservesDefaultAndNames() async throws {
+        let fixture = InventoryPageFixture(maxRequests: 2) { request in
+            XCTAssertEqual(request.httpMethod,"GET")
+            XCTAssertNotNil(request.value(forHTTPHeaderField: "Authorization"))
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Organization-Id"),"org-matriz")
+            XCTAssertEqual(request.url?.path,"/api/v1/business/inventory/warehouses")
+            let params = URLComponents(url: try XCTUnwrap(request.url), resolvingAgainstBaseURL: false)?.queryItems ?? []
+            XCTAssertEqual(params.first { $0.name == "branchId" }?.value, "br_main")
+            XCTAssertEqual(params.first { $0.name == "limit" }?.value, "100")
+            if let after = params.first(where: { $0.name == "after" }) {
+                XCTAssertEqual(after.value,"B099")
+                return (200, try warehousePageData(100..<101))
+            }
+            return (200, try warehousePageData(0..<100, next: "B099"))
+        }
+        defer { fixture.close() }
+        let rows = try await fixture.repository(at: FileManager.default.temporaryDirectory).listWarehouses(branchId: "br_main")
+        XCTAssertEqual(rows.count,101)
+        XCTAssertEqual(rows.first?.name, "Bodega 0")
+        XCTAssertEqual(rows.first?.isDefault,true)
+        XCTAssertEqual(rows.last?.id,"w100")
+        XCTAssertEqual(fixture.requests,2)
+    }
+
+    func testDirectoryRejectsMixedBranchesDuplicatesAndInvalidPagination() async throws {
+        let good: [String:Any] = ["id":"w","branchId":"br_main","code":"A","name":"Principal","isDefault":true]
+        func with(_ key: String, _ value: String) -> [String:Any] { var row = good; row[key] = value; return row }
+        let pages: [[String:Any]] = [
+            ["warehouses":[with("branchId","otra")],"nextCursor":NSNull()],
+            ["warehouses":[good,with("code","B")],"nextCursor":NSNull()],
+            ["warehouses":[with("code","a")],"nextCursor":NSNull()],
+            ["warehouses":[good],"nextCursor":"A"],
+            ["warehouses":[good]]
+        ]
+        for page in pages {
+            let data = try JSONSerialization.data(withJSONObject: page)
+            let fixture = InventoryPageFixture(maxRequests: 1) { _ in (200,data) }
+            defer { fixture.close() }
+            do {
+                _ = try await fixture.repository(at: FileManager.default.temporaryDirectory).listWarehouses(branchId: "br_main")
+                XCTFail("Se aceptó una página incompleta")
+            } catch { XCTAssertEqual(fixture.requests,1) }
+        }
+    }
+
+    func testDirectorySessionChangeDiscardsTheResponse() async throws {
+        let organizations = InMemoryOrganizationSelectionStore(selectedOrganizationId: "org-matriz")
+        let fixture = InventoryPageFixture(organizations: organizations) { _ in
+            organizations.selectOrganization(id: "org-nueva")
+            return (200, try warehousePageData(0..<1))
+        }
+        defer { fixture.close() }
+        do {
+            _ = try await fixture.repository(at: FileManager.default.temporaryDirectory).listWarehouses(branchId: "br_main")
+            XCTFail("Cambió la organización")
+        } catch { XCTAssertEqual(fixture.requests,1) }
+    }
+}
+
+private func warehousePageData(_ numbers: Range<Int>, next: String? = nil) throws -> Data {
+    let rows: [[String:Any]] = numbers.map { n in
+        ["id":"w\(n)","branchId":"br_main","code":String(format:"B%03d",n),"name":"Bodega \(n)","isDefault":n == 0]
+    }
+    return try JSONSerialization.data(withJSONObject:["warehouses":rows,"nextCursor":next as Any? ?? NSNull()])
 }

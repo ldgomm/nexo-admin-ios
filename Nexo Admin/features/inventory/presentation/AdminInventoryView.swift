@@ -108,6 +108,12 @@ struct AdminInventoryView: View {
                     }
                 }
 
+                NavigationLink {
+                    InventoryWarehousePicker(model: viewModel)
+                } label: {
+                    LabeledContent("Bodega", value: viewModel.selectedWarehouse?.name ?? "Todas")
+                }
+
                 TextField("Producto, SKU o código", text: $viewModel.query)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -200,6 +206,63 @@ struct AdminInventoryView: View {
             }
         }
         .refreshable { await viewModel.refresh() }
+    }
+}
+
+
+private struct InventoryWarehousePicker: View {
+    @ObservedObject var model: AdminInventoryViewModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var search = ""
+
+    var body: some View {
+        List {
+            Button {
+                model.selectWarehouse(nil)
+                dismiss()
+            } label: {
+                HStack {
+                    Text("Todas las bodegas")
+                    Spacer()
+                    if model.selectedWarehouse == nil { Image(systemName: "checkmark") }
+                }
+            }
+            switch model.warehouseDirectory {
+            case .loading:
+                ProgressView("Cargando bodegas…")
+            case .failed(let message):
+                Text(message)
+                Button("Reintentar") { Task { await model.loadWarehouses() } }
+            case .ready(let warehouses):
+                let visible = warehouses.filter {
+                    search.isEmpty || $0.name.localizedStandardContains(search) || $0.code.localizedStandardContains(search)
+                }
+                if visible.isEmpty {
+                    Text(warehouses.isEmpty ? "Esta sucursal no tiene bodegas activas." : "Ninguna bodega coincide con la búsqueda.")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(visible) { warehouse in
+                    Button {
+                        model.selectWarehouse(warehouse)
+                        dismiss()
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(warehouse.name)
+                                Text(warehouse.isDefault ? "\(warehouse.code) · Predeterminada" : warehouse.code)
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if model.selectedWarehouse?.id == warehouse.id { Image(systemName: "checkmark") }
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("Bodegas")
+        .searchable(text: $search, prompt: "Nombre o código")
+        .task(id: model.contextID) { await model.loadWarehouses() }
+        .refreshable { await model.loadWarehouses() }
     }
 }
 
