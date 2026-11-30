@@ -1434,11 +1434,12 @@ import Combine
 private struct AdminCatalogQuantityRepositoryKey: EnvironmentKey {
     static let defaultValue: (any AdminCatalogQuantityRepository)?=nil
 }
-private enum AdminCatalogQuantityRoute:Hashable { case unit(String) }
+private enum AdminCatalogQuantityRoute:Hashable { case unit(String), preview(String,Int) }
 struct AdminCatalogQuantityView:View {
     let repository:any AdminCatalogQuantityRepository;let organizationId:String;let mode:AdminCatalogQuantityMode
     @StateObject private var model:AdminCatalogQuantityViewModel
     @State private var query=""
+    @State private var countInput=""
     @Environment(\.scenePhase) private var scenePhase
     init(repository:any AdminCatalogQuantityRepository,organizationId:String,mode:AdminCatalogQuantityMode = .units) {
         self.repository=repository;self.organizationId=organizationId;self.mode=mode
@@ -1451,7 +1452,12 @@ struct AdminCatalogQuantityView:View {
                     TextField(mode.isPackaging ? "Buscar presentación" : "Buscar unidad o símbolo",text:$query).submitLabel(.search).onSubmit { reload() }
                     Button("Buscar") { reload() }.disabled(model.isLoading)
                 }
-                Text(mode.isPackaging ? "Consulta las cantidades, conversiones y vigencias definidas para este producto. Una definición vigente no confirma existencias disponibles." : "Unidades de medida del negocio, con sus versiones y reglas de precisión.").font(.footnote).foregroundStyle(.secondary)
+                if let count=mode.packageCount {
+                    LabeledContent("Presentaciones por calcular",value:String(count))
+                    if let page=model.page { LabeledContent("Vigencia consultada",value:date(page.asOf)) }
+                } else {
+                    Text(mode.isPackaging ? "Consulta las cantidades, conversiones y vigencias definidas para este producto. Una definición vigente no confirma existencias disponibles." : "Unidades de medida del negocio, con sus versiones y reglas de precisión.").font(.footnote).foregroundStyle(.secondary)
+                }
                 if model.isLoading { ProgressView("Consultando…") }
                 if let message=model.message {
                     Text(message).foregroundStyle(.red)
@@ -1464,6 +1470,16 @@ struct AdminCatalogQuantityView:View {
                     if let u=product.catalogUnit { LabeledContent("Unidad registrada del producto",value:u.name) }
                     else { Text("El producto no tiene una unidad registrada en el catálogo.").foregroundStyle(.secondary) }
                     Text("La unidad registrada y las conversiones de cada presentación se consultan por separado.").font(.footnote).foregroundStyle(.secondary)
+                }
+                if case .packaging(let productID) = mode {
+                    Section("Calcular unidades contenidas") {
+                        TextField("Número de presentaciones",text:$countInput).keyboardType(.numberPad)
+                        if let count=AdminCatalogQuantityWire.packageCount(countInput) {
+                            NavigationLink("Calcular",value:AdminCatalogQuantityRoute.preview(productID,count))
+                        } else if !countInput.isEmpty {
+                            Text("Ingresa un entero entre 1 y 999999.").font(.footnote)
+                        }
+                    }
                 }
             }
             ForEach(model.units) { unit in
@@ -1482,6 +1498,18 @@ struct AdminCatalogQuantityView:View {
             ForEach(model.packaging) { p in
                 Section(p.code+" · v"+String(p.version)) {
                     LabeledContent("Vigencia",value:p.effectiveNow ? "Vigente" : "Fuera de vigencia")
+                    if let calculation=p.calculation {
+                        switch calculation.status {
+                        case .ready:
+                            if let amount=calculation.amount,let target=p.containedUnit {
+                                LabeledContent("Cantidad total",value:amount+" "+target.symbol)
+                            }
+                        case .unavailable: Text("Esta versión no tiene una conversión vigente que pueda utilizarse.").font(.footnote)
+                        case .roundingRequired: Text("El resultado necesita redondeo y la unidad exige una cantidad exacta.").font(.footnote)
+                        case .outOfRange: Text("La cantidad supera el máximo admitido para la unidad.").font(.footnote)
+                        case .precisionLimit: Text("El redondeo al par pierde precisión con esta cantidad.").font(.footnote)
+                        }
+                    }
                     if p.issues.isEmpty,let s=p.packagingUnit,let t=p.containedUnit {
                         Text("1 "+s.symbol+" = "+p.quantityTitle+" "+t.symbol).font(.headline)
                     } else {
@@ -1501,9 +1529,12 @@ struct AdminCatalogQuantityView:View {
             }
         }
         .navigationDestination(for:AdminCatalogQuantityRoute.self) { route in
-            switch route { case .unit(let id):AdminCatalogQuantityView(repository:repository,organizationId:organizationId,mode:.unit(id)) }
+            switch route {
+            case .unit(let id):AdminCatalogQuantityView(repository:repository,organizationId:organizationId,mode:.unit(id))
+            case .preview(let id,let count):AdminCatalogQuantityView(repository:repository,organizationId:organizationId,mode:.packagingPreview(id,count))
+            }
         }
-        .navigationTitle(mode.isPackaging ? "Presentaciones y unidades" : "Unidades de medida").navigationBarTitleDisplayMode(.inline)
+        .navigationTitle(mode.packageCount != nil ? "Cálculo de presentaciones" : (mode.isPackaging ? "Presentaciones y unidades" : "Unidades de medida")).navigationBarTitleDisplayMode(.inline)
         .task(id:organizationId+"|"+mode.key) { await model.load(organization:organizationId,mode:mode,query:query) }
         .refreshable { await model.load(organization:organizationId,mode:mode,query:query) }
         .onChange(of:scenePhase) { _,phase in if phase == .active { reload() } else { model.invalidate() } }

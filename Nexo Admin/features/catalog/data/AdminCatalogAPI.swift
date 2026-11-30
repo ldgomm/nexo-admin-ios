@@ -593,6 +593,7 @@ import Foundation
         if !mode.isDetail {
             url.queryItems=[URLQueryItem(name:"q",value:query.trimmingCharacters(in:.whitespacesAndNewlines)),URLQueryItem(name:"limit",value:"25")]
             if let after { url.queryItems?.append(URLQueryItem(name:"after",value:after)) }
+            if let count=mode.packageCount { url.queryItems?.append(URLQueryItem(name:"packageCount",value:String(count))) }
         }
         guard let address=url.url else { throw AdminCatalogControlError.invalidResponse }
         var request=URLRequest(url:address,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:20)

@@ -1729,6 +1729,66 @@ private func packagingSample()->Data {
         let other=InMemoryOrganizationSelectionStore(selectedOrganizationId:"other")
         do { _=try await remote(store,other).read(organizationId:"org",mode:.units,query:"",after:nil);XCTFail("Expected changed context") } catch {}
     }
+    private func previewData(count:Int=3,status:String="READY",amount:Any="18") throws -> Data {
+        var object=try XCTUnwrap(JSONSerialization.jsonObject(with:packagingSample()) as? [String:Any])
+        var rows=try XCTUnwrap(object["packaging"] as? [[String:Any]])
+        rows[0]["calculation"] = ["status":status,"amount":amount]
+        object["packageCount"]=count
+        object["packaging"]=rows
+        return try JSONSerialization.data(withJSONObject:object)
+    }
+    func testPackageCountAcceptsOnlyBoundedWholePresentations() {
+        for sample in ["1","3","999999"] { XCTAssertEqual(AdminCatalogQuantityWire.packageCount(sample),Int(sample)) }
+        for sample in ["", "0", "01", "1.5", "1,5", "-1", "+1","1e2","1000000","１２","1\n"," 2"] {
+            XCTAssertNil(AdminCatalogQuantityWire.packageCount(sample))
+        }
+    }
+    func testPreviewBindsCountProductAndOrganization() throws {
+        let value=try page(previewData())
+        try value.validate(organization:"org",mode:.packagingPreview("product",3))
+        XCTAssertEqual(value.packaging.first?.calculation?.amount,"18")
+        XCTAssertThrowsError(try value.validate(organization:"org",mode:.packagingPreview("product",2)))
+        XCTAssertThrowsError(try value.validate(organization:"org",mode:.packagingPreview("other",3)))
+        XCTAssertThrowsError(try value.validate(organization:"other",mode:.packagingPreview("product",3)))
+        XCTAssertThrowsError(try value.validate(organization:"org",mode:.packaging("product")))
+        XCTAssertThrowsError(try page(packagingSample()).validate(organization:"org",mode:.packagingPreview("product",3)))
+    }
+    func testPreviewRequiresCanonicalAmountAndTargetPrecision() throws {
+        for bad in ["01","1.0","0.1","-1","1e3","100000000000000000000000000"] {
+            XCTAssertThrowsError(try page(previewData(amount:bad)).validate(organization:"org",mode:.packagingPreview("product",3)))
+        }
+        for allowed in ["0","18","99999999999999999999999999"] {
+            try page(previewData(amount:allowed)).validate(organization:"org",mode:.packagingPreview("product",3))
+        }
+        XCTAssertThrowsError(try page(previewData(amount:NSNull())).validate(organization:"org",mode:.packagingPreview("product",3)))
+    }
+    func testPreviewRejectsContradictoryAvailability() throws {
+        let mode=AdminCatalogQuantityMode.packagingPreview("product",3)
+        for status in ["ROUNDING_REQUIRED","OUT_OF_RANGE"] {
+            try page(previewData(status:status,amount:NSNull())).validate(organization:"org",mode:mode)
+            XCTAssertThrowsError(try page(previewData(status:status,amount:"18")).validate(organization:"org",mode:mode))
+        }
+        XCTAssertThrowsError(try page(previewData(status:"UNAVAILABLE",amount:NSNull())).validate(organization:"org",mode:mode))
+        XCTAssertThrowsError(try page(previewData(status:"PRECISION_LIMIT",amount:NSNull())).validate(organization:"org",mode:mode))
+        XCTAssertThrowsError(try page(previewData(status:"UNKNOWN",amount:NSNull())))
+    }
+    func testPreviewUsesTheAuthenticatedPackagingRead() async throws {
+        let store=InMemoryAuthTokenStore(tokens:tokens()),org=InMemoryOrganizationSelectionStore(selectedOrganizationId:"org")
+        let data=try previewData()
+        QuantityTestURLProtocol.handler={ request in
+            let address=try XCTUnwrap(request.url)
+            let parameters=try XCTUnwrap(URLComponents(url:address,resolvingAgainstBaseURL:false)?.queryItems)
+            XCTAssertEqual(parameters.filter { $0.name=="packageCount" }.map(\.value),["3"])
+            XCTAssertEqual(address.path,"/api/v1/admin/catalog/control/items/product/packaging")
+            XCTAssertEqual(request.httpMethod,"GET")
+            XCTAssertNil(request.httpBody)
+            XCTAssertEqual(request.value(forHTTPHeaderField:"X-Organization-Id"),"org")
+            return (200,data,["Content-Type":"application/json","Cache-Control":"no-store"])
+        }
+        defer { QuantityTestURLProtocol.handler=nil }
+        let result=try await remote(store,org).read(organizationId:"org",mode:.packagingPreview("product",3),query:"",after:nil)
+        XCTAssertEqual(result.packageCount,3)
+    }
     private func tokens()->SessionTokens {
         let end=ISO8601DateFormatter().string(from:Date().addingTimeInterval(3600))
         return SessionTokens(accessToken:UUID().uuidString,accessTokenExpiresAt:end,refreshToken:UUID().uuidString,refreshTokenExpiresAt:end,sessionId:"session",userId:"actor",mustChangePassword:false)

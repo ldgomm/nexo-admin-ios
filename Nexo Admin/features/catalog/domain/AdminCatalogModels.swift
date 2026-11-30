@@ -1283,20 +1283,32 @@ struct AdminCatalogClassificationReceipt:Codable,Equatable,Sendable {
 import Foundation
 
 enum AdminCatalogQuantityMode:Equatable,Sendable {
-    case units,unit(String),packaging(String)
-    var key:String { switch self { case .units:return "units";case .unit(let id):return "unit:"+id;case .packaging(let id):return "packaging:"+id } }
+    case units,unit(String),packaging(String),packagingPreview(String,Int)
+    var key:String { switch self { case .units:return "units";case .unit(let id):return "unit:"+id;case .packaging(let id):return "packaging:"+id;case .packagingPreview(let id,let count):return "packaging:"+id+":"+String(count) } }
     var isDetail:Bool { if case .unit = self { return true };return false }
-    var isPackaging:Bool { if case .packaging = self { return true };return false }
-    var path:String { switch self { case .units:return "/api/v1/admin/catalog/control/units";case .unit(let id):return "/api/v1/admin/catalog/control/units/"+id;case .packaging(let id):return "/api/v1/admin/catalog/control/items/"+id+"/packaging" } }
+    var isPackaging:Bool {
+        switch self { case .packaging, .packagingPreview:return true;default:return false }
+    }
+    var packageCount:Int? {
+        if case .packagingPreview(_,let count) = self { return count }
+        return nil
+    }
+    var path:String { switch self { case .units:return "/api/v1/admin/catalog/control/units";case .unit(let id):return "/api/v1/admin/catalog/control/units/"+id;case .packaging(let id),.packagingPreview(let id,_):return "/api/v1/admin/catalog/control/items/"+id+"/packaging" } }
     func validate() throws {
         switch self {
         case .units:break
         case .unit(let id):guard AdminCatalogQuantityWire.uuid(id) else { throw AdminCatalogControlError.invalidResponse }
         case .packaging(let id):guard AdminCatalogControlWire.id(id) else { throw AdminCatalogControlError.invalidResponse }
+        case .packagingPreview(let id,let count):
+            guard AdminCatalogControlWire.id(id), (1...999999).contains(count) else { throw AdminCatalogControlError.invalidResponse }
         }
     }
 }
 enum AdminCatalogQuantityWire {
+    static func packageCount(_ text:String) -> Int? {
+        guard matches(text, "^[1-9][0-9]{0,5}$") else { return nil }
+        return Int(text)
+    }
     static func matches(_ s:String,_ pattern:String)->Bool { !s.isEmpty && s.range(of:pattern,options:.regularExpression)==(s.startIndex..<s.endIndex) }
     static func uuid(_ s:String)->Bool { matches(s,"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$") }
     // Preserve all 38 digits as text; never pass quantities through binary floating point.
@@ -1353,7 +1365,26 @@ struct AdminCatalogQuantityProduct:Codable,Equatable,Sendable {
         }
     }
 }
+struct AdminCatalogPackagingCalculation:Codable,Equatable,Sendable {
+    enum Status:String,Codable,Sendable { case ready="READY", unavailable="UNAVAILABLE", roundingRequired="ROUNDING_REQUIRED", outOfRange="OUT_OF_RANGE", precisionLimit="PRECISION_LIMIT" }
+    let status:Status
+    let amount:String?
+
+    func validate(for row:AdminCatalogPackagingLevel) throws {
+        guard row.effectiveNow == (status != .unavailable) else { throw AdminCatalogControlError.invalidResponse }
+        if status == .ready {
+            guard let amount, let target=row.containedUnit,
+                  amount=="0" || AdminCatalogQuantityWire.decimal(amount)==amount else { throw AdminCatalogControlError.invalidResponse }
+            let fraction = amount.split(separator:".").dropFirst().first
+            guard (fraction?.count ?? 0) <= target.decimalScale else { throw AdminCatalogControlError.invalidResponse }
+        } else {
+            guard amount==nil, status != .roundingRequired || row.containedUnit?.roundingMode=="UNNECESSARY",
+                  status != .precisionLimit || row.containedUnit?.roundingMode=="HALF_EVEN" else { throw AdminCatalogControlError.invalidResponse }
+        }
+    }
+}
 struct AdminCatalogPackagingLevel:Codable,Equatable,Identifiable,Sendable {
+    let calculation:AdminCatalogPackagingCalculation?
     let id:String;let code:String;let productId:String;let version:Int
     let packagingUnitId:String;let containedUnitId:String;let conversionId:String
     let packagingUnit:AdminCatalogQuantityUnit?;let containedUnit:AdminCatalogQuantityUnit?
@@ -1388,6 +1419,7 @@ struct AdminCatalogPackagingLevel:Codable,Equatable,Identifiable,Sendable {
     }
 }
 struct AdminCatalogQuantityPage:Codable,Equatable,Sendable {
+    let packageCount:Int?
     let schemaVersion:Int;let organizationId:String;let actorMembershipId:String
     let readOnly:Bool;let canMutate:Bool;let kind:String;let asOf:String
     let units:[AdminCatalogQuantityUnit];let packaging:[AdminCatalogPackagingLevel];let product:AdminCatalogQuantityProduct?
@@ -1395,7 +1427,7 @@ struct AdminCatalogQuantityPage:Codable,Equatable,Sendable {
     var ids:[String] { kind=="UNITS" ? units.map(\.id) : packaging.map(\.id) }
     func validate(organization:String,mode:AdminCatalogQuantityMode = .units,after:String?=nil,limit:Int=25) throws {
         try mode.validate()
-        guard schemaVersion==1,readOnly,!canMutate,!organization.isEmpty,organizationId==organization,
+        guard schemaVersion==1,readOnly,!canMutate,packageCount==mode.packageCount,!organization.isEmpty,organizationId==organization,
               AdminCatalogControlWire.id(actorMembershipId),let timestamp=AdminCatalogControlWire.timestamp(asOf),
               kind==(mode.isPackaging ? "PACKAGING" : "UNITS"),(1...50).contains(limit),ids.count<=limit,
               Set(ids).count==ids.count,hasMore ? (ids.count==limit && nextCursor==ids.last) : nextCursor==nil else { throw AdminCatalogControlError.invalidResponse }
@@ -1406,10 +1438,14 @@ struct AdminCatalogQuantityPage:Codable,Equatable,Sendable {
             guard product==nil,packaging.isEmpty else { throw AdminCatalogControlError.invalidResponse }
             for u in units { try u.validate(asOf:timestamp) }
             if case .unit(let id)=mode { guard ids==[id],!hasMore,after==nil else { throw AdminCatalogControlError.invalidResponse } }
-        case .packaging(let id):
+        case .packaging(let id),.packagingPreview(let id,_):
             guard units.isEmpty,let product else { throw AdminCatalogControlError.invalidResponse }
             try product.validate(id:id)
-            for p in packaging { try p.validate(product:id,asOf:timestamp) }
+            for p in packaging {
+                try p.validate(product:id,asOf:timestamp)
+                guard (p.calculation != nil) == (packageCount != nil) else { throw AdminCatalogControlError.invalidResponse }
+                try p.calculation?.validate(for:p)
+            }
         }
     }
 }
