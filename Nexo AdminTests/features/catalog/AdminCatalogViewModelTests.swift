@@ -1541,3 +1541,214 @@ private final class ClassificationTestURLProtocol:URLProtocol,@unchecked Sendabl
         XCTAssertEqual(model.phase,.editing);XCTAssertNil(model.preview)
     }
 }
+
+// Canonical quantity definitions and product packaging consultation
+import Foundation
+import XCTest
+@testable import Nexo_Admin
+
+private func quantityID(_ n:Int)->String { String(format:"00000000-0000-0000-0000-%012d",n) }
+private func quantityUnit(_ n:Int=1)->[String:Any] {
+    ["id":quantityID(n),"code":"UNIT_\(n)","symbol":"u","category":"COUNT","decimalScale":0,"roundingMode":"UNNECESSARY",
+     "status":"ACTIVE","version":1,"validFrom":"2026-01-01T00:00:00.000000Z","validUntil":"2027-01-01T00:00:00.000000Z","effectiveNow":true]
+}
+private func quantitySample(count:Int=1,more:Bool=false,start:Int=1)->Data {
+    let rows=(start..<(start+count)).map { quantityUnit($0) }
+    return try! JSONSerialization.data(withJSONObject:["schemaVersion":1,"organizationId":"org","actorMembershipId":"member",
+        "readOnly":true,"canMutate":false,"kind":"UNITS","asOf":"2026-11-10T00:00:00.000000Z",
+        "units":rows,"packaging":[],"product":NSNull(),"hasMore":more,"nextCursor":more ? (rows.last?["id"] ?? NSNull()) : NSNull()])
+}
+private func packagingSample()->Data {
+    var box=quantityUnit(100);box["category"]="PACKAGING";box["symbol"]="caja"
+    let unit=quantityUnit();let conversion:[String:Any]=["id":quantityID(101),"fromUnitId":quantityID(100),"toUnitId":quantityID(1),
+        "factor":"6.000000000000","version":1,"scopeType":"CATALOG_ITEM","productId":"product", "validFrom":unit["validFrom"]!,"validUntil":unit["validUntil"]!]
+    let row:[String:Any]=["id":quantityID(102),"code":"CAJA_6","productId":"product","version":1,"packagingUnitId":quantityID(100),
+        "containedUnitId":quantityID(1),"conversionId":quantityID(101),"packagingUnit":box,"containedUnit":unit,"containedQuantity":"6.000000000000",
+        "conversion":conversion,"barcode":"12345678","validFrom":unit["validFrom"]!,"validUntil":unit["validUntil"]!,"issues":[],"effectiveNow":true]
+    return try! JSONSerialization.data(withJSONObject:["schemaVersion":1,"organizationId":"org","actorMembershipId":"member",
+        "readOnly":true,"canMutate":false,"kind":"PACKAGING","asOf":"2026-11-10T00:00:00.000000Z","units":[],"packaging":[row],
+        "product":["id":"product","name":"Producto","status":"ACTIVE","version":1,"catalogUnit":NSNull()],"hasMore":false,"nextCursor":NSNull()])
+}
+@MainActor private final class QuantityTestRepository:AdminCatalogQuantityRepository {
+    var current="org|user|session";var data=quantitySample();var failure:AdminCatalogControlError?
+    var delayed=false;var pending:[CheckedContinuation<AdminCatalogQuantityPage,Error>]=[]
+    func context(organizationId:String) throws -> String { current }
+    func read(organizationId:String,mode:AdminCatalogQuantityMode,query:String,after:String?) async throws -> AdminCatalogQuantityPage {
+        if let failure { throw failure }
+        if delayed { return try await withCheckedThrowingContinuation { pending.append($0) } }
+        return try JSONDecoder().decode(AdminCatalogQuantityPage.self,from:data)
+    }
+}
+@MainActor final class AdminCatalogQuantityTests:XCTestCase {
+    private func page(_ data:Data) throws -> AdminCatalogQuantityPage { try JSONDecoder().decode(AdminCatalogQuantityPage.self,from:data) }
+    private func changed(_ key:String,_ value:Any,data:Data=quantitySample()) throws -> AdminCatalogQuantityPage {
+        var object=try XCTUnwrap(JSONSerialization.jsonObject(with:data) as? [String:Any]);object[key]=value
+        return try page(JSONSerialization.data(withJSONObject:object))
+    }
+    private func unit(_ changes:[String:Any]) throws -> AdminCatalogQuantityPage {
+        var row=quantityUnit();for (key,value) in changes { row[key]=value };return try changed("units",[row])
+    }
+    private func packaging(_ changes:[String:Any]) throws -> AdminCatalogQuantityPage {
+        let object=try XCTUnwrap(JSONSerialization.jsonObject(with:packagingSample()) as? [String:Any]);var row=(object["packaging"] as! [[String:Any]])[0]
+        for (key,value) in changes { row[key]=value };return try changed("packaging",[row],data:packagingSample())
+    }
+    func testCanonicalUnitAndPackagingDecode() throws {
+        let u=try page(quantitySample());try u.validate(organization:"org");XCTAssertEqual(u.units[0].roundingTitle,"Sin redondeo")
+        let p=try page(packagingSample());try p.validate(organization:"org",mode:.packaging("product"))
+        XCTAssertEqual(p.packaging[0].quantityTitle,"6");XCTAssertNil(p.product?.catalogUnit)
+    }
+    func testReadOnlyAndKindMustBeExact() throws {
+        for (key,value) in [("schemaVersion",2 as Any),("readOnly",false),("canMutate",true),("kind","PACKAGING"),("asOf","bad")] {
+            XCTAssertThrowsError(try changed(key,value).validate(organization:"org"))
+        }
+    }
+    func testForeignOrganizationWrongDetailAndProductRejected() throws {
+        XCTAssertThrowsError(try page(quantitySample()).validate(organization:"other"))
+        XCTAssertThrowsError(try page(quantitySample()).validate(organization:"org",mode:.unit(quantityID(2))))
+        XCTAssertThrowsError(try page(packagingSample()).validate(organization:"org",mode:.packaging("other")))
+        XCTAssertThrowsError(try packaging(["productId":"other"]).validate(organization:"org",mode:.packaging("product")))
+    }
+    func testPaginationRequiresFullPageAndLastCursor() throws {
+        try page(quantitySample(count:25,more:true)).validate(organization:"org")
+        XCTAssertThrowsError(try page(quantitySample(count:24,more:true)).validate(organization:"org"))
+        XCTAssertThrowsError(try page(quantitySample(count:26)).validate(organization:"org"))
+        XCTAssertThrowsError(try changed("nextCursor",quantityID(99)).validate(organization:"org"))
+    }
+    func testDuplicateUnorderedAndRepeatedCursorRejected() throws {
+        XCTAssertThrowsError(try changed("units",[quantityUnit(),quantityUnit()]).validate(organization:"org"))
+        XCTAssertThrowsError(try changed("units",[quantityUnit(2),quantityUnit(1)]).validate(organization:"org"))
+        XCTAssertThrowsError(try page(quantitySample()).validate(organization:"org",after:quantityID(1)))
+    }
+    func testScaleRoundingDimensionsAndDatesValidated() throws {
+        let endBeforeStart="2025-01-01T00:00:00.000000Z"
+        XCTAssertNotNil(AdminCatalogControlWire.timestamp(endBeforeStart))
+        for (key,value) in [("decimalScale",13 as Any),("roundingMode","APPROXIMATE"),("version",0),("category","UNKNOWN"),("validUntil",endBeforeStart),("id","unit"),("status","DELETED")] {
+            XCTAssertThrowsError(try unit([key:value]).validate(organization:"org"))
+        }
+    }
+    func testHistoricalFutureAndInactiveDefinitionsNeverClaimCurrent() throws {
+        for status in ["DRAFT","INACTIVE","SUPERSEDED"] {
+            try unit(["status":status,"effectiveNow":false]).validate(organization:"org")
+            XCTAssertThrowsError(try unit(["status":status,"effectiveNow":true]).validate(organization:"org"))
+        }
+        let futureStart="2026-12-01T00:00:00.000000Z"
+        XCTAssertNotNil(AdminCatalogControlWire.timestamp(futureStart))
+        XCTAssertNil(AdminCatalogControlWire.timestamp("2026-12-01T00:00:00Z"))
+        try unit(["validFrom":futureStart,"effectiveNow":false]).validate(organization:"org")
+        XCTAssertThrowsError(try unit(["validFrom":futureStart,"effectiveNow":true]).validate(organization:"org"))
+    }
+    func testExactDecimalRetainsAllDigitsWithoutDouble() throws {
+        XCTAssertEqual(AdminCatalogQuantityWire.decimal("12345678901234567890123456.123456789012"),"12345678901234567890123456.123456789012")
+        XCTAssertEqual(AdminCatalogQuantityWire.decimal("0.000000000001"),"0.000000000001")
+        for bad in ["0","0.000","-1","+1","1e3","1.0000000000001","123456789012345678901234567","NaN","6\n"] { XCTAssertNil(AdminCatalogQuantityWire.decimal(bad)) }
+    }
+    func testFactorMismatchExplainedAndCannotClaimEffective() throws {
+        try packaging(["containedQuantity":"7","issues":["FACTOR_MISMATCH"],"effectiveNow":false]).validate(organization:"org",mode:.packaging("product"))
+        XCTAssertThrowsError(try packaging(["containedQuantity":"7"]).validate(organization:"org",mode:.packaging("product")))
+        XCTAssertThrowsError(try packaging(["containedQuantity":"7","issues":["FACTOR_MISMATCH"],"effectiveNow":true]).validate(organization:"org",mode:.packaging("product")))
+    }
+    func testMissingReferenceAndDimensionIssuesAreVerified() throws {
+        try packaging(["packagingUnit":NSNull(),"issues":["MISSING_REFERENCE"],"effectiveNow":false]).validate(organization:"org",mode:.packaging("product"))
+        var box=quantityUnit(100);box["category"]="MASS"
+        try packaging(["packagingUnit":box,"issues":["DIMENSION_MISMATCH"],"effectiveNow":false]).validate(organization:"org",mode:.packaging("product"))
+        XCTAssertThrowsError(try packaging(["packagingUnit":box]).validate(organization:"org",mode:.packaging("product")))
+        XCTAssertThrowsError(try packaging(["issues":["UNKNOWN"],"effectiveNow":false]).validate(organization:"org",mode:.packaging("product")))
+    }
+    func testConversionScopeAndUnitBindingChecked() throws {
+        let o=try XCTUnwrap(JSONSerialization.jsonObject(with:packagingSample()) as? [String:Any]);let row=(o["packaging"] as! [[String:Any]])[0]
+        var c=row["conversion"] as! [String:Any];c["productId"]="other"
+        try packaging(["conversion":c,"issues":["CONVERSION_SCOPE"],"effectiveNow":false]).validate(organization:"org",mode:.packaging("product"))
+        XCTAssertThrowsError(try packaging(["conversion":c]).validate(organization:"org",mode:.packaging("product")))
+        XCTAssertThrowsError(try packaging(["containedUnitId":quantityID(3)]).validate(organization:"org",mode:.packaging("product")))
+    }
+    func testPeriodMismatchRetainsVisibleDefinition() throws {
+        let packagingStart="2025-01-01T00:00:00.000000Z"
+        XCTAssertNotNil(AdminCatalogControlWire.timestamp(packagingStart))
+        let value=try packaging(["validFrom":packagingStart,"issues":["PERIOD_MISMATCH"],"effectiveNow":false])
+        try value.validate(organization:"org",mode:.packaging("product"))
+        XCTAssertEqual(value.packaging[0].validFrom,packagingStart)
+        XCTAssertFalse(value.packaging[0].effectiveNow)
+        XCTAssertThrowsError(try packaging(["validFrom":packagingStart]).validate(organization:"org",mode:.packaging("product")))
+    }
+    func testChangedModeCannotReuseUnitCursor() async throws {
+        let r=QuantityTestRepository();r.data=quantitySample(count:25,more:true);let model=AdminCatalogQuantityViewModel(repository:r)
+        await model.load(organization:"org");await model.load(organization:"org",mode:.packaging("product"),more:true)
+        XCTAssertTrue(model.units.isEmpty);XCTAssertFalse(model.verified)
+    }
+    func testDeniedReadClearsPreviousData() async {
+        let r=QuantityTestRepository()
+        let model=AdminCatalogQuantityViewModel(repository:r);await model.load(organization:"org");XCTAssertTrue(model.verified)
+        r.failure = .rejected(403);await model.load(organization:"org");XCTAssertTrue(model.units.isEmpty);XCTAssertFalse(model.verified);XCTAssertNotNil(model.message)
+    }
+    func testVerifiedPagesAppend() async throws {
+        let r=QuantityTestRepository();r.data=try quantitySample(count:25,more:true);let model=AdminCatalogQuantityViewModel(repository:r)
+        await model.load(organization:"org");r.data=try quantitySample(start:26)
+        await model.load(organization:"org",more:true);XCTAssertEqual(model.units.count,26);XCTAssertNil(model.nextCursor)
+    }
+    func testChangedContextBlocksPaginationAndClearsRows() async throws {
+        let r=QuantityTestRepository();r.data=try quantitySample(count:25,more:true);let model=AdminCatalogQuantityViewModel(repository:r)
+        await model.load(organization:"org");r.current="other|user|session"
+        await model.load(organization:"org",more:true);XCTAssertTrue(model.units.isEmpty);XCTAssertFalse(model.verified)
+    }
+    func testChangedSearchCannotReuseCursor() async throws {
+        let r=QuantityTestRepository();r.data=try quantitySample(count:25,more:true);let model=AdminCatalogQuantityViewModel(repository:r)
+        await model.load(organization:"org",query:"first");await model.load(organization:"org",query:"second",more:true)
+        XCTAssertTrue(model.units.isEmpty);XCTAssertFalse(model.verified)
+    }
+    func testChangedMembershipCannotAppend() async throws {
+        let r=QuantityTestRepository();r.data=try quantitySample(count:25,more:true);let model=AdminCatalogQuantityViewModel(repository:r)
+        await model.load(organization:"org")
+        var object=try XCTUnwrap(JSONSerialization.jsonObject(with:quantitySample(start:26)) as? [String:Any]);object["actorMembershipId"]="replacement"
+        r.data=try JSONSerialization.data(withJSONObject:object);await model.load(organization:"org",more:true)
+        XCTAssertTrue(model.units.isEmpty);XCTAssertFalse(model.verified)
+    }
+    func testLateResponseCannotRestoreInvalidatedView() async throws {
+        let r=QuantityTestRepository();r.delayed=true;let model=AdminCatalogQuantityViewModel(repository:r)
+        let task=Task { await model.load(organization:"org") }
+        for _ in 0..<1000 where r.pending.isEmpty { await Task.yield() }
+        XCTAssertEqual(r.pending.count,1);model.invalidate()
+        if !r.pending.isEmpty { r.pending.removeFirst().resume(returning:try page(quantitySample())) } else { r.delayed=false;task.cancel() }
+        await task.value;XCTAssertTrue(model.units.isEmpty);XCTAssertFalse(model.verified)
+    }
+    func testNetworkUsesQuantityGetAndOrganizationOnly() async throws {
+        let store=InMemoryAuthTokenStore(tokens:tokens()),org=InMemoryOrganizationSelectionStore(selectedOrganizationId:"org")
+        QuantityTestURLProtocol.handler={ request in
+            XCTAssertEqual(request.httpMethod,"GET");XCTAssertNil(request.httpBody);XCTAssertEqual(request.url?.path,"/api/v1/admin/catalog/control/units")
+            XCTAssertEqual(request.value(forHTTPHeaderField:"X-Organization-Id"),"org");XCTAssertFalse(request.httpShouldHandleCookies)
+            for name in ["Idempotency-Key","X-Branch-Id","X-Activity-Id","Cookie"] { XCTAssertNil(request.value(forHTTPHeaderField:name)) }
+            return (200,try quantitySample(),["Content-Type":"application/json","Cache-Control":"no-store"])
+        }
+        defer { QuantityTestURLProtocol.handler=nil }
+        let value=try await remote(store,org).read(organizationId:"org",mode:.units,query:"pan & arroz",after:nil);XCTAssertEqual(value.units.count,1)
+    }
+    func testNetworkRejectsCachingAndWrongScope() async throws {
+        let store=InMemoryAuthTokenStore(tokens:tokens()),org=InMemoryOrganizationSelectionStore(selectedOrganizationId:"org")
+        QuantityTestURLProtocol.handler={ _ in (200,try quantitySample(),["Content-Type":"application/json"]) }
+        defer { QuantityTestURLProtocol.handler=nil }
+        do { _=try await remote(store,org).read(organizationId:"org",mode:.units,query:"",after:nil);XCTFail("Expected invalid response") } catch {}
+        let other=InMemoryOrganizationSelectionStore(selectedOrganizationId:"other")
+        do { _=try await remote(store,other).read(organizationId:"org",mode:.units,query:"",after:nil);XCTFail("Expected changed context") } catch {}
+    }
+    private func tokens()->SessionTokens {
+        let end=ISO8601DateFormatter().string(from:Date().addingTimeInterval(3600))
+        return SessionTokens(accessToken:UUID().uuidString,accessTokenExpiresAt:end,refreshToken:UUID().uuidString,refreshTokenExpiresAt:end,sessionId:"session",userId:"actor",mustChangePassword:false)
+    }
+    private func remote(_ store:InMemoryAuthTokenStore,_ org:InMemoryOrganizationSelectionStore)->RemoteAdminCatalogQuantityRepository {
+        .init(baseURL:URL(string:"https://nexo.example.invalid")!,tokenStore:store,organizationStore:org,protocolClasses:[QuantityTestURLProtocol.self])
+    }
+}
+private final class QuantityTestURLProtocol:URLProtocol,@unchecked Sendable {
+    @MainActor static var handler:((URLRequest)throws->(Int,Data,[String:String]))?
+    override class func canInit(with request:URLRequest)->Bool { true }
+    override class func canonicalRequest(for request:URLRequest)->URLRequest { request }
+    override func startLoading() {
+        Task { @MainActor in
+            do {
+                let (status,body,headers)=try XCTUnwrap(Self.handler)(request)
+                let response=try XCTUnwrap(HTTPURLResponse(url:XCTUnwrap(request.url),statusCode:status,httpVersion:"HTTP/1.1",headerFields:headers))
+                client?.urlProtocol(self,didReceive:response,cacheStoragePolicy:.notAllowed);client?.urlProtocol(self,didLoad:body);client?.urlProtocolDidFinishLoading(self)
+            } catch { client?.urlProtocol(self,didFailWithError:error) }
+        }
+    }
+    override func stopLoading() {}
+}

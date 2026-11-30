@@ -1278,3 +1278,142 @@ struct AdminCatalogClassificationReceipt:Codable,Equatable,Sendable {
     func preview(organizationId:String,item:AdminCatalogControlItem,proposal:AdminCatalogClassificationProposal) async throws -> AdminCatalogClassificationPreview
     func confirm(organizationId:String,itemId:String,preview:AdminCatalogClassificationPreview,key:String) async throws -> AdminCatalogClassificationReceipt
 }
+
+// Canonical quantity definitions and product packaging consultation
+import Foundation
+
+enum AdminCatalogQuantityMode:Equatable,Sendable {
+    case units,unit(String),packaging(String)
+    var key:String { switch self { case .units:return "units";case .unit(let id):return "unit:"+id;case .packaging(let id):return "packaging:"+id } }
+    var isDetail:Bool { if case .unit = self { return true };return false }
+    var isPackaging:Bool { if case .packaging = self { return true };return false }
+    var path:String { switch self { case .units:return "/api/v1/admin/catalog/control/units";case .unit(let id):return "/api/v1/admin/catalog/control/units/"+id;case .packaging(let id):return "/api/v1/admin/catalog/control/items/"+id+"/packaging" } }
+    func validate() throws {
+        switch self {
+        case .units:break
+        case .unit(let id):guard AdminCatalogQuantityWire.uuid(id) else { throw AdminCatalogControlError.invalidResponse }
+        case .packaging(let id):guard AdminCatalogControlWire.id(id) else { throw AdminCatalogControlError.invalidResponse }
+        }
+    }
+}
+enum AdminCatalogQuantityWire {
+    static func matches(_ s:String,_ pattern:String)->Bool { !s.isEmpty && s.range(of:pattern,options:.regularExpression)==(s.startIndex..<s.endIndex) }
+    static func uuid(_ s:String)->Bool { matches(s,"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$") }
+    // Preserve all 38 digits as text; never pass quantities through binary floating point.
+    static func decimal(_ s:String)->String? {
+        guard matches(s,"^(0|[1-9][0-9]{0,25})(\\.[0-9]{1,12})?$") else { return nil }
+        var value=s
+        if value.contains(".") { while value.last=="0" { value.removeLast() };if value.last=="." { value.removeLast() } }
+        return value=="0" ? nil : value
+    }
+    static func interval(_ from:String,_ until:String?) throws -> (Date,Date?) {
+        guard let start=AdminCatalogControlWire.timestamp(from) else { throw AdminCatalogControlError.invalidResponse }
+        if let until { guard let end=AdminCatalogControlWire.timestamp(until),end>start else { throw AdminCatalogControlError.invalidResponse };return (start,end) }
+        return (start,nil)
+    }
+    static func contains(_ range:(Date,Date?),_ date:Date)->Bool { range.0<=date && (range.1.map {$0>date} ?? true) }
+}
+struct AdminCatalogQuantityUnit:Codable,Equatable,Identifiable,Sendable {
+    let id:String;let code:String;let category:String;let symbol:String;let decimalScale:Int;let roundingMode:String
+    let status:String;let version:Int;let validFrom:String;let validUntil:String?;let effectiveNow:Bool
+    var statusTitle:String { ["DRAFT":"Borrador","ACTIVE":"Activa","INACTIVE":"Inactiva","SUPERSEDED":"Sustituida"][status] ?? status }
+    var categoryTitle:String { ["MASS":"Masa","VOLUME":"Volumen","LENGTH":"Longitud","AREA":"Área","TIME":"Tiempo","COUNT":"Cantidad","PACKAGING":"Presentación","APPROVED_CUSTOM":"Personalizada"][category] ?? category }
+    var roundingTitle:String { ["UNNECESSARY":"Sin redondeo","HALF_UP":"Mitad hacia arriba","HALF_EVEN":"Mitad al par","DOWN":"Hacia cero","UP":"Lejos de cero"][roundingMode] ?? roundingMode }
+    func validate(asOf:Date) throws {
+        let range=try AdminCatalogQuantityWire.interval(validFrom,validUntil)
+        guard AdminCatalogQuantityWire.uuid(id),AdminCatalogQuantityWire.matches(code,"^[A-Z0-9][A-Z0-9._-]{0,31}$"),
+              !symbol.isEmpty,symbol.count<=32,(0...12).contains(decimalScale),version>0,
+              ["MASS","VOLUME","LENGTH","AREA","TIME","COUNT","PACKAGING","APPROVED_CUSTOM"].contains(category),
+              ["UNNECESSARY","HALF_UP","HALF_EVEN","DOWN","UP"].contains(roundingMode),
+              ["DRAFT","ACTIVE","INACTIVE","SUPERSEDED"].contains(status),
+              effectiveNow==(status=="ACTIVE" && AdminCatalogQuantityWire.contains(range,asOf)) else { throw AdminCatalogControlError.invalidResponse }
+    }
+}
+struct AdminCatalogQuantityConversion:Codable,Equatable,Sendable {
+    let id:String;let fromUnitId:String;let toUnitId:String;let factor:String;let version:Int
+    let scopeType:String?;let productId:String?;let validFrom:String;let validUntil:String?
+    func validate() throws {
+        _=try AdminCatalogQuantityWire.interval(validFrom,validUntil)
+        guard [id,fromUnitId,toUnitId].allSatisfy(AdminCatalogQuantityWire.uuid),fromUnitId != toUnitId,
+              AdminCatalogQuantityWire.decimal(factor) != nil,version>0,
+              scopeType.map({!$0.isEmpty && $0.count<=128}) ?? true,productId.map(AdminCatalogControlWire.id) ?? true else { throw AdminCatalogControlError.invalidResponse }
+    }
+}
+struct AdminCatalogQuantityProduct:Codable,Equatable,Sendable {
+    struct CatalogUnit:Codable,Equatable,Sendable {
+        let id:String;let code:String;let name:String;let symbol:String?;let status:String;let version:Int
+    }
+    let id:String;let name:String;let status:String;let version:Int;let catalogUnit:CatalogUnit?
+    func validate(id expected:String) throws {
+        guard id==expected,AdminCatalogControlWire.id(id),!name.isEmpty,name.count<=256,version>0,
+              ["DRAFT","ACTIVE","PAUSED","OUT_OF_STOCK","ARCHIVED"].contains(status) else { throw AdminCatalogControlError.invalidResponse }
+        if let u=catalogUnit {
+            guard AdminCatalogControlWire.id(u.id),!u.code.isEmpty,u.code.count<=128,!u.name.isEmpty,u.name.count<=256,
+                  u.version>0,["ACTIVE","INACTIVE","ARCHIVED"].contains(u.status),u.symbol.map({$0.count<=32}) ?? true else { throw AdminCatalogControlError.invalidResponse }
+        }
+    }
+}
+struct AdminCatalogPackagingLevel:Codable,Equatable,Identifiable,Sendable {
+    let id:String;let code:String;let productId:String;let version:Int
+    let packagingUnitId:String;let containedUnitId:String;let conversionId:String
+    let packagingUnit:AdminCatalogQuantityUnit?;let containedUnit:AdminCatalogQuantityUnit?
+    let containedQuantity:String;let conversion:AdminCatalogQuantityConversion?;let barcode:String?
+    let validFrom:String;let validUntil:String;let issues:[String];let effectiveNow:Bool
+    var quantityTitle:String { AdminCatalogQuantityWire.decimal(containedQuantity) ?? containedQuantity }
+    var issueTitles:[String] { issues.map { ["MISSING_REFERENCE":"Falta una definición relacionada.","CONVERSION_SCOPE":"La conversión no corresponde al producto.","CONVERSION_UNITS":"La conversión usa otras unidades.","FACTOR_MISMATCH":"La cantidad y el factor no coinciden.","DIMENSION_MISMATCH":"Las dimensiones no son compatibles.","PERIOD_MISMATCH":"Las vigencias no cubren la presentación."][$0] ?? $0 } }
+    func validate(product expected:String,asOf:Date) throws {
+        let period=try AdminCatalogQuantityWire.interval(validFrom,validUntil)
+        guard [id,packagingUnitId,containedUnitId,conversionId].allSatisfy(AdminCatalogQuantityWire.uuid),
+              packagingUnitId != containedUnitId,productId==expected,!code.isEmpty,code.count<=128,version>0,
+              AdminCatalogQuantityWire.decimal(containedQuantity) != nil,
+              barcode.map({AdminCatalogQuantityWire.matches($0,"^[0-9]{8,14}$")}) ?? true else { throw AdminCatalogControlError.invalidResponse }
+        if let s=packagingUnit { try s.validate(asOf:asOf);guard s.id==packagingUnitId else { throw AdminCatalogControlError.invalidResponse } }
+        if let t=containedUnit { try t.validate(asOf:asOf);guard t.id==containedUnitId else { throw AdminCatalogControlError.invalidResponse } }
+        if let c=conversion { try c.validate();guard c.id==conversionId else { throw AdminCatalogControlError.invalidResponse } }
+        var expectedIssues:[String]=[]
+        if packagingUnit==nil || containedUnit==nil || conversion==nil { expectedIssues.append("MISSING_REFERENCE") }
+        if let c=conversion {
+            if c.scopeType != "CATALOG_ITEM" || c.productId != productId { expectedIssues.append("CONVERSION_SCOPE") }
+            if c.fromUnitId != packagingUnitId || c.toUnitId != containedUnitId { expectedIssues.append("CONVERSION_UNITS") }
+            if AdminCatalogQuantityWire.decimal(c.factor) != AdminCatalogQuantityWire.decimal(containedQuantity) { expectedIssues.append("FACTOR_MISMATCH") }
+        }
+        if let s=packagingUnit,let t=containedUnit,s.category != "PACKAGING" || ["PACKAGING","APPROVED_CUSTOM"].contains(t.category) { expectedIssues.append("DIMENSION_MISMATCH") }
+        var ranges:[(Date,Date?)]=[]
+        if let s=packagingUnit { ranges.append(try AdminCatalogQuantityWire.interval(s.validFrom,s.validUntil)) }
+        if let t=containedUnit { ranges.append(try AdminCatalogQuantityWire.interval(t.validFrom,t.validUntil)) }
+        if let c=conversion { ranges.append(try AdminCatalogQuantityWire.interval(c.validFrom,c.validUntil)) }
+        if ranges.contains(where:{$0.0>period.0 || ($0.1.map {$0<period.1!} ?? false)}) { expectedIssues.append("PERIOD_MISMATCH") }
+        let conversionCurrent=try conversion.map { AdminCatalogQuantityWire.contains(try AdminCatalogQuantityWire.interval($0.validFrom,$0.validUntil),asOf) } ?? false
+        guard issues==expectedIssues,effectiveNow==(issues.isEmpty && AdminCatalogQuantityWire.contains(period,asOf) && packagingUnit?.effectiveNow==true && containedUnit?.effectiveNow==true && conversionCurrent) else { throw AdminCatalogControlError.invalidResponse }
+    }
+}
+struct AdminCatalogQuantityPage:Codable,Equatable,Sendable {
+    let schemaVersion:Int;let organizationId:String;let actorMembershipId:String
+    let readOnly:Bool;let canMutate:Bool;let kind:String;let asOf:String
+    let units:[AdminCatalogQuantityUnit];let packaging:[AdminCatalogPackagingLevel];let product:AdminCatalogQuantityProduct?
+    let hasMore:Bool;let nextCursor:String?
+    var ids:[String] { kind=="UNITS" ? units.map(\.id) : packaging.map(\.id) }
+    func validate(organization:String,mode:AdminCatalogQuantityMode = .units,after:String?=nil,limit:Int=25) throws {
+        try mode.validate()
+        guard schemaVersion==1,readOnly,!canMutate,!organization.isEmpty,organizationId==organization,
+              AdminCatalogControlWire.id(actorMembershipId),let timestamp=AdminCatalogControlWire.timestamp(asOf),
+              kind==(mode.isPackaging ? "PACKAGING" : "UNITS"),(1...50).contains(limit),ids.count<=limit,
+              Set(ids).count==ids.count,hasMore ? (ids.count==limit && nextCursor==ids.last) : nextCursor==nil else { throw AdminCatalogControlError.invalidResponse }
+        if let after { guard AdminCatalogQuantityWire.uuid(after),ids.allSatisfy({$0>after}) else { throw AdminCatalogControlError.invalidResponse } }
+        for (a,b) in zip(ids,ids.dropFirst()) { guard a<b else { throw AdminCatalogControlError.invalidResponse } }
+        switch mode {
+        case .units,.unit:
+            guard product==nil,packaging.isEmpty else { throw AdminCatalogControlError.invalidResponse }
+            for u in units { try u.validate(asOf:timestamp) }
+            if case .unit(let id)=mode { guard ids==[id],!hasMore,after==nil else { throw AdminCatalogControlError.invalidResponse } }
+        case .packaging(let id):
+            guard units.isEmpty,let product else { throw AdminCatalogControlError.invalidResponse }
+            try product.validate(id:id)
+            for p in packaging { try p.validate(product:id,asOf:timestamp) }
+        }
+    }
+}
+@MainActor protocol AdminCatalogQuantityRepository {
+    func context(organizationId:String) throws -> String
+    func read(organizationId:String,mode:AdminCatalogQuantityMode,query:String,after:String?) async throws -> AdminCatalogQuantityPage
+}

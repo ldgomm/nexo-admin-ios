@@ -268,6 +268,7 @@ struct AdminCatalogControlView: View {
     @State private var classificationItem: AdminCatalogControlItem?
     @Environment(\.adminCatalogArchiveRepository) private var archiveRepository
     @Environment(\.adminCatalogCategoryRepository) private var categoryRepository
+    @Environment(\.adminCatalogQuantityRepository) private var quantityRepository
     @State private var archiveItem: AdminCatalogControlItem?
     @Environment(\.adminCatalogPublicationRepository) private var publicationRepository
     @State private var publicationItem: AdminCatalogControlItem?
@@ -289,6 +290,9 @@ struct AdminCatalogControlView: View {
                         NavigationLink("Agregar desde catálogo maestro") {
                             AdminCatalogMasterView(repository:adoptionRepository,organizationId:organizationId)
                         }
+                    }
+                    if let quantityRepository {
+                        NavigationLink("Unidades de medida") { AdminCatalogQuantityView(repository:quantityRepository,organizationId:organizationId) }
                     }
                     if let categoryRepository {
                         NavigationLink("Categorías") { AdminCatalogCategoryView(repository:categoryRepository,organizationId:organizationId) }
@@ -316,6 +320,9 @@ struct AdminCatalogControlView: View {
                 } else {
                     Section(item.name) {
                         LabeledContent("Precio registrado",value:item.priceText)
+                        if let quantityRepository {
+                            NavigationLink("Presentaciones y unidades") { AdminCatalogQuantityView(repository:quantityRepository,organizationId:organizationId,mode:.packaging(item.id)) }
+                        }
                         if canChangePrices,priceRepository != nil,item.effectiveNow,
                            ["DRAFT","ACTIVE","PAUSED","OUT_OF_STOCK"].contains(item.status) {
                             Button("Cambiar precio") { priceItem=item }
@@ -1418,4 +1425,150 @@ struct AdminCatalogClassificationView:View {
     }
     private func search() { selected=nil;Task { await categories.load(organization:organizationId,query:query) } }
     private func confirm() { Task { await model.confirm(organization:organizationId,item:item) } }
+}
+
+// Canonical quantity definitions and product packaging consultation
+import SwiftUI
+import Combine
+
+private struct AdminCatalogQuantityRepositoryKey: EnvironmentKey {
+    static let defaultValue: (any AdminCatalogQuantityRepository)?=nil
+}
+private enum AdminCatalogQuantityRoute:Hashable { case unit(String) }
+struct AdminCatalogQuantityView:View {
+    let repository:any AdminCatalogQuantityRepository;let organizationId:String;let mode:AdminCatalogQuantityMode
+    @StateObject private var model:AdminCatalogQuantityViewModel
+    @State private var query=""
+    @Environment(\.scenePhase) private var scenePhase
+    init(repository:any AdminCatalogQuantityRepository,organizationId:String,mode:AdminCatalogQuantityMode = .units) {
+        self.repository=repository;self.organizationId=organizationId;self.mode=mode
+        _model=StateObject(wrappedValue:AdminCatalogQuantityViewModel(repository:repository))
+    }
+    var body:some View {
+        List {
+            Section {
+                if !mode.isDetail {
+                    TextField(mode.isPackaging ? "Buscar presentación" : "Buscar unidad o símbolo",text:$query).submitLabel(.search).onSubmit { reload() }
+                    Button("Buscar") { reload() }.disabled(model.isLoading)
+                }
+                Text(mode.isPackaging ? "Consulta las cantidades, conversiones y vigencias definidas para este producto. Una definición vigente no confirma existencias disponibles." : "Unidades de medida del negocio, con sus versiones y reglas de precisión.").font(.footnote).foregroundStyle(.secondary)
+                if model.isLoading { ProgressView("Consultando…") }
+                if let message=model.message {
+                    Text(message).foregroundStyle(.red)
+                    Button("Intentar otra vez") { reload() }.disabled(model.isLoading)
+                }
+                if model.verified && model.units.isEmpty && model.packaging.isEmpty { Text(mode.isPackaging ? "No hay presentaciones para esta búsqueda." : "No hay unidades para esta búsqueda.").foregroundStyle(.secondary) }
+            }
+            if let product=model.page?.product {
+                Section(product.name) {
+                    if let u=product.catalogUnit { LabeledContent("Unidad registrada del producto",value:u.name) }
+                    else { Text("El producto no tiene una unidad registrada en el catálogo.").foregroundStyle(.secondary) }
+                    Text("La unidad registrada y las conversiones de cada presentación se consultan por separado.").font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            ForEach(model.units) { unit in
+                if mode.isDetail {
+                    Section(unit.code) { unitDetail(unit) }
+                } else {
+                    NavigationLink(value:AdminCatalogQuantityRoute.unit(unit.id)) {
+                        VStack(alignment:.leading,spacing:6) {
+                            Text(unit.code+" · "+unit.symbol).font(.headline)
+                            Text(unit.categoryTitle+" · v"+String(unit.version)).font(.caption)
+                            Text(unit.effectiveNow ? "Vigente" : unit.statusTitle+" · Fuera de vigencia").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            ForEach(model.packaging) { p in
+                Section(p.code+" · v"+String(p.version)) {
+                    LabeledContent("Vigencia",value:p.effectiveNow ? "Vigente" : "Fuera de vigencia")
+                    if p.issues.isEmpty,let s=p.packagingUnit,let t=p.containedUnit {
+                        Text("1 "+s.symbol+" = "+p.quantityTitle+" "+t.symbol).font(.headline)
+                    } else {
+                        Text("Requiere revisión").foregroundStyle(.orange)
+                        ForEach(p.issueTitles,id:\.self) { Text($0).font(.footnote) }
+                    }
+                    if let s=p.packagingUnit { NavigationLink("Unidad de presentación: "+s.code,value:AdminCatalogQuantityRoute.unit(s.id)) }
+                    if let t=p.containedUnit { NavigationLink("Unidad contenida: "+t.code,value:AdminCatalogQuantityRoute.unit(t.id)) }
+                    if let c=p.conversion { LabeledContent("Versión de conversión",value:String(c.version)) }
+                    if let barcode=p.barcode { LabeledContent("Código de barras",value:barcode) }
+                    LabeledContent("Desde",value:date(p.validFrom))
+                    LabeledContent("Hasta",value:date(p.validUntil))
+                }
+            }
+            if model.nextCursor != nil {
+                Button("Cargar más") { Task { await model.load(organization:organizationId,mode:mode,query:query,more:true) } }.disabled(model.isLoading)
+            }
+        }
+        .navigationDestination(for:AdminCatalogQuantityRoute.self) { route in
+            switch route { case .unit(let id):AdminCatalogQuantityView(repository:repository,organizationId:organizationId,mode:.unit(id)) }
+        }
+        .navigationTitle(mode.isPackaging ? "Presentaciones y unidades" : "Unidades de medida").navigationBarTitleDisplayMode(.inline)
+        .task(id:organizationId+"|"+mode.key) { await model.load(organization:organizationId,mode:mode,query:query) }
+        .refreshable { await model.load(organization:organizationId,mode:mode,query:query) }
+        .onChange(of:scenePhase) { _,phase in if phase == .active { reload() } else { model.invalidate() } }
+        .onDisappear { model.invalidate() }
+    }
+    @ViewBuilder private func unitDetail(_ u:AdminCatalogQuantityUnit)->some View {
+        LabeledContent("Símbolo",value:u.symbol)
+        LabeledContent("Dimensión",value:u.categoryTitle)
+        LabeledContent("Estado",value:u.statusTitle)
+        LabeledContent("Versión",value:String(u.version))
+        LabeledContent("Decimales",value:String(u.decimalScale))
+        LabeledContent("Redondeo",value:u.roundingTitle)
+        LabeledContent("Vigencia",value:u.effectiveNow ? "Vigente" : "Fuera de vigencia")
+        LabeledContent("Desde",value:date(u.validFrom))
+        LabeledContent("Hasta",value:u.validUntil.map(date) ?? "Sin fecha de fin")
+    }
+    private func date(_ value:String)->String { AdminCatalogControlWire.timestamp(value)?.formatted(date:.abbreviated,time:.shortened) ?? value }
+    private func reload() { Task { await model.load(organization:organizationId,mode:mode,query:query) } }
+}
+extension EnvironmentValues {
+    var adminCatalogQuantityRepository: (any AdminCatalogQuantityRepository)? {
+        get { self[AdminCatalogQuantityRepositoryKey.self] }
+        set { self[AdminCatalogQuantityRepositoryKey.self]=newValue }
+    }
+}
+@MainActor final class AdminCatalogQuantityViewModel: ObservableObject {
+    @Published private(set) var units: [AdminCatalogQuantityUnit]=[]
+    @Published private(set) var packaging: [AdminCatalogPackagingLevel]=[]
+    @Published private(set) var page: AdminCatalogQuantityPage?
+    @Published private(set) var nextCursor: String?
+    @Published private(set) var isLoading=false
+    @Published private(set) var message: String?
+    @Published private(set) var verified=false
+    private let repository: any AdminCatalogQuantityRepository
+    private var generation=0
+    private var frozen: String?
+    private var appliedQuery=""
+    private var appliedMode:AdminCatalogQuantityMode = .units
+    private var membership: String?
+    init(repository: any AdminCatalogQuantityRepository) { self.repository=repository }
+    func invalidate() {
+        generation+=1;units=[];packaging=[];page=nil;nextCursor=nil;isLoading=false;message=nil;verified=false;frozen=nil;membership=nil;appliedQuery=""
+    }
+    func load(organization: String,mode:AdminCatalogQuantityMode = .units,query: String="",more: Bool=false) async {
+        if more && (isLoading || nextCursor==nil) { return }
+        let cursor=more ? nextCursor : nil
+        if !more { invalidate() }
+        generation+=1;let request=generation;isLoading=true;message=nil
+        defer { if request==generation { isLoading=false } }
+        do {
+            let context=try repository.context(organizationId:organization)
+            if more && (frozen != context || appliedQuery != query || appliedMode != mode) { throw AdminCatalogControlError.contextChanged }
+            let value=try await repository.read(organizationId:organization,mode:mode,query:query,after:cursor)
+            try value.validate(organization:organization,mode:mode,after:cursor)
+            guard request==generation,!Task.isCancelled else { return }
+            guard try repository.context(organizationId:organization)==context,!more || membership==value.actorMembershipId else { throw AdminCatalogControlError.contextChanged }
+            if more {
+                guard Set(units.map(\.id)+packaging.map(\.id)).isDisjoint(with:value.ids),page?.product==value.product else { throw AdminCatalogControlError.invalidResponse }
+                units+=value.units;packaging+=value.packaging
+            } else { units=value.units;packaging=value.packaging }
+            page=value;nextCursor=value.nextCursor;frozen=context;membership=value.actorMembershipId;appliedQuery=query;appliedMode=mode;verified=true
+        } catch {
+            guard request==generation,!Task.isCancelled else { return }
+            units=[];packaging=[];page=nil;nextCursor=nil;verified=false;frozen=nil;membership=nil
+            message=(error as? AdminCatalogControlError)?.errorDescription ?? AdminCatalogControlError.unavailable.errorDescription
+        }
+    }
 }
