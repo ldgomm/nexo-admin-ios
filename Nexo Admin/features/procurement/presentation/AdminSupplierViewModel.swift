@@ -24,13 +24,18 @@ class AdminSupplierViewModel: ObservableObject {
     @Published private(set) var errorMessage: String?
     @Published private(set) var successMessage: String?
 
-    private let repository: any AdminProcurementRepository
+    private let repository: any AdminSupplierRepository
     private let permissions: Set<String>
     private var nextCursor: String?
     private var activeQuery: AdminSupplierListQuery?
     private var refreshGeneration = 0
+    private var directoryContext: APICommandContext?
+    private var seenCursors = Set<String>()
+    private var detailGeneration = 0
+    @Published private(set) var detail: AdminSupplier?
+    @Published private(set) var detailError: String?
 
-    init(repository: any AdminProcurementRepository, permissions: Set<String>) {
+    init(repository: any AdminSupplierRepository, permissions: Set<String>) {
         self.repository = repository
         self.permissions = permissions
     }
@@ -49,7 +54,9 @@ class AdminSupplierViewModel: ObservableObject {
     }
 
     func loadIfNeeded() async {
-        guard suppliers.isEmpty else { return }
+        do {
+            if !suppliers.isEmpty, try repository.supplierReadContext() == directoryContext { return }
+        } catch { clearDirectory() }
         await refresh()
     }
 
@@ -71,6 +78,12 @@ class AdminSupplierViewModel: ObservableObject {
             cursor: nil
         )
 
+        if activeQuery != request { suppliers = [] }
+        isLoadingMore = false
+        seenCursors.removeAll()
+        nextCursor = nil
+        hasMore = false
+        activeQuery = nil
         isLoading = true
         errorMessage = nil
         defer {
@@ -78,18 +91,21 @@ class AdminSupplierViewModel: ObservableObject {
         }
 
         do {
+            let context = try repository.supplierReadContext()
+            if context != directoryContext { clearDirectory() }
+            directoryContext = context
             let page = try await repository.listSuppliers(query: request)
+            try Task.checkCancellation()
+            guard try repository.supplierReadContext() == context else { throw APICommandError.contextChanged }
             guard generation == refreshGeneration else { return }
             suppliers = unique(page.suppliers)
             nextCursor = page.nextCursor
             hasMore = page.hasMore && page.nextCursor?.trimmedOrNil != nil
+            if let nextCursor { seenCursors.insert(nextCursor) }
             activeQuery = request
         } catch {
             guard generation == refreshGeneration else { return }
-            suppliers = []
-            nextCursor = nil
-            hasMore = false
-            activeQuery = nil
+            clearDirectory()
             errorMessage = error.userFriendlyMessage
         }
     }
@@ -106,9 +122,11 @@ class AdminSupplierViewModel: ObservableObject {
 
         isLoadingMore = true
         errorMessage = nil
-        defer { isLoadingMore = false }
+        let generation = refreshGeneration
+        defer { if generation == refreshGeneration { isLoadingMore = false } }
 
         do {
+            guard try repository.supplierReadContext() == directoryContext else { throw APICommandError.contextChanged }
             let page = try await repository.listSuppliers(
                 query: AdminSupplierListQuery(
                     query: activeQuery.query,
@@ -118,11 +136,63 @@ class AdminSupplierViewModel: ObservableObject {
                     cursor: cursor
                 )
             )
+            guard generation == refreshGeneration else { return }
+            try Task.checkCancellation()
+            guard try repository.supplierReadContext() == directoryContext else { throw APICommandError.contextChanged }
+            if let next = page.nextCursor, !seenCursors.insert(next).inserted {
+                hasMore = false
+                nextCursor = nil
+                throw AppError.decoding("La consulta devolvió un cursor repetido. Vuelve a cargar los proveedores.")
+            }
             suppliers = unique(suppliers + page.suppliers)
             nextCursor = page.nextCursor
             hasMore = page.hasMore && page.nextCursor?.trimmedOrNil != nil
         } catch {
+            guard generation == refreshGeneration else { return }
+            if invalidatesDirectory(error) { clearDirectory() }
             errorMessage = error.userFriendlyMessage
+        }
+    }
+
+    private func invalidatesDirectory(_ error: Error) -> Bool {
+        if error is APICommandError { return true }
+        if let app = error as? AppError, [.unauthorized, .forbidden, .missingSession].contains(app) { return true }
+        do { return try repository.supplierReadContext() != directoryContext } catch { return true }
+    }
+
+    private func clearDirectory() {
+        suppliers = []
+        activeQuery = nil
+        nextCursor = nil
+        seenCursors.removeAll()
+        hasMore = false
+        directoryContext = nil
+        detailGeneration += 1
+        detail = nil
+        detailError = nil
+    }
+
+    func loadDetail(id: String) async {
+        detailGeneration += 1
+        let generation = detailGeneration
+        detail = nil
+        detailError = nil
+        guard canView else { detailError = "Tu usuario no tiene permiso para consultar proveedores."; return }
+        do {
+            let context = try repository.supplierReadContext()
+            if let directoryContext, context != directoryContext { throw APICommandError.contextChanged }
+            let value = try await repository.getSupplier(id: id)
+            guard generation == detailGeneration else { return }
+            try Task.checkCancellation()
+            guard try repository.supplierReadContext() == context else { throw APICommandError.contextChanged }
+            guard value.id == id else { throw AppError.decoding("La ficha recibida corresponde a otro proveedor.") }
+            detail = value
+            if let index = suppliers.firstIndex(where: { $0.id == id }) { suppliers[index] = value }
+        } catch {
+            guard generation == detailGeneration else { return }
+            if invalidatesDirectory(error) { clearDirectory() }
+            if error as? AppError == .notFound { suppliers.removeAll { $0.id == id } }
+            detailError = error.userFriendlyMessage
         }
     }
 
@@ -276,6 +346,7 @@ class AdminSupplierViewModel: ObservableObject {
     }
 
     private func upsert(_ supplier: AdminSupplier) {
+        if detail?.id == supplier.id { detail = supplier }
         if let index = suppliers.firstIndex(where: { $0.id == supplier.id }) {
             suppliers[index] = supplier
         } else {

@@ -224,11 +224,11 @@ struct AdminSupplierStatusInput: Equatable, Sendable {
 
 enum AdminSupplierAccess {
     static func canView(_ permissions: Set<String>) -> Bool {
-        PermissionSet(permissions).can(PermissionCatalog.suppliersView)
+        PermissionSet(permissions).can(PermissionCatalog.suppliersView) || permissions.contains("business.full_access")
     }
 
     static func canViewSensitive(_ permissions: Set<String>) -> Bool {
-        PermissionSet(permissions).can(PermissionCatalog.suppliersSensitiveView)
+        canView(permissions) && (PermissionSet(permissions).can(PermissionCatalog.suppliersSensitiveView) || permissions.contains("business.full_access"))
     }
 
     static func canCreate(_ permissions: Set<String>) -> Bool {
@@ -242,4 +242,20 @@ enum AdminSupplierAccess {
     static func canManageStatus(_ permissions: Set<String>) -> Bool {
         PermissionSet(permissions).can(PermissionCatalog.suppliersStatusManage)
     }
+}
+
+protocol AdminSupplierContextProviding: Sendable {
+    func supplierReadContext() throws -> APICommandContext?
+}
+
+extension AdminSupplierContextProviding {
+    func supplierReadContext() throws -> APICommandContext? { nil }
+}
+
+protocol AdminSupplierRepository: AdminSupplierContextProviding {
+    func listSuppliers(query: AdminSupplierListQuery) async throws -> AdminSupplierPage
+    func getSupplier(id: String) async throws -> AdminSupplier
+    func createSupplier(_ input: AdminSupplierWriteInput) async throws -> AdminSupplierMutationResult
+    func updateSupplier(id: String, input: AdminSupplierWriteInput) async throws -> AdminSupplierMutationResult
+    func changeSupplierStatus(id: String, input: AdminSupplierStatusInput) async throws -> AdminSupplierMutationResult
 }

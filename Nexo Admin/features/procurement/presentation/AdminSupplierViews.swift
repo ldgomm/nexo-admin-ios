@@ -25,7 +25,7 @@ struct AdminSupplierListView: View {
         }
         .listStyle(.insetGrouped)
         .navigationTitle("Proveedores")
-        .searchable(text: $viewModel.query, prompt: "Nombre o identificación")
+        .searchable(text: $viewModel.query, prompt: viewModel.canViewSensitive ? "Nombre o identificación" : "Nombre del proveedor")
         .onSubmit(of: .search) { Task { await viewModel.refresh() } }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -47,7 +47,7 @@ struct AdminSupplierListView: View {
     }
 
     private var filterSection: some View {
-        Section("Filtros del backend") {
+        Section("Filtros") {
             Picker("Estado", selection: $viewModel.statusFilter) {
                 ForEach(AdminSupplierStatusFilter.allCases) { filter in
                     Text(filter.title).tag(filter)
@@ -105,8 +105,8 @@ struct AdminSupplierListView: View {
                     systemImage: "building.2",
                     title: "Sin proveedores",
                     message: viewModel.hasActiveFilters
-                        ? "No hay proveedores que coincidan con los filtros enviados al backend."
-                        : "Crea el primer proveedor para iniciar el flujo de compras."
+                        ? "Prueba con otro nombre, estado o categoría."
+                        : "Aún no hay proveedores registrados en esta organización."
                 )
             } else {
                 ForEach(viewModel.suppliers) { supplier in
@@ -178,27 +178,29 @@ struct AdminSupplierDetailView: View {
 
     var body: some View {
         Group {
-            if let supplier = viewModel.supplier(id: supplierId) {
+            if let supplier = viewModel.detail, supplier.id == supplierId {
                 supplierList(supplier)
+            } else if let message = viewModel.detailError {
+                VStack(spacing: 12) {
+                    Text(message)
+                    Button("Reintentar") { Task { await viewModel.loadDetail(id: supplierId) } }
+                }
+                .padding()
             } else {
-                NexoAdminUXEmptyState(
-                    systemImage: "building.2.crop.circle",
-                    title: "Proveedor fuera de la consulta",
-                    message: "El proveedor ya no coincide con el filtro actual. Vuelve a la lista para continuar."
-                )
-                .padding(20)
+                ProgressView("Cargando ficha…")
             }
         }
-        .navigationTitle(viewModel.supplier(id: supplierId)?.displayName ?? "Proveedor")
+        .task(id: supplierId) { await viewModel.loadDetail(id: supplierId) }
+        .navigationTitle(viewModel.detail.flatMap { $0.id == supplierId ? $0.displayName : nil } ?? "Proveedor")
         .sheet(isPresented: $showingEdit) {
-            if let supplier = viewModel.supplier(id: supplierId) {
+            if let supplier = viewModel.detail, supplier.id == supplierId {
                 NavigationStack {
                     AdminSupplierEditorView(viewModel: viewModel, supplier: supplier)
                 }
             }
         }
         .sheet(isPresented: $showingStatus) {
-            if let supplier = viewModel.supplier(id: supplierId) {
+            if let supplier = viewModel.detail, supplier.id == supplierId {
                 NavigationStack {
                     AdminSupplierStatusView(viewModel: viewModel, supplier: supplier)
                 }

@@ -85,7 +85,7 @@ enum AdminProcurementRoutes {
     }()
 }
 
-protocol AdminProcurementAPI: Sendable {
+protocol AdminProcurementAPI: AdminSupplierContextProviding {
     func getReportCatalog() async throws -> AdminProcurementReportCatalogDTO
     func getSupplierStatement(
         _ request: AdminSupplierStatementRequestDTO
@@ -244,18 +244,16 @@ struct RemoteAdminProcurementAPI: AdminProcurementAPI {
         )
     }
 
+    private var directory: AdminSupplierDirectoryClient { AdminSupplierDirectoryClient(apiClient: apiClient) }
+
+    func supplierReadContext() throws -> APICommandContext? { try directory.context() }
+
     func listSuppliers(_ request: AdminSupplierListRequestDTO) async throws -> AdminSupplierListResponseDTO {
-        try await apiClient.send(
-            endpoint(
-                path: AdminProcurementRoutes.suppliers,
-                method: .get,
-                queryItems: supplierQueryItems(request)
-            )
-        )
+        try await directory.list(request)
     }
 
     func getSupplier(id: String) async throws -> AdminSupplierEnvelopeDTO {
-        try await apiClient.send(endpoint(path: AdminProcurementRoutes.supplier(id), method: .get))
+        try await directory.detail(id: id)
     }
 
     func createSupplier(
@@ -442,15 +440,6 @@ struct RemoteAdminProcurementAPI: AdminProcurementAPI {
         if let branchId = branchId?.trimmingCharacters(in: .whitespacesAndNewlines), !branchId.isEmpty {
             items.append(URLQueryItem(name: "branchId", value: branchId))
         }
-        return items
-    }
-
-    private func supplierQueryItems(_ request: AdminSupplierListRequestDTO) -> [URLQueryItem] {
-        var items = [URLQueryItem(name: "limit", value: String(request.limit))]
-        append(&items, name: "query", value: request.query)
-        append(&items, name: "status", value: request.status)
-        append(&items, name: "category", value: request.category)
-        append(&items, name: "cursor", value: request.cursor)
         return items
     }
 

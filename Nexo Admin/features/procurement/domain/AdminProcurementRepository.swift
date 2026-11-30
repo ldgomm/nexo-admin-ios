@@ -9,7 +9,7 @@
 
 import Foundation
 
-protocol AdminProcurementRepository: Sendable {
+protocol AdminProcurementRepository: AdminSupplierRepository {
     func getReadinessSnapshot(currency: String, branchId: String?) async throws -> AdminProcurementContractSnapshot
     func getProcurementReportCatalog() async throws -> AdminProcurementReportCatalog
     func getSupplierStatement(query: AdminSupplierStatementQuery) async throws -> AdminSupplierStatement
@@ -19,11 +19,6 @@ protocol AdminProcurementRepository: Sendable {
     func downloadOperationalReportCSV(
         query: AdminProcurementOperationalExportQuery
     ) async throws -> AdminProcurementDownloadedFile
-    func listSuppliers(query: AdminSupplierListQuery) async throws -> AdminSupplierPage
-    func getSupplier(id: String) async throws -> AdminSupplier
-    func createSupplier(_ input: AdminSupplierWriteInput) async throws -> AdminSupplierMutationResult
-    func updateSupplier(id: String, input: AdminSupplierWriteInput) async throws -> AdminSupplierMutationResult
-    func changeSupplierStatus(id: String, input: AdminSupplierStatusInput) async throws -> AdminSupplierMutationResult
     func listPurchaseOrders(query: AdminPurchaseOrderListQuery) async throws -> AdminPurchaseOrderPage
     func getPurchaseOrder(id: String) async throws -> AdminPurchaseOrder
     func listPurchaseReceipts(query: AdminPurchaseReceiptListQuery) async throws -> AdminPurchaseReceiptPage
@@ -116,6 +111,8 @@ struct RemoteAdminProcurementRepository: AdminProcurementRepository {
             fallbackFileName: "nexo_\(query.reportType).csv"
         )
     }
+
+    func supplierReadContext() throws -> APICommandContext? { try api.supplierReadContext() }
 
     func listSuppliers(query: AdminSupplierListQuery) async throws -> AdminSupplierPage {
         try await api.listSuppliers(query.toDTO()).toDomain()

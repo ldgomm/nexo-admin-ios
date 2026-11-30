@@ -107,7 +107,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
         let request = try buildRequest(endpoint, body: Optional<EmptyRequestBody>.none)
 
         #if DEBUG
-        debugPrintRequest(request, includeBody: false)
+        debugPrintRequest(request, path: endpoint.path, includeBody: false)
         #endif
 
         do {
@@ -121,7 +121,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             }
 
             #if DEBUG
-            debugPrintResponse(data: data, httpResponse: httpResponse, urlRequest: request)
+            debugPrintResponse(data: data, httpResponse: httpResponse, urlRequest: request, path: endpoint.path)
             #endif
 
             if endpoint.bodylessCommandContext != nil,
@@ -140,6 +140,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
         } catch let appError as AppError {
             throw appError
         } catch {
+            if isSupplierDirectory(endpoint.path) { throw AppError.transport("No se pudo conectar con el directorio de proveedores.") }
             #if DEBUG
             print("❌ API TRANSPORT ERROR")
             print(error.localizedDescription)
@@ -157,7 +158,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
         let request = try buildRequest(endpoint, body: body)
         
         #if DEBUG
-        debugPrintRequest(request, includeBody: body != nil)
+        debugPrintRequest(request, path: endpoint.path, includeBody: body != nil)
         #endif
         
         do {
@@ -171,7 +172,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             }
             
             #if DEBUG
-            debugPrintResponse(data: data, httpResponse: httpResponse, urlRequest: request)
+            debugPrintResponse(data: data, httpResponse: httpResponse, urlRequest: request, path: endpoint.path)
             #endif
             
             if endpoint.bodylessCommandContext != nil,
@@ -187,6 +188,9 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             do {
                 return try decoder.decode(Response.self, from: data)
             } catch {
+                if isSupplierDirectory(endpoint.path) {
+                    throw AppError.decoding("No se pudo leer la respuesta de proveedores.")
+                }
                 if request.url?.lastPathComponent == "tracked-units" {
                     throw AppError.decoding("No se pudo leer la respuesta de unidades identificadas.")
                 }
@@ -210,6 +214,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
         } catch let appError as AppError {
             throw appError
         } catch {
+            if isSupplierDirectory(endpoint.path) { throw AppError.transport("No se pudo conectar con el directorio de proveedores.") }
             #if DEBUG
             print("❌ API TRANSPORT ERROR")
             print(error.localizedDescription)
@@ -273,6 +278,9 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
         
         if !endpoint.queryItems.isEmpty {
             components.queryItems = endpoint.queryItems
+            if isSupplierDirectory(endpoint.path) {
+                components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+            }
         }
         
         guard let url = components.url else {
@@ -393,11 +401,20 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
         ?? APIErrorResponse(error: nil, message: String(data: data, encoding: .utf8), details: nil)
     }
     
+    private func isSupplierDirectory(_ path: String) -> Bool {
+        let base = "/api/v1/admin/procurement/suppliers"
+        return path == base || path.hasPrefix(base + "/")
+    }
+
     #if DEBUG
-    private func debugPrintRequest(_ request: URLRequest, includeBody: Bool) {
+    private func debugPrintRequest(_ request: URLRequest, path: String, includeBody: Bool) {
         print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
         print("➡️ API REQUEST")
         print("METHOD:", request.httpMethod ?? "")
+        if isSupplierDirectory(path) {
+            print("Recurso: proveedores")
+            return
+        }
         print("URL:", request.url?.absoluteString ?? "")
         print("HEADERS:")
         
@@ -415,9 +432,13 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
         print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
     }
     
-    private func debugPrintResponse(data: Data, httpResponse: HTTPURLResponse, urlRequest: URLRequest) {
+    private func debugPrintResponse(data: Data, httpResponse: HTTPURLResponse, urlRequest: URLRequest, path: String) {
         print("⬅️ API RESPONSE")
         print("STATUS:", httpResponse.statusCode)
+        if isSupplierDirectory(path) {
+            print("Recurso: proveedores", "BYTES:", data.count)
+            return
+        }
         print("URL:", urlRequest.url?.absoluteString ?? "")
         
         if let contentType = httpResponse.value(forHTTPHeaderField: "Content-Type") {

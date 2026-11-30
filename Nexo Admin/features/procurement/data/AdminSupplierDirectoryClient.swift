@@ -1,0 +1,41 @@
+import Foundation
+
+/// Reads the supplier directory under the session and organization that initiated the request.
+struct AdminSupplierDirectoryClient: Sendable {
+    let apiClient: any APIClient
+
+    func context() throws -> APICommandContext? {
+        try (apiClient as? APIReadContextProviding)?.currentReadContext()
+    }
+
+    func list(_ request: AdminSupplierListRequestDTO) async throws -> AdminSupplierListResponseDTO {
+        var items = [URLQueryItem(name: "limit", value: String(request.limit))]
+        for (key, value) in [("query", request.query), ("status", request.status), ("category", request.category), ("cursor", request.cursor)] {
+            if let cleaned = value?.trimmingCharacters(in: .whitespacesAndNewlines), !cleaned.isEmpty {
+                items.append(URLQueryItem(name: key, value: cleaned))
+            }
+        }
+        let page: AdminSupplierListResponseDTO = try await read(path: AdminProcurementRoutes.suppliers, items: items)
+        guard page.suppliers.count <= request.limit, Set(page.suppliers.map(\.id)).count == page.suppliers.count,
+              page.hasMore == (page.nextCursor != nil),
+              !page.hasMore || (page.suppliers.count == request.limit && page.nextCursor?.isEmpty == false && page.nextCursor != request.cursor)
+        else { throw AppError.decoding("La página de proveedores recibida es inconsistente.") }
+        return page
+    }
+
+    func detail(id: String) async throws -> AdminSupplierEnvelopeDTO {
+        let result: AdminSupplierEnvelopeDTO = try await read(path: AdminProcurementRoutes.supplier(id), items: [])
+        guard result.data.id == id else { throw AppError.decoding("La ficha recibida corresponde a otro proveedor.") }
+        return result
+    }
+
+    private func read<Response: Decodable & Sendable>(path: String, items: [URLQueryItem]) async throws -> Response {
+        try Task.checkCancellation()
+        var endpoint = APIEndpoint(path: path, method: .get, queryItems: items, requiresOrganization: true)
+        endpoint.readContext = try context()
+        let result: Response = try await apiClient.send(endpoint)
+        try Task.checkCancellation()
+        guard try context() == endpoint.readContext else { throw APICommandError.contextChanged }
+        return result
+    }
+}
