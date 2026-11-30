@@ -502,6 +502,11 @@ struct AdminInventoryItemDetailView: View {
                 LabeledContent("Mínimo", value: item.lowStockThresholdTitle)
                 if let warehouseId = item.warehouseId {
                     LabeledContent("Bodega", value: warehouseId)
+                    if item.hasStockProfile && item.branchId == viewModel.selectedBranchId {
+                        NavigationLink("Lotes y vencimientos") {
+                            AdminInventoryLotsView(model: viewModel, balanceId: item.id)
+                        }
+                    }
                 }
             }
 
@@ -781,5 +786,49 @@ private struct AdminInventoryMovementDetailView: View {
         }
         .navigationTitle("Detalle del movimiento")
         .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct AdminInventoryLotsView: View {
+    @ObservedObject var model: AdminInventoryViewModel
+    let balanceId: String
+    @State private var reload = 0
+
+    var body: some View {
+        List {
+            if let item = model.item(balanceId: balanceId), item.branchId == model.selectedBranchId,
+               item.hasStockProfile, let warehouse = item.warehouseId {
+                Section {
+                    LabeledContent("Producto", value: item.displayName)
+                    LabeledContent("Bodega", value: warehouse)
+                }
+                switch model.lotStates[balanceId] ?? .loading {
+                case .loading:
+                    ProgressView("Cargando lotes…")
+                case .failed(let message):
+                    Text(message)
+                    Button("Reintentar") { reload += 1 }
+                case .ready(let lots):
+                    if lots.isEmpty {
+                        Text("Este producto no tiene lotes registrados en esta bodega.")
+                    } else {
+                        ForEach(lots) { lot in
+                            Section {
+                                LabeledContent("Vencimiento", value: lot.expiryTitle)
+                                LabeledContent("Estado del lote", value: lot.status.title)
+                                LabeledContent("En mano", value: AdminInventoryNumberFormatter.format(lot.onHand, unit: lot.unit))
+                                LabeledContent("Reservado", value: AdminInventoryNumberFormatter.format(lot.reserved, unit: lot.unit))
+                                LabeledContent("Disponible", value: AdminInventoryNumberFormatter.format(lot.available, unit: lot.unit))
+                            } header: { Text(lot.code).textCase(nil) }
+                        }
+                    }
+                }
+            } else {
+                Text("Vuelve al inventario para seleccionar un saldo de esta sucursal.")
+            }
+        }
+        .navigationTitle("Lotes y vencimientos")
+        .task(id: "\(model.contextID)-\(balanceId)-\(reload)") { await model.loadLots(for: balanceId) }
+        .refreshable { await model.loadLots(for: balanceId) }
     }
 }

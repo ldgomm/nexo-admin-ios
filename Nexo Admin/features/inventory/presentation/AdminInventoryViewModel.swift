@@ -8,6 +8,10 @@
 import Combine
 import Foundation
 
+enum AdminInventoryLotState {
+    case loading, ready([AdminInventoryLot]), failed(String)
+}
+
 enum AdminWarehouseDirectoryState {
     case loading
     case ready([AdminInventoryWarehouse])
@@ -23,6 +27,8 @@ class AdminInventoryViewModel: ObservableObject {
         didSet { if selectedActivityId != oldValue { resetInventoryContext() } }
     }
     private(set) var contextID = UUID()
+    @Published private(set) var lotStates: [String: AdminInventoryLotState] = [:]
+    private var lotRequests: [String: UUID] = [:]
     private var warehouseRequest: UUID?
     @Published private(set) var warehouseDirectory: AdminWarehouseDirectoryState = .loading
     @Published private(set) var selectedWarehouse: AdminInventoryWarehouse?
@@ -142,6 +148,8 @@ class AdminInventoryViewModel: ObservableObject {
 
     private func resetInventoryContext() {
         contextID = UUID()
+        lotRequests.removeAll()
+        lotStates.removeAll()
         warehouseRequest = nil
         warehouseDirectory = .loading
         selectedWarehouse = nil
@@ -157,6 +165,25 @@ class AdminInventoryViewModel: ObservableObject {
         clearMessages()
     }
 
+
+    func loadLots(for balanceId: String) async {
+        guard canView, let item = item(balanceId: balanceId), item.hasStockProfile,
+              item.branchId == selectedBranchId, let warehouse = item.warehouseId, !warehouse.isEmpty else { return }
+        let request = UUID()
+        lotRequests[balanceId] = request
+        lotStates[balanceId] = .loading
+        func stillSelected() -> Bool {
+            !Task.isCancelled && lotRequests[balanceId] == request && self.item(balanceId: balanceId)?.warehouseId == warehouse
+        }
+        do {
+            let rows = try await repository.listLots(balanceId: balanceId, branchId: selectedBranchId, warehouseId: warehouse)
+            guard stillSelected() else { return }
+            lotStates[balanceId] = .ready(rows)
+        } catch {
+            guard stillSelected() else { return }
+            lotStates[balanceId] = .failed(error.userFriendlyMessage)
+        }
+    }
 
     func loadWarehouses() async {
         guard canView, !selectedBranchId.isEmpty else { return }
@@ -222,6 +249,8 @@ class AdminInventoryViewModel: ObservableObject {
             )
             guard currentRefresh == request, !Task.isCancelled else { return }
             let liveIDs = Set(result.map(\.id))
+            lotStates = lotStates.filter { liveIDs.contains($0.key) }
+            lotRequests = lotRequests.filter { liveIDs.contains($0.key) }
             movementsByBalance = movementsByBalance.filter { liveIDs.contains($0.key) }
             movementRequests = movementRequests.filter { liveIDs.contains($0.key) }
             items = result.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }

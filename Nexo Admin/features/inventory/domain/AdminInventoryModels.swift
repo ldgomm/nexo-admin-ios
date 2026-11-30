@@ -258,3 +258,72 @@ enum AdminInventoryNumberFormatter {
 private extension String {
     var nilIfEmpty: String? { isEmpty ? nil : self }
 }
+
+struct AdminInventoryLot: Decodable, Equatable, Identifiable, Sendable {
+    enum Status: String, Decodable, Sendable {
+        case available = "AVAILABLE", quarantined = "QUARANTINED", depleted = "DEPLETED", expired = "EXPIRED", voided = "VOIDED"
+
+        var title: String {
+            switch self {
+            case .available: return "Disponible"
+            case .quarantined: return "En cuarentena"
+            case .depleted: return "Agotado"
+            case .expired: return "Vencido"
+            case .voided: return "Anulado"
+            }
+        }
+    }
+
+    let id: String
+    let code: String
+    let status: Status
+    let expiresOn: String?
+    let onHand: String
+    let reserved: String
+    let available: String
+    let unit: String
+
+    var expiryTitle: String {
+        guard let expiresOn else { return "Sin fecha registrada" }
+        return expiresOn.split(separator: "-").reversed().joined(separator: "/")
+    }
+
+    static func byExpiry(_ lhs: Self, _ rhs: Self) -> Bool {
+        switch (lhs.expiresOn, rhs.expiresOn) {
+        case let (a?, b?) where a != b: return a < b
+        case (_?, nil): return true
+        case (nil, _?): return false
+        default: return lhs.id < rhs.id
+        }
+    }
+
+    enum CodingKeys: String, CodingKey { case id, code, status, expiresOn, onHand, reserved, available, unit }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        id = try fields.decode(String.self, forKey: .id)
+        code = try fields.decode(String.self, forKey: .code)
+        status = try fields.decode(Status.self, forKey: .status)
+        expiresOn = try fields.decode(String?.self, forKey: .expiresOn)
+        onHand = try fields.decode(String.self, forKey: .onHand)
+        reserved = try fields.decode(String.self, forKey: .reserved)
+        available = try fields.decode(String.self, forKey: .available)
+        unit = try fields.decode(String.self, forKey: .unit)
+        guard UUID(uuidString: id)?.uuidString.lowercased() == id,
+              !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !unit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              [onHand,reserved,available].allSatisfy({ $0.range(of: #"\A[0-9]{1,26}(\.[0-9]{1,12})?\z"#, options: .regularExpression) != nil }),
+              expiresOn.map(Self.validDate) ?? true else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Datos de lote inválidos."))
+        }
+    }
+
+    private static func validDate(_ iso: String) -> Bool {
+        guard iso.range(of: #"\A[0-9]{4}-[0-9]{2}-[0-9]{2}\z"#, options: .regularExpression) != nil else { return false }
+        let parts = iso.split(separator: "-").compactMap { Int($0) }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let components = DateComponents(year: parts[0], month: parts[1], day: parts[2])
+        return parts[0] > 0 && components.isValidDate(in: calendar)
+    }
+}

@@ -8,6 +8,7 @@
 import Foundation
 
 protocol AdminInventoryRepository: Sendable {
+    func listLots(balanceId: String, branchId: String, warehouseId: String) async throws -> [AdminInventoryLot]
     func listWarehouses(branchId: String) async throws -> [AdminInventoryWarehouse]
     func listInventory(branchId: String?, activityId: String, query: String?) async throws -> [AdminInventoryItem]
     func listMovements(branchId: String, catalogItemId: String, warehouseId: String?) async throws -> [AdminInventoryMovement]

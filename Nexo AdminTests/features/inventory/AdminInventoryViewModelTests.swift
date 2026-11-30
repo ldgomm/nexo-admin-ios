@@ -442,6 +442,7 @@ class AdminInventoryViewModelTests: XCTestCase {
 
 private protocol InventoryFixtureRepository: AdminInventoryRepository {}
 private extension InventoryFixtureRepository {
+    func listLots(balanceId: String, branchId: String, warehouseId: String) async throws -> [AdminInventoryLot] { [] }
     func listWarehouses(branchId: String) async throws -> [AdminInventoryWarehouse] { [] }
     func pendingAdjustment(for balance: String) async throws -> AdminPendingInventoryAdjustment? { nil }
     func retry(_ record: AdminPendingInventoryAdjustment) async throws -> AdminInventoryAdjustmentResult { throw URLError(.unsupportedURL) }
@@ -449,6 +450,10 @@ private extension InventoryFixtureRepository {
 }
 
 private class AdminInventoryTestRepository: InventoryFixtureRepository, @unchecked Sendable {
+    var lots: @Sendable (String, String, String) async throws -> [AdminInventoryLot] = { _, _, _ in [] }
+    func listLots(balanceId: String, branchId: String, warehouseId: String) async throws -> [AdminInventoryLot] {
+        try await lots(balanceId, branchId, warehouseId)
+    }
     var warehouses: @Sendable (String) async throws -> [AdminInventoryWarehouse] = { _ in [] }
     func listWarehouses(branchId: String) async throws -> [AdminInventoryWarehouse] {
         try await warehouses(branchId)
@@ -1303,4 +1308,112 @@ private func warehousePageData(_ numbers: Range<Int>, next: String? = nil) throw
         ["id":"w\(n)","branchId":"br_main","code":String(format:"B%03d",n),"name":"Bodega \(n)","isDefault":n == 0]
     }
     return try JSONSerialization.data(withJSONObject:["warehouses":rows,"nextCursor":next as Any? ?? NSNull()])
+}
+
+private func inventoryLotRow(_ n: Int, expires: String? = nil) -> [String: Any] {
+    ["id": inventoryBalanceID(n), "code": "L-\(n)", "status": n == 1 ? "QUARANTINED" : "AVAILABLE",
+     "expiresOn": expires as Any? ?? NSNull(), "onHand": "1.000000000000", "reserved": "0.250000000000",
+     "available": "0.750000000000", "unit": "kg"]
+}
+
+private func inventoryLotPage(_ rows: [[String: Any]], next: String? = nil, warehouse: String = "cocina") throws -> Data {
+    try JSONSerialization.data(withJSONObject: ["balanceId": inventoryBalanceID(2), "branchId": "br_main",
+        "warehouseId": warehouse, "lots": rows, "nextCursor": next as Any? ?? NSNull()])
+}
+
+extension AdminInventoryViewModelTests {
+    func testLotPagesKeepOneBalanceAndOrderCivilDatesBeforeUndatedLots() async throws {
+        let fixture = InventoryPageFixture(maxRequests: 2) { request in
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertNotNil(request.value(forHTTPHeaderField: "Authorization"))
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Organization-Id"), "org-matriz")
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(url.path, "/api/v1/business/inventory/balances/\(inventoryBalanceID(2))/lots")
+            let params = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            func parameter(_ key: String) -> String? { params.first { $0.name == key }?.value }
+            XCTAssertEqual(parameter("branchId"), "br_main"); XCTAssertEqual(parameter("warehouseId"), "cocina")
+            XCTAssertEqual(parameter("limit"), "100")
+            if let cursor = parameter("after") {
+                XCTAssertEqual(cursor, inventoryBalanceID(100))
+                return (200, try inventoryLotPage([inventoryLotRow(101, expires: "2028-02-29")]))
+            }
+            return (200, try inventoryLotPage((1...100).map { inventoryLotRow($0, expires: $0 == 2 ? "2029-01-02" : nil) }, next: inventoryBalanceID(100)))
+        }
+        defer { fixture.close() }
+        let rows = try await fixture.repository(at: FileManager.default.temporaryDirectory)
+            .listLots(balanceId: inventoryBalanceID(2), branchId: "br_main", warehouseId: "cocina")
+        XCTAssertEqual(rows.count, 101); XCTAssertEqual(fixture.requests, 2)
+        XCTAssertEqual(Array(rows.prefix(3).map(\.code)), ["L-101","L-2","L-1"])
+        XCTAssertEqual(rows[0].expiryTitle, "29/02/2028"); XCTAssertEqual(rows[2].expiryTitle, "Sin fecha registrada")
+        XCTAssertEqual(rows[2].status.title, "En cuarentena")
+        XCTAssertEqual(AdminInventoryNumberFormatter.format(rows[2].available), "0,75")
+    }
+
+    func testLotResponseRejectsWrongWarehouseDuplicateIdInvalidDatesAndAmounts() async throws {
+        let row = inventoryLotRow(1)
+        var noDate = row; noDate.removeValue(forKey: "expiresOn")
+        var badAmount = row; badAmount["available"] = "desconocido"
+        let pages = try [inventoryLotPage([row],warehouse: "principal"), inventoryLotPage([row,row]),
+                         inventoryLotPage([inventoryLotRow(1, expires: "2027-02-29")]), inventoryLotPage([badAmount]),
+                         inventoryLotPage([noDate]), inventoryLotPage([row],next: inventoryBalanceID(1))]
+        for data in pages {
+            let fixture = InventoryPageFixture(maxRequests: 1) { _ in (200,data) }
+            defer { fixture.close() }
+            do {
+                _ = try await fixture.repository(at: FileManager.default.temporaryDirectory)
+                    .listLots(balanceId: inventoryBalanceID(2), branchId: "br_main", warehouseId: "cocina")
+                XCTFail("Se aceptó un lote o una página inválidos")
+            } catch { XCTAssertEqual(fixture.requests, 1) }
+        }
+    }
+
+    func testLotPagesDropFirstPageIfOrganizationChangesDuringTheSecond() async throws {
+        let org = InMemoryOrganizationSelectionStore(selectedOrganizationId: "org-matriz")
+        let fixture = InventoryPageFixture(organizations: org) { request in
+            if request.url?.query?.contains("after=") == true {
+                org.selectOrganization(id: "org-otra")
+                return (200, try inventoryLotPage([inventoryLotRow(101)]))
+            }
+            return (200, try inventoryLotPage((1...100).map { inventoryLotRow($0) },next: inventoryBalanceID(100)))
+        }
+        defer { fixture.close() }
+        do {
+            _ = try await fixture.repository(at: FileManager.default.temporaryDirectory)
+                .listLots(balanceId: inventoryBalanceID(2), branchId: "br_main", warehouseId: "cocina")
+            XCTFail("Se publicó una lectura de la sesión anterior")
+        } catch { XCTAssertEqual(fixture.requests, 2) }
+    }
+
+    func testLotDetailClearsOldRequestAfterChangingBranchAndReturning() async throws {
+        let pause = InventoryTestPause(), balance = balance(2,warehouse: "cocina")
+        let repo = AdminInventoryTestRepository(items: [balance])
+        let stale = try JSONDecoder().decode(AdminInventoryLot.self, from: JSONSerialization.data(withJSONObject: inventoryLotRow(1)))
+        repo.lots = { _,_,_ in await pause.park(); return [stale] }
+        let model = scopeModel(repo)
+        await model.refresh()
+        let first = Task { await model.loadLots(for: balance.id) }
+        await pause.started()
+        model.selectedBranchId = "br_otra"; model.selectedBranchId = "br_main"
+        XCTAssertTrue(model.lotStates.isEmpty)
+        await model.refresh(); repo.lots = { _,_,_ in [] }
+        await model.loadLots(for: balance.id); await pause.release(); await first.value
+        guard case .ready(let rows) = model.lotStates[balance.id] else { return XCTFail("No se leyó la selección vigente") }
+        XCTAssertTrue(rows.isEmpty)
+    }
+
+    func testLotDetailCanRetryOnTheSameStockBalance() async throws {
+        let balance = balance(2,warehouse: "cocina"), repo = AdminInventoryTestRepository(items: [])
+        repo.items = [balance]; repo.lots = { _,_,_ in throw URLError(.notConnectedToInternet) }
+        let model = scopeModel(repo)
+        await model.refresh(); await model.loadLots(for: balance.id)
+        guard case .failed = model.lotStates[balance.id] else { return XCTFail("Falta el error recuperable") }
+        let good = try JSONDecoder().decode(AdminInventoryLot.self, from: JSONSerialization.data(withJSONObject: inventoryLotRow(1)))
+        repo.lots = { id, branch, warehouse in
+            XCTAssertEqual(id, balance.id); XCTAssertEqual(branch,"br_main"); XCTAssertEqual(warehouse,"cocina")
+            return [good]
+        }
+        await model.loadLots(for: balance.id)
+        guard case .ready(let rows) = model.lotStates[balance.id] else { return XCTFail("No se recuperó la lectura") }
+        XCTAssertEqual(rows,[good]); XCTAssertEqual(model.items,[balance])
+    }
 }
