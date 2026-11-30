@@ -506,6 +506,9 @@ struct AdminInventoryItemDetailView: View {
                         NavigationLink("Lotes y vencimientos") {
                             AdminInventoryLotsView(model: viewModel, balanceId: item.id)
                         }
+                        NavigationLink("Unidades identificadas") {
+                            AdminInventoryTrackedUnitsView(model: viewModel, scope: .init(balanceId: item.id), lotCode: nil)
+                        }
                     }
                 }
             }
@@ -819,6 +822,10 @@ private struct AdminInventoryLotsView: View {
                                 LabeledContent("En mano", value: AdminInventoryNumberFormatter.format(lot.onHand, unit: lot.unit))
                                 LabeledContent("Reservado", value: AdminInventoryNumberFormatter.format(lot.reserved, unit: lot.unit))
                                 LabeledContent("Disponible", value: AdminInventoryNumberFormatter.format(lot.available, unit: lot.unit))
+                                NavigationLink("Unidades de este lote") {
+                                    AdminInventoryTrackedUnitsView(model: model,
+                                        scope: .init(balanceId: balanceId, lotBalanceId: lot.id), lotCode: lot.code)
+                                }
                             } header: { Text(lot.code).textCase(nil) }
                         }
                     }
@@ -830,5 +837,66 @@ private struct AdminInventoryLotsView: View {
         .navigationTitle("Lotes y vencimientos")
         .task(id: "\(model.contextID)-\(balanceId)-\(reload)") { await model.loadLots(for: balanceId) }
         .refreshable { await model.loadLots(for: balanceId) }
+    }
+}
+
+private struct AdminInventoryTrackedUnitsView: View {
+    @ObservedObject var model: AdminInventoryViewModel
+    let scope: AdminInventoryUnitScope
+    let lotCode: String?
+    @State private var search = ""
+    @State private var reload = 0
+
+    var body: some View {
+        List {
+            if model.canView, let item = model.item(balanceId: scope.balanceId), item.hasStockProfile,
+               item.branchId == model.selectedBranchId, let warehouse = item.warehouseId {
+                Section {
+                    LabeledContent("Producto", value: item.displayName)
+                    LabeledContent("Bodega", value: warehouseTitle(warehouse))
+                    if let lotCode { LabeledContent("Lote", value: lotCode) }
+                }
+                switch model.unitStates[scope] ?? .loading {
+                case .loading:
+                    ProgressView("Cargando unidades…")
+                case .failed(let message):
+                    Text(message)
+                    Button("Reintentar") { reload += 1 }
+                case .ready(let units):
+                    if units.isEmpty {
+                        Text(lotCode == nil ? "Este producto no tiene unidades identificadas en esta bodega." : "Este lote no tiene unidades identificadas en esta bodega.")
+                    } else {
+                        let matches = units.filter { $0.matches(search) }
+                        if matches.isEmpty { Text("Ninguna unidad coincide con la búsqueda.") }
+                        ForEach(matches) { unit in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(unit.identifier).font(.headline).textSelection(.enabled)
+                                Text("\(unit.type.title) · \(unit.status.title)")
+                                if lotCode == nil {
+                                    Text(unit.lotCode.map { "Lote · " + $0 } ?? "Sin lote asociado").foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                Text("Selecciona un saldo de la sucursal actual.")
+            }
+        }
+        .navigationTitle("Unidades identificadas")
+        .searchable(text: $search, prompt: "Identificador o lote")
+        .task(id: "\(model.contextID)-\(scope.balanceId)-\(scope.lotBalanceId ?? "")-\(reload)") {
+            await model.loadTrackedUnits(scope)
+        }
+        .refreshable { await model.loadTrackedUnits(scope) }
+        .onDisappear { model.clearTrackedUnits(scope) }
+    }
+
+    private func warehouseTitle(_ id: String) -> String {
+        if case .ready(let warehouses) = model.warehouseDirectory,
+           let current = warehouses.first(where: { $0.id == id && $0.branchId == model.selectedBranchId }) {
+            return current.name
+        }
+        return id
     }
 }

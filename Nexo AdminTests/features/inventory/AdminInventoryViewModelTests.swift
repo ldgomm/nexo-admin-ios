@@ -442,6 +442,7 @@ class AdminInventoryViewModelTests: XCTestCase {
 
 private protocol InventoryFixtureRepository: AdminInventoryRepository {}
 private extension InventoryFixtureRepository {
+    func listTrackedUnits(scope: AdminInventoryUnitScope, branchId: String, warehouseId: String) async throws -> [AdminInventoryTrackedUnit] { [] }
     func listLots(balanceId: String, branchId: String, warehouseId: String) async throws -> [AdminInventoryLot] { [] }
     func listWarehouses(branchId: String) async throws -> [AdminInventoryWarehouse] { [] }
     func pendingAdjustment(for balance: String) async throws -> AdminPendingInventoryAdjustment? { nil }
@@ -450,6 +451,10 @@ private extension InventoryFixtureRepository {
 }
 
 private class AdminInventoryTestRepository: InventoryFixtureRepository, @unchecked Sendable {
+    var units: @Sendable (AdminInventoryUnitScope, String, String) async throws -> [AdminInventoryTrackedUnit] = { _,_,_ in [] }
+    func listTrackedUnits(scope: AdminInventoryUnitScope, branchId: String, warehouseId: String) async throws -> [AdminInventoryTrackedUnit] {
+        try await units(scope, branchId, warehouseId)
+    }
     var lots: @Sendable (String, String, String) async throws -> [AdminInventoryLot] = { _, _, _ in [] }
     func listLots(balanceId: String, branchId: String, warehouseId: String) async throws -> [AdminInventoryLot] {
         try await lots(balanceId, branchId, warehouseId)
@@ -1415,5 +1420,147 @@ extension AdminInventoryViewModelTests {
         await model.loadLots(for: balance.id)
         guard case .ready(let rows) = model.lotStates[balance.id] else { return XCTFail("No se recuperó la lectura") }
         XCTAssertEqual(rows,[good]); XCTAssertEqual(model.items,[balance])
+    }
+}
+
+private func trackedUnitData(_ n: Int, lot: String? = nil, type: String = "SERIAL", status: String = "AVAILABLE") -> [String: Any] {
+    ["id":inventoryBalanceID(n), "type":type, "status":status, "identifier":"Prueba-\(n)",
+     "lotBalanceId":lot as Any? ?? NSNull(), "lotCode":lot == nil ? NSNull() as Any : "Café-A"]
+}
+
+private func trackedPageData(rows: [[String: Any]], lot: String? = nil, cursor: String? = nil,
+                            balance: String = inventoryBalanceID(2), branch: String = "br_main", warehouse: String = "cocina") throws -> Data {
+    try JSONSerialization.data(withJSONObject: ["balanceId":balance,"branchId":branch,"warehouseId":warehouse,
+        "lotBalanceId":lot as Any? ?? NSNull(),"nextCursor":cursor as Any? ?? NSNull(),"units":rows])
+}
+
+extension AdminInventoryViewModelTests {
+    func testTrackedUnitsReadBothRoutesWithExactWarehouseAndLocalLotAndFollowCursor() async throws {
+        let lot = inventoryBalanceID(73), balance = inventoryBalanceID(2)
+        for filter in [nil,lot] {
+            let fixture = InventoryPageFixture(maxRequests: 2) { request in
+                XCTAssertEqual(request.httpMethod,"GET")
+                XCTAssertEqual(request.value(forHTTPHeaderField: "X-Organization-Id"),"org-matriz")
+                XCTAssertNotNil(request.value(forHTTPHeaderField: "Authorization"))
+                let url = try XCTUnwrap(request.url)
+                let nested = filter.map { "/lots/" + $0 } ?? ""
+                XCTAssertEqual(url.path,"/api/v1/business/inventory/balances/\(balance)\(nested)/tracked-units")
+                let params = URLComponents(url: url,resolvingAgainstBaseURL: false)?.queryItems ?? []
+                func parameter(_ k: String) -> String? { params.first { $0.name == k }?.value }
+                XCTAssertEqual(parameter("branchId"),"br_main"); XCTAssertEqual(parameter("warehouseId"),"cocina")
+                XCTAssertEqual(parameter("limit"),"100")
+                if let cursor = parameter("after") {
+                    XCTAssertEqual(cursor,inventoryBalanceID(100))
+                    return (200, try trackedPageData(rows:[trackedUnitData(101,lot:filter,type:"CUSTOM",status:"TRANSFERRED")],lot:filter))
+                }
+                return (200, try trackedPageData(rows:(1...100).map { trackedUnitData($0,lot:filter) },lot:filter,cursor:inventoryBalanceID(100)))
+            }
+            defer { fixture.close() }
+            let rows = try await fixture.repository(at: FileManager.default.temporaryDirectory).listTrackedUnits(
+                scope:.init(balanceId: balance,lotBalanceId: filter),branchId:"br_main",warehouseId:"cocina")
+            XCTAssertEqual(rows.count,101); XCTAssertEqual(fixture.requests,2)
+            XCTAssertEqual(rows.last?.status.title,"Transferida"); XCTAssertEqual(rows.first?.lotBalanceId,filter)
+        }
+    }
+
+    func testTrackedUnitsRejectMixedContextInvalidIdsAndIncompletePages() async throws {
+        let lot = inventoryBalanceID(60), row = trackedUnitData(1,lot:lot)
+        var invalidId = row; invalidId["id"] = "not-a-unit"
+        var missingLot = row; missingLot.removeValue(forKey:"lotBalanceId")
+        var missingCode = row; missingCode["lotCode"] = NSNull()
+        var invalidType = row; invalidType["type"] = "UNKNOWN"
+        let pages = try [trackedPageData(rows:[row],lot:lot,branch:"otra"),trackedPageData(rows:[row],lot:lot,warehouse:"principal"),
+                         trackedPageData(rows:[row],lot:lot,balance:inventoryBalanceID(9)),trackedPageData(rows:[row],lot:nil),
+                         trackedPageData(rows:[trackedUnitData(1)],lot:lot),trackedPageData(rows:[row,row],lot:lot),
+                         trackedPageData(rows:[row],lot:lot,cursor:inventoryBalanceID(1)),trackedPageData(rows:[invalidId],lot:lot),
+                         trackedPageData(rows:[missingLot],lot:lot),trackedPageData(rows:[missingCode],lot:lot),
+                         trackedPageData(rows:[invalidType],lot:lot)]
+        for data in pages {
+            let fixture = InventoryPageFixture(maxRequests:1) { _ in (200,data) }; defer { fixture.close() }
+            do {
+                _ = try await fixture.repository(at: FileManager.default.temporaryDirectory).listTrackedUnits(
+                    scope:.init(balanceId:inventoryBalanceID(2),lotBalanceId:lot),branchId:"br_main",warehouseId:"cocina")
+                XCTFail("Se publicó una lectura inconsistente")
+            } catch { XCTAssertEqual(fixture.requests,1) }
+        }
+        let unused = InventoryPageFixture(maxRequests:0) { _ in throw URLError(.badURL) }
+        defer { unused.close() }
+        do {
+            _ = try await unused.repository(at: FileManager.default.temporaryDirectory).listTrackedUnits(
+                scope:.init(balanceId:inventoryBalanceID(2),lotBalanceId:"bad/id"),branchId:"br_main",warehouseId:"cocina")
+            XCTFail("Se aceptó un identificador de lote inválido")
+        } catch { XCTAssertEqual(unused.requests,0) }
+    }
+
+    func testTrackedUnitsDropEveryPageIfSessionChangesDuringTheLastRead() async throws {
+        let org = InMemoryOrganizationSelectionStore(selectedOrganizationId:"org-matriz")
+        let fixture = InventoryPageFixture(maxRequests:2, organizations:org) { request in
+            if request.url?.query?.contains("after=") == true {
+                org.selectOrganization(id:"org-nueva")
+                return (200,try trackedPageData(rows:[trackedUnitData(101)]))
+            }
+            return (200,try trackedPageData(rows:(1...100).map { trackedUnitData($0) },cursor:inventoryBalanceID(100)))
+        }
+        defer { fixture.close() }
+        do {
+            _ = try await fixture.repository(at: FileManager.default.temporaryDirectory).listTrackedUnits(
+                scope:.init(balanceId:inventoryBalanceID(2)),branchId:"br_main",warehouseId:"cocina")
+            XCTFail("Se mezclaron sesiones")
+        } catch { XCTAssertEqual(fixture.requests,2) }
+    }
+
+    func testTrackedUnitsSearchIdentifiersAndLotsAndPreserveRecordedStatuses() throws {
+        let lot = inventoryBalanceID(42)
+        let types = ["SERIAL","IMEI","MAC","CUSTOM"]
+        let statuses = ["AVAILABLE","RESERVED","SOLD","TRANSFERRED","DAMAGED","LOST","VOIDED"]
+        let titles = ["Disponible","Reservada","Vendida","Transferida","Dañada","Extraviada","Anulada"]
+        for (index, status) in statuses.enumerated() {
+            let data = try JSONSerialization.data(withJSONObject:trackedUnitData(17,lot:lot,type:types[index % 4],status:status))
+            let unit = try JSONDecoder().decode(AdminInventoryTrackedUnit.self,from:data)
+            XCTAssertEqual(unit.status.title,titles[index]); XCTAssertEqual(unit.type.rawValue,types[index % 4])
+            XCTAssertTrue(unit.matches("prUEBA-17")); XCTAssertTrue(unit.matches(" cafe- ")); XCTAssertTrue(unit.matches(""))
+            XCTAssertFalse(unit.matches("otra"))
+        }
+    }
+
+    func testTrackedUnitsKeepLotAndBalanceResultsSeparateAcrossRetriesAndDeparture() async throws {
+        let pause = InventoryTestPause(), row = balance(2,warehouse:"cocina")
+        let all = AdminInventoryUnitScope(balanceId:row.id), lot = AdminInventoryUnitScope(balanceId:row.id,lotBalanceId:inventoryBalanceID(4))
+        let one = try JSONDecoder().decode(AdminInventoryTrackedUnit.self,
+            from:JSONSerialization.data(withJSONObject:trackedUnitData(3,lot:lot.lotBalanceId)))
+        let repo = AdminInventoryTestRepository(items:[row]), model = scopeModel(repo)
+        await model.refresh()
+        repo.units = { selection, branch, warehouse in
+            XCTAssertEqual(branch,"br_main"); XCTAssertEqual(warehouse,"cocina")
+            if selection == all { await pause.park(); return [one] }
+            throw URLError(.notConnectedToInternet)
+        }
+        let old = Task { await model.loadTrackedUnits(all) }; await pause.started()
+        await model.loadTrackedUnits(lot)
+        guard case .failed = model.unitStates[lot] else { return XCTFail("Faltó el error del lote") }
+        repo.units = { selection,_,_ in XCTAssertEqual(selection,lot); return [] }
+        await model.loadTrackedUnits(lot)
+        guard case .ready(let empty) = model.unitStates[lot] else { return XCTFail("Faltó la lectura vacía") }
+        XCTAssertTrue(empty.isEmpty)
+        model.clearTrackedUnits(all)
+        await pause.release(); await old.value
+        XCTAssertNil(model.unitStates[all]); XCTAssertNotNil(model.unitStates[lot])
+    }
+
+    func testTrackedUnitsIgnoreOutstandingReadAfterChangingBranchAndReturning() async throws {
+        let pause = InventoryTestPause(), row = balance(2,warehouse:"cocina")
+        let repo = AdminInventoryTestRepository(items:[row]), model = scopeModel(repo)
+        let scope = AdminInventoryUnitScope(balanceId:row.id)
+        let one = try JSONDecoder().decode(AdminInventoryTrackedUnit.self,
+            from:JSONSerialization.data(withJSONObject:trackedUnitData(7)))
+        repo.units = { _,_,_ in await pause.park(); return [one] }
+        await model.refresh()
+        let first = Task { await model.loadTrackedUnits(scope) }; await pause.started()
+        model.selectedBranchId = "otra"; model.selectedBranchId = "br_main"
+        XCTAssertNil(model.unitStates[scope]); await model.refresh()
+        repo.units = { _,_,_ in [] }; await model.loadTrackedUnits(scope)
+        await pause.release(); await first.value
+        guard case .ready(let rows) = model.unitStates[scope] else { return XCTFail("Falta la lista vigente") }
+        XCTAssertTrue(rows.isEmpty)
     }
 }

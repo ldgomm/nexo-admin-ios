@@ -16,6 +16,10 @@ struct RemoteAdminInventoryRepository: AdminInventoryRepository {
         self.adjustmentJournal = adjustmentJournal
     }
 
+    func listTrackedUnits(scope: AdminInventoryUnitScope, branchId: String, warehouseId: String) async throws -> [AdminInventoryTrackedUnit] {
+        try await api.listTrackedUnits(scope: scope, branchId: branchId, warehouseId: warehouseId)
+    }
+
     func listLots(balanceId: String, branchId: String, warehouseId: String) async throws -> [AdminInventoryLot] {
         try await api.listLots(balanceId: balanceId, branchId: branchId, warehouseId: warehouseId)
     }

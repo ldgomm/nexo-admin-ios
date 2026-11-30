@@ -327,3 +327,69 @@ struct AdminInventoryLot: Decodable, Equatable, Identifiable, Sendable {
         return parts[0] > 0 && components.isValidDate(in: calendar)
     }
 }
+
+struct AdminInventoryUnitScope: Hashable, Sendable {
+    let balanceId: String
+    var lotBalanceId: String? = nil
+}
+
+struct AdminInventoryTrackedUnit: Decodable, Identifiable, Equatable, Sendable {
+    enum Kind: String, Decodable, Sendable {
+        case serial = "SERIAL", imei = "IMEI", mac = "MAC", custom = "CUSTOM"
+        var title: String {
+            switch self {
+            case .serial: return "Número de serie"
+            case .imei: return "IMEI"
+            case .mac: return "Dirección MAC"
+            case .custom: return "Identificador"
+            }
+        }
+    }
+
+    enum Status: String, Decodable, Sendable {
+        case available = "AVAILABLE", reserved = "RESERVED", sold = "SOLD", transferred = "TRANSFERRED"
+        case damaged = "DAMAGED", lost = "LOST", voided = "VOIDED"
+        var title: String {
+            switch self {
+            case .available: return "Disponible"
+            case .reserved: return "Reservada"
+            case .sold: return "Vendida"
+            case .transferred: return "Transferida"
+            case .damaged: return "Dañada"
+            case .lost: return "Extraviada"
+            case .voided: return "Anulada"
+            }
+        }
+    }
+
+    let id: String
+    let type: Kind
+    let identifier: String
+    let status: Status
+    let lotBalanceId: String?
+    let lotCode: String?
+
+    private enum CodingKeys: String, CodingKey { case id, type, identifier, status, lotBalanceId, lotCode }
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(String.self, forKey: .id)
+        type = try values.decode(Kind.self, forKey: .type)
+        identifier = try values.decode(String.self, forKey: .identifier)
+        status = try values.decode(Status.self, forKey: .status)
+        lotBalanceId = try values.decode(String?.self, forKey: .lotBalanceId)
+        lotCode = try values.decode(String?.self, forKey: .lotCode)
+        guard UUID(uuidString: id)?.uuidString.lowercased() == id,
+              !identifier.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              lotBalanceId.map({ UUID(uuidString: $0)?.uuidString.lowercased() == $0 && lotCode != nil }) ?? true,
+              lotCode.map({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) ?? true else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Unidad identificada inválida."))
+        }
+    }
+
+    func matches(_ search: String) -> Bool {
+        let term = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        return term.isEmpty || [identifier, lotCode ?? ""].contains {
+            $0.range(of: term, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+        }
+    }
+}

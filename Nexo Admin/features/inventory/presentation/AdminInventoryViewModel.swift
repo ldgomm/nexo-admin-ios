@@ -8,6 +8,10 @@
 import Combine
 import Foundation
 
+enum AdminInventoryUnitState {
+    case loading, ready([AdminInventoryTrackedUnit]), failed(String)
+}
+
 enum AdminInventoryLotState {
     case loading, ready([AdminInventoryLot]), failed(String)
 }
@@ -28,6 +32,8 @@ class AdminInventoryViewModel: ObservableObject {
     }
     private(set) var contextID = UUID()
     @Published private(set) var lotStates: [String: AdminInventoryLotState] = [:]
+    @Published private(set) var unitStates: [AdminInventoryUnitScope: AdminInventoryUnitState] = [:]
+    private var unitRequests: [AdminInventoryUnitScope: UUID] = [:]
     private var lotRequests: [String: UUID] = [:]
     private var warehouseRequest: UUID?
     @Published private(set) var warehouseDirectory: AdminWarehouseDirectoryState = .loading
@@ -148,6 +154,8 @@ class AdminInventoryViewModel: ObservableObject {
 
     private func resetInventoryContext() {
         contextID = UUID()
+        unitRequests.removeAll()
+        unitStates.removeAll()
         lotRequests.removeAll()
         lotStates.removeAll()
         warehouseRequest = nil
@@ -165,6 +173,34 @@ class AdminInventoryViewModel: ObservableObject {
         clearMessages()
     }
 
+
+    func clearTrackedUnits(_ scope: AdminInventoryUnitScope) {
+        unitRequests.removeValue(forKey: scope)
+        unitStates.removeValue(forKey: scope)
+    }
+
+    func loadTrackedUnits(_ scope: AdminInventoryUnitScope) async {
+        guard canView, let item = item(balanceId: scope.balanceId), item.hasStockProfile,
+              item.branchId == selectedBranchId, let warehouse = item.warehouseId, !warehouse.isEmpty else {
+            clearTrackedUnits(scope)
+            return
+        }
+        let request = UUID()
+        unitRequests[scope] = request
+        unitStates[scope] = .loading
+        defer { if unitRequests[scope] == request { unitRequests.removeValue(forKey: scope) } }
+        func current() -> Bool {
+            !Task.isCancelled && unitRequests[scope] == request && self.item(balanceId: scope.balanceId)?.warehouseId == warehouse
+        }
+        do {
+            let rows = try await repository.listTrackedUnits(scope: scope, branchId: selectedBranchId, warehouseId: warehouse)
+            guard current() else { return }
+            unitStates[scope] = .ready(rows)
+        } catch {
+            guard current() else { return }
+            unitStates[scope] = .failed(error.userFriendlyMessage)
+        }
+    }
 
     func loadLots(for balanceId: String) async {
         guard canView, let item = item(balanceId: balanceId), item.hasStockProfile,
@@ -249,6 +285,8 @@ class AdminInventoryViewModel: ObservableObject {
             )
             guard currentRefresh == request, !Task.isCancelled else { return }
             let liveIDs = Set(result.map(\.id))
+            unitStates = unitStates.filter { liveIDs.contains($0.key.balanceId) }
+            unitRequests = unitRequests.filter { liveIDs.contains($0.key.balanceId) }
             lotStates = lotStates.filter { liveIDs.contains($0.key) }
             lotRequests = lotRequests.filter { liveIDs.contains($0.key) }
             movementsByBalance = movementsByBalance.filter { liveIDs.contains($0.key) }

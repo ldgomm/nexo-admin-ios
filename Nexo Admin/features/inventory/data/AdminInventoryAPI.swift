@@ -8,6 +8,7 @@
 import Foundation
 
 protocol AdminInventoryAPI: Sendable {
+    func listTrackedUnits(scope: AdminInventoryUnitScope, branchId: String, warehouseId: String) async throws -> [AdminInventoryTrackedUnit]
     func listLots(balanceId: String, branchId: String, warehouseId: String) async throws -> [AdminInventoryLot]
     func listWarehouses(branchId: String) async throws -> [AdminInventoryWarehouse]
     func listInventory(branchId: String?, activityId: String, query: String?) async throws -> AdminInventoryStockResponseDTO
@@ -33,37 +34,55 @@ struct RemoteAdminInventoryAPI: AdminInventoryAPI {
     let apiClient: APIClient
 
     func listLots(balanceId: String, branchId: String, warehouseId: String) async throws -> [AdminInventoryLot] {
-        guard let balance = UUID(uuidString: balanceId)?.uuidString.lowercased(), !warehouseId.isEmpty, !branchId.isEmpty else {
-            throw AppError.validation("Selecciona un saldo con sucursal y bodega.")
-        }
-        let provider = apiClient as? APIReadContextProviding
-        let context = try provider?.currentReadContext()
-        var endpoint = APIEndpoint(path: "/api/v1/business/inventory/balances/\(balance)/lots", method: .get, requiresOrganization: true)
-        endpoint.readContext = context
-        var rows: [AdminInventoryLot] = []
-        var cursor: String?
-        repeat {
-            try Task.checkCancellation()
-            endpoint.queryItems = [URLQueryItem(name: "branchId", value: branchId), URLQueryItem(name: "warehouseId", value: warehouseId),
-                                   URLQueryItem(name: "limit", value: "100")]
-            if let cursor { endpoint.queryItems.append(URLQueryItem(name: "after", value: cursor)) }
-            let page: AdminInventoryLotPage = try await apiClient.send(endpoint)
-            try Task.checkCancellation()
-            if let provider, try provider.currentReadContext() != context { throw APICommandError.contextChanged }
-            guard page.balanceId == balance, page.branchId == branchId, page.warehouseId == warehouseId,
-                  page.lots.count <= 100 else { throw AdminInventoryLotPage.invalid }
-            for lot in page.lots {
-                guard lot.id > (rows.last?.id ?? "") else { throw AdminInventoryLotPage.invalid }
-                rows.append(lot)
-            }
-            if let next = page.nextCursor {
-                guard page.lots.count == 100, next == page.lots.last?.id else { throw AdminInventoryLotPage.invalid }
-            }
-            cursor = page.nextCursor
-        } while cursor != nil
+        let rows = try await readBalancePages(AdminInventoryLotPage.self, scope: .init(balanceId: balanceId),
+                                              branch: branchId, warehouse: warehouseId, resource: "lots")
         return rows.sorted(by: AdminInventoryLot.byExpiry)
     }
 
+    func listTrackedUnits(scope: AdminInventoryUnitScope, branchId: String, warehouseId: String) async throws -> [AdminInventoryTrackedUnit] {
+        try await readBalancePages(AdminInventoryUnitPage.self, scope: scope, branch: branchId, warehouse: warehouseId, resource: "tracked-units")
+    }
+
+    private func readBalancePages<Page: AdminInventoryBalancePage>(
+        _ type: Page.Type, scope: AdminInventoryUnitScope, branch: String, warehouse: String, resource: String
+    ) async throws -> [Page.Row] {
+        guard let balance = UUID(uuidString: scope.balanceId)?.uuidString.lowercased(), !warehouse.isEmpty, !branch.isEmpty else {
+            throw AppError.validation("Selecciona un saldo con sucursal y bodega.")
+        }
+        var path = "/api/v1/business/inventory/balances/\(balance)"
+        var lot: String?
+        if let input = scope.lotBalanceId {
+            guard let id = UUID(uuidString: input)?.uuidString.lowercased() else { throw AppError.validation("Selecciona un lote válido.") }
+            lot = id
+            path += "/lots/\(id)"
+        }
+        let provider = apiClient as? APIReadContextProviding
+        let context = try provider?.currentReadContext()
+        var endpoint = APIEndpoint(path: path + "/" + resource, method: .get, requiresOrganization: true)
+        endpoint.readContext = context
+        var rows: [Page.Row] = []
+        var cursor: String?
+        repeat {
+            try Task.checkCancellation()
+            endpoint.queryItems = [URLQueryItem(name: "branchId", value: branch), URLQueryItem(name: "warehouseId", value: warehouse),
+                                   URLQueryItem(name: "limit", value: "100")]
+            if let cursor { endpoint.queryItems.append(URLQueryItem(name: "after", value: cursor)) }
+            let page: Page = try await apiClient.send(endpoint)
+            try Task.checkCancellation()
+            if let provider, try provider.currentReadContext() != context { throw APICommandError.contextChanged }
+            guard page.balanceId == balance, page.branchId == branch, page.warehouseId == warehouse, page.lotBalanceId == lot,
+                  page.rows.count <= 100 else { throw Page.invalid }
+            for row in page.rows {
+                guard row.id > (rows.last?.id ?? "") else { throw Page.invalid }
+                rows.append(row)
+            }
+            if let next = page.nextCursor {
+                guard page.rows.count == 100, next == page.rows.last?.id else { throw Page.invalid }
+            }
+            cursor = page.nextCursor
+        } while cursor != nil
+        return rows
+    }
 
     func listWarehouses(branchId: String) async throws -> [AdminInventoryWarehouse] {
         guard !branchId.isEmpty else { throw AppError.validation("Selecciona una sucursal.") }
@@ -485,5 +504,43 @@ private struct AdminInventoryLotPage: Decodable {
         warehouseId = try fields.decode(String.self, forKey: .warehouseId)
         lots = try fields.decode([AdminInventoryLot].self, forKey: .lots)
         nextCursor = try fields.decode(String?.self, forKey: .nextCursor)
+    }
+}
+
+private protocol AdminInventoryBalancePage: Decodable, Sendable {
+    associatedtype Row: Identifiable & Sendable where Row.ID == String
+    var balanceId: String { get }
+    var branchId: String { get }
+    var warehouseId: String { get }
+    var lotBalanceId: String? { get }
+    var rows: [Row] { get }
+    var nextCursor: String? { get }
+    static var invalid: AppError { get }
+}
+
+extension AdminInventoryLotPage: AdminInventoryBalancePage {
+    var rows: [AdminInventoryLot] { lots }
+    var lotBalanceId: String? { nil }
+}
+
+private struct AdminInventoryUnitPage: AdminInventoryBalancePage {
+    let balanceId: String
+    let branchId: String
+    let warehouseId: String
+    let lotBalanceId: String?
+    let rows: [AdminInventoryTrackedUnit]
+    let nextCursor: String?
+    static var invalid: AppError { .decoding("No se pudo verificar la lista de unidades. Vuelve a cargarla.") }
+
+    enum CodingKeys: String, CodingKey { case balanceId, branchId, warehouseId, lotBalanceId, units, nextCursor }
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        balanceId = try values.decode(String.self, forKey: .balanceId)
+        branchId = try values.decode(String.self, forKey: .branchId)
+        warehouseId = try values.decode(String.self, forKey: .warehouseId)
+        lotBalanceId = try values.decode(String?.self, forKey: .lotBalanceId)
+        rows = try values.decode([AdminInventoryTrackedUnit].self, forKey: .units)
+        nextCursor = try values.decode(String?.self, forKey: .nextCursor)
+        if let lotBalanceId, rows.contains(where: { $0.lotBalanceId != lotBalanceId }) { throw Self.invalid }
     }
 }

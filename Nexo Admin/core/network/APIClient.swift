@@ -187,6 +187,9 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             do {
                 return try decoder.decode(Response.self, from: data)
             } catch {
+                if request.url?.lastPathComponent == "tracked-units" {
+                    throw AppError.decoding("No se pudo leer la respuesta de unidades identificadas.")
+                }
                 #if DEBUG
                 print("❌ DECODING ERROR")
                 print(error)
@@ -421,7 +424,9 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             print("CONTENT-TYPE:", contentType)
         }
         
-        if data.isEmpty {
+        if urlRequest.url?.lastPathComponent == "tracked-units" {
+            print("BYTES:", data.count)
+        } else if data.isEmpty {
             print("BODY: <empty>")
         } else if String(data: data, encoding: .utf8) != nil {
             print("BODY:")
