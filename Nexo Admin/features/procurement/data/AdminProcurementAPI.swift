@@ -34,6 +34,10 @@ enum AdminProcurementRoutes {
         "\(suppliers)/\(encodedPathComponent(supplierId))"
     }
 
+    static func supplierTerms(_ supplierId: String) -> String {
+        supplier(supplierId) + "/payment-terms"
+    }
+
     static func supplierStatus(_ supplierId: String) -> String {
         "\(supplier(supplierId))/status"
     }
@@ -86,6 +90,9 @@ enum AdminProcurementRoutes {
 }
 
 protocol AdminProcurementAPI: AdminSupplierContextProviding {
+    func reviewTerms(id: String, draft: AdminSupplierTermsDraft, origin: APICommandContext) async throws -> AdminSupplierTermsReview
+    func applyTerms(id: String, draft: AdminSupplierTermsDraft, key: String, origin: APICommandContext) async throws -> AdminSupplierEnvelopeDTO
+
     func getReportCatalog() async throws -> AdminProcurementReportCatalogDTO
     func getSupplierStatement(
         _ request: AdminSupplierStatementRequestDTO
@@ -279,6 +286,14 @@ struct RemoteAdminProcurementAPI: AdminProcurementAPI {
             endpoint(path: AdminProcurementRoutes.supplier(id), method: .put),
             body: request
         )
+    }
+
+    func reviewTerms(id: String, draft: AdminSupplierTermsDraft, origin: APICommandContext) async throws -> AdminSupplierTermsReview {
+        try await directory.reviewTerms(id: id, draft: draft, origin: origin)
+    }
+
+    func applyTerms(id: String, draft: AdminSupplierTermsDraft, key: String, origin: APICommandContext) async throws -> AdminSupplierEnvelopeDTO {
+        try await directory.applyTerms(id: id, draft: draft, key: key, origin: origin)
     }
 
     func previewStatus(id: String, request: AdminSupplierStatusRequestDTO) async throws -> AdminSupplierStatusReview {
@@ -560,6 +575,15 @@ struct RemoteAdminProcurementAPI: AdminProcurementAPI {
 }
 
 extension AdminProcurementAPI {
+    func reviewTerms(id: String, draft: AdminSupplierTermsDraft, origin: APICommandContext) async throws -> AdminSupplierTermsReview {
+        throw AdminSupplierTermsError.invalidResponse
+    }
+
+    func applyTerms(id: String, draft: AdminSupplierTermsDraft, key: String, origin: APICommandContext) async throws -> AdminSupplierEnvelopeDTO {
+        throw AdminSupplierTermsError.invalidResponse
+    }
+
+
     func previewStatus(id: String, request: AdminSupplierStatusRequestDTO) async throws -> AdminSupplierStatusReview {
         throw AdminSupplierStatusError.invalidResponse
     }

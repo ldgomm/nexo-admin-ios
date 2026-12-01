@@ -73,7 +73,7 @@ enum AdminSupplierIdentificationType: String, CaseIterable, Identifiable, Sendab
     }
 }
 
-enum AdminSupplierPaymentTermsMode: String, CaseIterable, Identifiable, Sendable {
+enum AdminSupplierPaymentTermsMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case immediate = "IMMEDIATE"
     case netDays = "NET_DAYS"
     case custom = "CUSTOM"
@@ -254,6 +254,9 @@ extension AdminSupplierContextProviding {
 }
 
 protocol AdminSupplierRepository: AdminSupplierContextProviding {
+    func reviewTerms(id: String, draft: AdminSupplierTermsDraft, origin: APICommandContext) async throws -> AdminSupplierTermsReview
+    func applyTerms(id: String, draft: AdminSupplierTermsDraft, key: String, origin: APICommandContext) async throws -> AdminSupplierMutationResult
+
     func previewStatus(id: String, input: AdminSupplierStatusInput) async throws -> AdminSupplierStatusReview
     func listSuppliers(query: AdminSupplierListQuery) async throws -> AdminSupplierPage
     func getSupplier(id: String) async throws -> AdminSupplier
@@ -301,6 +304,15 @@ enum AdminSupplierRegistrationError: Error, LocalizedError {
 }
 
 extension AdminSupplierRepository {
+    func reviewTerms(id: String, draft: AdminSupplierTermsDraft, origin: APICommandContext) async throws -> AdminSupplierTermsReview {
+        throw AdminSupplierTermsError.invalidResponse
+    }
+
+    func applyTerms(id: String, draft: AdminSupplierTermsDraft, key: String, origin: APICommandContext) async throws -> AdminSupplierMutationResult {
+        throw AdminSupplierTermsError.invalidResponse
+    }
+
+
     func previewStatus(id: String, input: AdminSupplierStatusInput) async throws -> AdminSupplierStatusReview {
         throw AdminSupplierStatusError.invalidResponse
     }
@@ -330,6 +342,55 @@ enum AdminSupplierStatusError: Error, Equatable, LocalizedError {
         case .keyReused: return "Esta solicitud ya se utilizó para otro cambio. Vuelve a abrir la ficha."
         case .invalidInput: return "Revisa el estado y escribe un motivo de hasta 1000 caracteres."
         case .invalidResponse: return "No se pudo verificar el cambio de estado del proveedor."
+        }
+    }
+}
+
+struct AdminOrderTerms: Codable, Equatable, Sendable {
+    let mode: AdminSupplierPaymentTermsMode
+    let netDays: Int?
+    let label: String?
+
+    var title: String {
+        if mode == .netDays, netDays == nil { return mode.title }
+        return AdminSupplierPaymentTerms(mode: mode, netDays: netDays, label: label, notes: nil).title
+    }
+
+    var validDraft: Bool {
+        switch mode {
+        case .immediate: return netDays == 0 && label == nil
+        case .netDays: return netDays.map { (1...365).contains($0) } == true && label == nil
+        case .custom: return netDays == nil && label?.trimmedOrNil != nil && (label?.utf16.count ?? 0) <= 256
+        }
+    }
+}
+
+struct AdminSupplierTermsDraft: Encodable, Equatable, Sendable {
+    let terms: AdminOrderTerms
+    let reason: String
+    let expectedVersion: Int64
+}
+
+struct AdminSupplierTermsReview: Decodable, Equatable, Sendable {
+    let supplierId: String
+    let previousTerms: AdminOrderTerms
+    let terms: AdminOrderTerms
+    let expectedVersion: Int64
+
+    func matches(id: String, draft: AdminSupplierTermsDraft) -> Bool {
+        supplierId == id && expectedVersion == draft.expectedVersion && terms == draft.terms && previousTerms != terms
+    }
+}
+
+enum AdminSupplierTermsError: Error, Equatable, LocalizedError {
+    case outdated, unchanged, invalidInput, keyReused, invalidResponse
+    var errorDescription: String? {
+        switch self {
+        case .outdated: return "La ficha cambió. Revisa las condiciones vigentes antes de confirmar."
+        case .unchanged: return "El proveedor ya tiene estas condiciones de pago."
+        case .invalidInput: return "Revisa la modalidad, el plazo y el motivo del cambio."
+        case .keyReused: return "Esta solicitud ya se utilizó. Vuelve a revisar las condiciones."
+        case .invalidResponse: return "No se pudo verificar la respuesta sobre las condiciones de pago."
         }
     }
 }

@@ -67,6 +67,7 @@ struct AdminSupplierResponseMetaDTO: Decodable, Sendable {
     let idempotencyReplayed: Bool?
     var appliedVersion: Int64? = nil
     var appliedStatus: String? = nil
+    var appliedTerms: AdminOrderTerms? = nil
 }
 
 struct AdminSupplierEnvelopeDTO: Decodable, Sendable {

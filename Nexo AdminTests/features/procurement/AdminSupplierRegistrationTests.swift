@@ -18,6 +18,18 @@ private final class RegistrationRepository: AdminSupplierRepository, @unchecked 
     }
     func createSupplier(_ input: AdminSupplierWriteInput) async throws -> AdminSupplierMutationResult { try await createSupplier(input, reviewToken: nil) }
     func updateSupplier(id: String, input: AdminSupplierWriteInput) async throws -> AdminSupplierMutationResult { throw AppError.forbidden }
+    var termKeys: [String] = []
+    var termReviews = 0
+    var termResult: (String, AdminSupplierTermsDraft) throws -> AdminSupplierMutationResult = { _, _ in throw AppError.transport("Respuesta perdida") }
+    func reviewTerms(id: String, draft: AdminSupplierTermsDraft, origin: APICommandContext) async throws -> AdminSupplierTermsReview {
+        termReviews += 1
+        return .init(supplierId: id, previousTerms: .init(mode: .immediate, netDays: nil, label: nil),
+                     terms: draft.terms, expectedVersion: draft.expectedVersion)
+    }
+    func applyTerms(id: String, draft: AdminSupplierTermsDraft, key: String, origin: APICommandContext) async throws -> AdminSupplierMutationResult {
+        termKeys.append(key)
+        return try termResult(id, draft)
+    }
     var statusReviews = 0
     var statusInputs: [AdminSupplierStatusInput] = []
     var statusResult: (String, AdminSupplierStatusInput) throws -> AdminSupplierMutationResult = { _, _ in throw AppError.transport("Respuesta perdida") }
@@ -233,5 +245,132 @@ final class AdminSupplierStatusTests: XCTestCase {
         RegistrationURLProtocol.install(host) { _ in (409,Data(#"{"error":"SUPPLIER_STATUS_VERSION_CHANGED"}"#.utf8)) }
         do { _ = try await api.previewStatus(id:id,request:draft.toDTO());XCTFail("Faltó el conflicto de versión") }
         catch AdminSupplierStatusError.outdated {}
+    }
+}
+
+@MainActor
+final class AdminSupplierTermsTests: XCTestCase {
+    private let id = "sup_001"
+    private let draft = AdminSupplierTermsDraft(terms: .init(mode: .netDays, netDays: 30, label: nil),
+                                                reason: "Acuerdo por escrito", expectedVersion: 1)
+
+    func testSupplierTermsRequireReviewAndRetryTheReviewedKey() async {
+        let repo = RegistrationRepository()
+        let vm = AdminSupplierViewModel(repository: repo, permissions: ["suppliers.view", "suppliers.update"])
+        vm.beginTermsChange()
+        let early = await vm.confirmTerms(id: id)
+        XCTAssertFalse(early)
+        await vm.reviewTerms(id: id, draft: draft)
+        XCTAssertEqual(vm.termsReview?.terms, draft.terms)
+        XCTAssertEqual(repo.termReviews, 1)
+        XCTAssertTrue(repo.termKeys.isEmpty)
+        let wrong = await vm.confirmTerms(id: "sup_other")
+        XCTAssertFalse(wrong)
+        let lost = await vm.confirmTerms(id: id)
+        XCTAssertFalse(lost)
+        XCTAssertNotNil(vm.termsReview)
+        repo.termResult = { id, _ in .init(supplier: .fixture(id: id, version: 3), requestId: UUID().uuidString, idempotencyReplayed: true) }
+        let saved = await vm.confirmTerms(id: id)
+        XCTAssertTrue(saved)
+        XCTAssertEqual(repo.termKeys.count, 2)
+        XCTAssertEqual(Set(repo.termKeys).count, 1)
+        XCTAssertNil(vm.termsReview)
+    }
+
+    func testSupplierTermsRejectWrongTenantAndRevokedPermission() async {
+        let repo = RegistrationRepository()
+        for grants: Set<String> in [["suppliers.view"], ["suppliers.update"]] {
+            let reader = AdminSupplierViewModel(repository: repo, permissions: grants)
+            reader.beginTermsChange()
+            await reader.reviewTerms(id: id, draft: draft)
+            XCTAssertFalse(reader.canChangeTerms)
+            XCTAssertNil(reader.termsReview)
+        }
+        XCTAssertEqual(repo.termReviews, 0)
+        let vm = AdminSupplierViewModel(repository: repo, permissions: ["business.full_access"])
+        vm.beginTermsChange()
+        await vm.reviewTerms(id: id, draft: draft)
+        repo.origin = .init(organizationId: "otro", userId: "u", sessionId: "nueva")
+        let accepted = await vm.confirmTerms(id: id)
+        XCTAssertFalse(accepted)
+        XCTAssertTrue(repo.termKeys.isEmpty)
+        XCTAssertNil(vm.termsReview)
+    }
+
+    func testSupplierTermsConflictRefreshesDetailAndRequiresAnotherReview() async {
+        let repo = RegistrationRepository()
+        let vm = AdminSupplierViewModel(repository: repo, permissions: ["business.full_access"])
+        vm.beginTermsChange()
+        await vm.reviewTerms(id: id, draft: draft)
+        repo.termResult = { _, _ in throw AdminSupplierTermsError.outdated }
+        let first = await vm.confirmTerms(id: id)
+        XCTAssertFalse(first)
+        XCTAssertNil(vm.termsReview)
+        XCTAssertEqual(vm.detail?.id, id)
+        let second = await vm.confirmTerms(id: id)
+        XCTAssertFalse(second)
+        XCTAssertEqual(repo.termKeys.count, 1)
+    }
+
+    func testSupplierTermsValidateBoundsAndIgnoreLateConfirmationFromPreviousSession() async {
+        let repo = RegistrationRepository()
+        let vm = AdminSupplierViewModel(repository: repo, permissions: ["business.full_access"])
+        vm.beginTermsChange()
+        for terms in [AdminOrderTerms(mode: .netDays, netDays: 366, label: nil), .init(mode: .immediate, netDays: 9, label: nil),
+                      .init(mode: .custom, netDays: nil, label: "  ")] {
+            await vm.reviewTerms(id: id, draft: .init(terms: terms, reason: "Revisión", expectedVersion: 1))
+        }
+        XCTAssertEqual(repo.termReviews, 0)
+        await vm.reviewTerms(id: id, draft: draft)
+        repo.termResult = { [weak repo] id, _ in
+            repo?.origin = .init(organizationId: "org", userId: "actor", sessionId: "nueva")
+            return .init(supplier: .fixture(id: id, version: 2), requestId: UUID().uuidString, idempotencyReplayed: false)
+        }
+        let saved = await vm.confirmTerms(id: id)
+        XCTAssertFalse(saved)
+        XCTAssertNil(vm.successMessage)
+        XCTAssertNil(vm.detail)
+    }
+
+    func testSupplierTermsHTTPPreservesScopeAndRejectsAReceiptForAnotherAgreement() async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [RegistrationURLProtocol.self]
+        let session = URLSession(configuration: cfg)
+        defer { RegistrationURLProtocol.install(host, nil); session.invalidateAndCancel() }
+        let token = SessionTokens(accessToken: "fixture", accessTokenExpiresAt: "2099-01-01T00:00:00Z", refreshToken: "fixture-r", refreshTokenExpiresAt: "2099-01-01T00:00:00Z", sessionId: "s", userId: "u", mustChangePassword: false)
+        let env = AppEnvironment(baseURL: URL(string: "https://" + host)!, appName: "Nexo Admin", apiVersion: "v1", buildConfiguration: .debug)
+        let client = DefaultAPIClient(environment: env, session: session, tokenStore: InMemoryAuthTokenStore(tokens: token),
+            organizationSelectionStore: InMemoryOrganizationSelectionStore(selectedOrganizationId: "org"), tokenRefreshCoordinator: TokenRefreshCoordinator())
+        let api = RemoteAdminProcurementAPI(apiClient: client)
+        let origin = APICommandContext(organizationId: "org", userId: "u", sessionId: "s")
+        let key = UUID().uuidString
+        let preview = #"{"supplierId":"sup_001","previousTerms":{"mode":"IMMEDIATE","netDays":null},"terms":{"mode":"NET_DAYS","netDays":30},"expectedVersion":1}"#
+        let applied = #"{"data":{"id":"sup_001","legalName":"P","categories":[],"paymentTerms":{"mode":"NET_DAYS","netDays":30},"defaultCurrency":"USD","status":"ACTIVE","createdAt":"2026-01-01","createdBy":"u","updatedAt":"2026-01-01","updatedBy":"u","version":2},"meta":{"requestId":"a3a819e2-9816-4312-9848-000000000001","idempotencyReplayed":false,"appliedVersion":2,"appliedTerms":{"mode":"NET_DAYS","netDays":30}}}"#
+        RegistrationURLProtocol.install(host) { request in
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Organization-Id"), "org")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture")
+            if let body = request.httpBody, let json = try JSONSerialization.jsonObject(with: body) as? [String:Any] {
+                XCTAssertEqual(Set(json.keys), ["terms", "reason", "expectedVersion"])
+            }
+            if request.url?.path.hasSuffix("/payment-terms/preview") == true {
+                XCTAssertNil(request.value(forHTTPHeaderField: "Idempotency-Key"))
+                return (200, Data(preview.utf8))
+            }
+            XCTAssertEqual(request.url?.path, "/api/v1/admin/procurement/suppliers/sup_001/payment-terms")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Idempotency-Key"), key)
+            return (200, Data(applied.utf8))
+        }
+        let review = try await api.reviewTerms(id: id, draft: draft, origin: origin)
+        XCTAssertEqual(review.expectedVersion, 1)
+        let received = try await api.applyTerms(id: id, draft: draft, key: key, origin: origin)
+        XCTAssertEqual(received.meta.appliedTerms, draft.terms)
+        RegistrationURLProtocol.install(host) { _ in (200, Data(applied.replacingOccurrences(of: "30", with: "45").utf8)) }
+        do { _ = try await api.applyTerms(id: id, draft: draft, key: key, origin: origin); XCTFail("Recibo de otro acuerdo") }
+        catch AdminSupplierTermsError.invalidResponse {}
+        RegistrationURLProtocol.install(host) { _ in (409, Data(#"{"error":"SUPPLIER_TERMS_VERSION_CHANGED"}"#.utf8)) }
+        do { _ = try await api.reviewTerms(id: id, draft: draft, origin: origin); XCTFail("Se esperaba conflicto de versión") }
+        catch AdminSupplierTermsError.outdated {}
     }
 }

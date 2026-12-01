@@ -297,6 +297,102 @@ class AdminSupplierViewModel: ObservableObject {
         )
     }
 
+    @Published private(set) var termsReview: AdminSupplierTermsReview?
+    private var termsOrigin: APICommandContext?
+    private var termsGeneration = 0
+    private var reviewedTerms: (draft: AdminSupplierTermsDraft, key: String)?
+    var canChangeTerms: Bool {
+        canView && (permissions.contains("business.full_access") || PermissionSet(permissions).can(PermissionCatalog.suppliersUpdate))
+    }
+
+    func beginTermsChange() {
+        termsGeneration += 1
+        discardTermsReview()
+        termsOrigin = try? repository.supplierReadContext()
+        clearMessages()
+    }
+
+    func discardTermsReview() {
+        termsReview = nil
+        reviewedTerms = nil
+    }
+
+    private func termsContext() throws -> APICommandContext {
+        guard canChangeTerms else { throw AppError.forbidden }
+        guard let origin = termsOrigin, try repository.supplierReadContext() == origin,
+              detailContext == nil || detailContext == origin,
+              directoryContext == nil || directoryContext == origin else { throw APICommandError.contextChanged }
+        return origin
+    }
+
+    private func handleTermsError(_ error: Error, id: String) async {
+        if let conflict = error as? AdminSupplierTermsError,
+           conflict == .outdated || conflict == .unchanged || conflict == .keyReused {
+            discardTermsReview()
+            await loadDetail(id: id)
+        } else if error is APICommandError || (error as? AppError).map({ [.forbidden, .unauthorized, .missingSession].contains($0) }) == true {
+            discardTermsReview()
+            clearDirectory()
+        }
+        errorMessage = error.userFriendlyMessage
+    }
+
+    func reviewTerms(id: String, draft: AdminSupplierTermsDraft) async {
+        guard !isSaving else { return }
+        discardTermsReview()
+        guard draft.terms.validDraft, draft.reason.trimmedOrNil != nil, draft.reason.utf16.count <= 1000,
+              draft.expectedVersion > 0, draft.expectedVersion < Int64.max else {
+            errorMessage = AdminSupplierTermsError.invalidInput.errorDescription
+            return
+        }
+        let generation = termsGeneration
+        isSaving = true
+        clearMessages()
+        defer { isSaving = false }
+        do {
+            let origin = try termsContext()
+            let review = try await repository.reviewTerms(id: id, draft: draft, origin: origin)
+            guard generation == termsGeneration else { return }
+            guard try termsContext() == origin else { throw APICommandError.contextChanged }
+            guard review.matches(id: id, draft: draft) else { throw AdminSupplierTermsError.invalidResponse }
+            reviewedTerms = (draft, UUID().uuidString.lowercased())
+            termsReview = review
+        } catch {
+            if generation == termsGeneration { await handleTermsError(error, id: id) }
+        }
+    }
+
+    func confirmTerms(id: String) async -> Bool {
+        guard !isSaving, let reviewedTerms, let review = termsReview, review.matches(id: id, draft: reviewedTerms.draft) else { return false }
+        let generation = termsGeneration
+        isSaving = true
+        clearMessages()
+        defer { isSaving = false }
+        do {
+            let origin = try termsContext()
+            let result = try await repository.applyTerms(id: id, draft: reviewedTerms.draft, key: reviewedTerms.key, origin: origin)
+            guard generation == termsGeneration else { return false }
+            guard try termsContext() == origin else { throw APICommandError.contextChanged }
+            let row = result.supplier
+            guard row.id == id, row.version > review.expectedVersion,
+                  result.requestId.flatMap(UUID.init(uuidString:)) != nil, let replay = result.idempotencyReplayed else {
+                throw AdminSupplierTermsError.invalidResponse
+            }
+            if row.version == review.expectedVersion + 1 {
+                let applied = AdminOrderTerms(mode: row.paymentTerms.mode, netDays: row.paymentTerms.netDays, label: row.paymentTerms.label)
+                guard applied == review.terms else { throw AdminSupplierTermsError.invalidResponse }
+            } else if !replay { throw AdminSupplierTermsError.invalidResponse }
+            if detail?.id == id { detail = row }
+            if let index = suppliers.firstIndex(where: { $0.id == id }) { suppliers[index] = row }
+            discardTermsReview()
+            successMessage = replay ? "El cambio ya se había aplicado. La ficha muestra las condiciones vigentes." : "Condiciones de pago actualizadas para las nuevas órdenes."
+            return true
+        } catch {
+            if generation == termsGeneration { await handleTermsError(error, id: id) }
+            return false
+        }
+    }
+
     private var statusContext: APICommandContext?
     private var statusFormOpen = false
     private var statusGeneration = 0

@@ -57,7 +57,7 @@ struct AdminSupplierDirectoryClient: Sendable {
     }
 
     func previewStatus(id: String, input: AdminSupplierStatusRequestDTO) async throws -> AdminSupplierStatusReview {
-        let review: AdminSupplierStatusReview = try await statusRequest(id: id, input: input, key: nil)
+        let review: AdminSupplierStatusReview = try await profileRequest(id: id, path: AdminProcurementRoutes.supplierStatus(id), input: input, origin: input.origin, key: nil)
         guard review.supplierId == id, review.expectedVersion == input.expectedVersion, review.status == input.status,
               AdminSupplierStatus(rawValue: review.previousStatus) != nil, review.previousStatus != input.status
         else { throw AdminSupplierStatusError.invalidResponse }
@@ -65,7 +65,7 @@ struct AdminSupplierDirectoryClient: Sendable {
     }
 
     func changeStatus(id: String, input: AdminSupplierStatusRequestDTO, key: String) async throws -> AdminSupplierEnvelopeDTO {
-        let result: AdminSupplierEnvelopeDTO = try await statusRequest(id: id, input: input, key: key)
+        let result: AdminSupplierEnvelopeDTO = try await profileRequest(id: id, path: AdminProcurementRoutes.supplierStatus(id), input: input, origin: input.origin, key: key)
         guard result.data.id == id, input.expectedVersion >= 1, input.expectedVersion < Int64.max,
               let version = result.meta.appliedVersion, version == input.expectedVersion + 1,
               result.meta.appliedStatus == input.status, result.data.version >= version,
@@ -75,13 +75,35 @@ struct AdminSupplierDirectoryClient: Sendable {
         return result
     }
 
-    private func statusRequest<Response: Decodable & Sendable>(id: String, input: AdminSupplierStatusRequestDTO, key: String?) async throws -> Response {
+    func reviewTerms(id: String, draft: AdminSupplierTermsDraft, origin: APICommandContext) async throws -> AdminSupplierTermsReview {
+        let result: AdminSupplierTermsReview = try await profileRequest(id: id, path: AdminProcurementRoutes.supplierTerms(id),
+            input: draft, origin: origin, key: nil)
+        guard result.matches(id: id, draft: draft) else { throw AdminSupplierTermsError.invalidResponse }
+        return result
+    }
+
+    func applyTerms(id: String, draft: AdminSupplierTermsDraft, key: String, origin: APICommandContext) async throws -> AdminSupplierEnvelopeDTO {
+        let result: AdminSupplierEnvelopeDTO = try await profileRequest(id: id, path: AdminProcurementRoutes.supplierTerms(id),
+            input: draft, origin: origin, key: key)
+        guard result.data.id == id, draft.expectedVersion > 0, draft.expectedVersion < Int64.max,
+              let applied = result.meta.appliedVersion, applied == draft.expectedVersion + 1,
+              result.meta.appliedTerms == draft.terms, result.meta.requestId.flatMap(UUID.init(uuidString:)) != nil,
+              let replay = result.meta.idempotencyReplayed, result.data.version >= applied else { throw AdminSupplierTermsError.invalidResponse }
+        let terms = result.data.paymentTerms
+        if result.data.version == applied {
+            guard terms.mode == draft.terms.mode.rawValue, terms.netDays == draft.terms.netDays, terms.label == draft.terms.label
+            else { throw AdminSupplierTermsError.invalidResponse }
+        } else if !replay { throw AdminSupplierTermsError.invalidResponse }
+        return result
+    }
+
+    private func profileRequest<Body: Encodable & Sendable, Response: Decodable & Sendable>(id: String, path: String, input: Body, origin: APICommandContext?, key: String?) async throws -> Response {
         try Task.checkCancellation()
         guard id.range(of: #"^sup_[A-Za-z0-9][A-Za-z0-9._-]{0,123}$"#, options: .regularExpression) != nil,
-              let current = try context(), input.origin == nil || current == input.origin else { throw APICommandError.contextChanged }
-        var endpoint = APIEndpoint(path: AdminProcurementRoutes.supplierStatus(id) + (key == nil ? "/preview" : ""),
+              let current = try context(), origin == nil || current == origin else { throw APICommandError.contextChanged }
+        var endpoint = APIEndpoint(path: path + (key == nil ? "/preview" : ""),
                                    method: .post, requiresOrganization: true, idempotencyKey: key)
-        endpoint.supplierStatusContext = current
+        endpoint.supplierChangeContext = current
         let result: Response = try await apiClient.send(endpoint, body: input)
         try Task.checkCancellation()
         guard try context() == current else { throw APICommandError.contextChanged }

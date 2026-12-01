@@ -174,6 +174,7 @@ struct AdminSupplierDetailView: View {
     let supplierId: String
 
     @State private var showingEdit = false
+    @State private var termsSupplier: AdminSupplier?
     @State private var statusSupplier: AdminSupplier?
 
     var body: some View {
@@ -198,6 +199,9 @@ struct AdminSupplierDetailView: View {
                     AdminSupplierEditorView(viewModel: viewModel, supplier: supplier)
                 }
             }
+        }
+        .sheet(item: $termsSupplier) { supplier in
+            NavigationStack { AdminSupplierTermsView(viewModel: viewModel, supplier: supplier) }
         }
         .sheet(item: $statusSupplier) { supplier in
             NavigationStack { AdminSupplierStatusView(viewModel: viewModel, supplier: supplier) }
@@ -225,6 +229,12 @@ struct AdminSupplierDetailView: View {
 
             Section("Condiciones de pago") {
                 LabeledContent("Condición", value: supplier.paymentTerms.title)
+                if viewModel.canChangeTerms {
+                    Button("Cambiar condiciones de pago") {
+                        viewModel.beginTermsChange()
+                        termsSupplier = supplier
+                    }
+                }
                 if let notes = supplier.paymentTerms.notes {
                     Text(notes).foregroundStyle(.secondary)
                 }
@@ -399,16 +409,20 @@ struct AdminSupplierEditorView: View {
             }
 
             Section("Condiciones de pago") {
-                Picker("Modalidad", selection: $paymentMode) {
-                    ForEach(AdminSupplierPaymentTermsMode.allCases) { mode in
-                        Text(mode.title).tag(mode)
+                if let supplier {
+                    LabeledContent("Condición", value: supplier.paymentTerms.title)
+                } else {
+                    Picker("Modalidad", selection: $paymentMode) {
+                        ForEach(AdminSupplierPaymentTermsMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
                     }
-                }
-                if paymentMode == .netDays {
-                    Stepper("Días de crédito: \(netDays)", value: $netDays, in: 1...365)
-                }
-                if paymentMode == .custom {
-                    TextField("Descripción de la condición", text: $paymentLabel)
+                    if paymentMode == .netDays {
+                        Stepper("Días de crédito: \(netDays)", value: $netDays, in: 1...365)
+                    }
+                    if paymentMode == .custom {
+                        TextField("Descripción de la condición", text: $paymentLabel)
+                    }
                 }
                 TextField("Notas de pago", text: $paymentNotes, axis: .vertical)
                     .lineLimit(2...4)
@@ -635,5 +649,75 @@ private extension AdminSupplierStatus {
         case .inactive: return .orange
         case .blocked: return .red
         }
+    }
+}
+
+private struct AdminSupplierTermsView: View {
+    @ObservedObject var viewModel: AdminSupplierViewModel
+    let supplier: AdminSupplier
+    @Environment(\.dismiss) private var dismiss
+    @State private var mode: AdminSupplierPaymentTermsMode
+    @State private var days: Int
+    @State private var label: String
+    @State private var reason = ""
+
+    init(viewModel: AdminSupplierViewModel, supplier: AdminSupplier) {
+        self.viewModel = viewModel
+        self.supplier = supplier
+        _mode = State(initialValue: supplier.paymentTerms.mode)
+        _days = State(initialValue: supplier.paymentTerms.netDays.flatMap { (1...365).contains($0) ? $0 : nil } ?? 30)
+        _label = State(initialValue: supplier.paymentTerms.label ?? "")
+    }
+
+    private var current: AdminSupplier { viewModel.detail.flatMap { $0.id == supplier.id ? $0 : nil } ?? supplier }
+
+    private var draft: AdminSupplierTermsDraft {
+        let terms = AdminOrderTerms(mode: mode, netDays: mode == .immediate ? 0 : (mode == .netDays ? days : nil),
+                                    label: mode == .custom ? label.trimmedOrNil : nil)
+        return .init(terms: terms, reason: reason.trimmingCharacters(in: .whitespacesAndNewlines), expectedVersion: current.version)
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                LabeledContent("Proveedor", value: current.displayName)
+                LabeledContent("Condición vigente", value: current.paymentTerms.title)
+            }
+            if let review = viewModel.termsReview {
+                Section("Revisar cambio") {
+                    LabeledContent("Condición anterior", value: review.previousTerms.title)
+                    LabeledContent("Condición nueva", value: review.terms.title)
+                    LabeledContent("Motivo", value: reason)
+                    Text("Las nuevas órdenes usarán esta condición. Las órdenes y cuentas por pagar anteriores conservan sus importes y vencimientos.")
+                    Button("Modificar propuesta") { viewModel.discardTermsReview() }
+                }
+            } else {
+                Section("Nueva condición") {
+                    Picker("Modalidad", selection: $mode) {
+                        ForEach(AdminSupplierPaymentTermsMode.allCases) { Text($0.title).tag($0) }
+                    }
+                    if mode == .netDays { Stepper("Días de crédito: \(days)", value: $days, in: 1...365) }
+                    if mode == .custom { TextField("Condición acordada", text: $label) }
+                    TextField("Motivo del cambio", text: $reason, axis: .vertical).lineLimit(2...4)
+                }
+            }
+            if let error = viewModel.errorMessage {
+                Section { NexoAdminUXInlineMessage(title: "Condiciones de pago", message: error, tone: .danger) }
+            }
+            Section {
+                Button(viewModel.termsReview == nil ? "Revisar cambio" : "Confirmar condiciones") {
+                    Task {
+                        if viewModel.termsReview == nil { await viewModel.reviewTerms(id: supplier.id, draft: draft) }
+                        else if await viewModel.confirmTerms(id: supplier.id) { dismiss() }
+                    }
+                }
+                .disabled(!draft.terms.validDraft || draft.reason.isEmpty || draft.reason.utf16.count > 1000)
+                if viewModel.isSaving { ProgressView() }
+            }
+        }
+        .disabled(viewModel.isSaving)
+        .navigationTitle("Condiciones de pago")
+        .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cerrar") { dismiss() }.disabled(viewModel.isSaving) } }
+        .interactiveDismissDisabled(viewModel.isSaving)
     }
 }
