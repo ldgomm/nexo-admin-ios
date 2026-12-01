@@ -32,6 +32,19 @@ class AdminPurchaseOrderViewModel: ObservableObject {
     private var nextCursor: String?
     private var activeQuery: AdminPurchaseOrderListQuery?
     private var refreshGeneration = 0
+    private var detailGeneration = 0
+    private var listContext: APICommandContext?
+
+    private func contextMatches(_ origin: APICommandContext?) -> Bool {
+        do { return try repository.supplierReadContext() == origin } catch { return false }
+    }
+
+    private func clearOrders() {
+        purchaseOrders = []
+        nextCursor = nil
+        hasMore = false
+        activeQuery = nil
+    }
 
     init(repository: any AdminProcurementRepository, permissions: Set<String>) {
         self.repository = repository
@@ -51,7 +64,8 @@ class AdminPurchaseOrderViewModel: ObservableObject {
     }
 
     func order(id: String) -> AdminPurchaseOrder? {
-        purchaseOrders.first(where: { $0.id == id })
+        guard contextMatches(listContext) else { return nil }
+        return purchaseOrders.first(where: { $0.id == id })
     }
 
     func makeReceiptViewModel(for purchaseOrderId: String) -> AdminPurchaseReceiptViewModel {
@@ -63,7 +77,7 @@ class AdminPurchaseOrderViewModel: ObservableObject {
     }
 
     func loadIfNeeded() async {
-        guard purchaseOrders.isEmpty else { return }
+        guard purchaseOrders.isEmpty || !contextMatches(listContext) else { return }
         await refresh()
     }
 
@@ -76,7 +90,11 @@ class AdminPurchaseOrderViewModel: ObservableObject {
         }
         guard let request = validatedQuery(cursor: nil) else { return }
 
+        if !contextMatches(listContext) { clearOrders() }
+        detailGeneration += 1
+        isLoadingDetail = false
         refreshGeneration += 1
+        isLoadingMore = false
         let generation = refreshGeneration
         isLoading = true
         errorMessage = nil
@@ -85,19 +103,21 @@ class AdminPurchaseOrderViewModel: ObservableObject {
         }
 
         do {
+            let origin = try repository.supplierReadContext()
             let page = try await repository.listPurchaseOrders(query: request)
             guard generation == refreshGeneration else { return }
+            guard contextMatches(origin) else { throw APICommandError.contextChanged }
+            listContext = origin
             purchaseOrders = unique(page.purchaseOrders)
             nextCursor = page.nextCursor
             hasMore = page.hasMore && page.nextCursor?.trimmedOrNil != nil
             activeQuery = request
         } catch {
             guard generation == refreshGeneration else { return }
-            purchaseOrders = []
-            nextCursor = nil
-            hasMore = false
-            activeQuery = nil
-            errorMessage = error.userFriendlyMessage
+            clearOrders()
+            if error as? AppError == .forbidden && request.branchId == nil {
+                errorMessage = "Indica la sucursal autorizada en los filtros de órdenes."
+            } else { errorMessage = error.userFriendlyMessage }
         }
     }
 
@@ -111,9 +131,11 @@ class AdminPurchaseOrderViewModel: ObservableObject {
               let cursor = nextCursor?.trimmedOrNil,
               let activeQuery else { return }
 
+        guard contextMatches(listContext) else { clearOrders(); return }
+        let generation = refreshGeneration
         isLoadingMore = true
         errorMessage = nil
-        defer { isLoadingMore = false }
+        defer { if generation == refreshGeneration { isLoadingMore = false } }
 
         do {
             let page = try await repository.listPurchaseOrders(
@@ -128,10 +150,14 @@ class AdminPurchaseOrderViewModel: ObservableObject {
                     cursor: cursor
                 )
             )
+            guard generation == refreshGeneration else { return }
+            guard contextMatches(listContext) else { clearOrders(); return }
             purchaseOrders = unique(purchaseOrders + page.purchaseOrders)
             nextCursor = page.nextCursor
             hasMore = page.hasMore && page.nextCursor?.trimmedOrNil != nil
         } catch {
+            guard generation == refreshGeneration else { return }
+            if !contextMatches(listContext) || error as? AppError == .forbidden || error as? AppError == .unauthorized { clearOrders() }
             errorMessage = error.userFriendlyMessage
         }
     }
@@ -141,14 +167,23 @@ class AdminPurchaseOrderViewModel: ObservableObject {
             detailErrorMessage = "Tu usuario no tiene permiso para consultar esta orden."
             return
         }
-        guard !isLoadingDetail else { return }
-
+        if !contextMatches(listContext) { clearOrders() }
+        detailGeneration += 1
+        let generation = detailGeneration
         isLoadingDetail = true
         detailErrorMessage = nil
-        defer { isLoadingDetail = false }
+        defer { if generation == detailGeneration { isLoadingDetail = false } }
         do {
-            upsert(try await repository.getPurchaseOrder(id: id))
+            let origin = try repository.supplierReadContext()
+            let row = try await repository.getPurchaseOrder(id: id)
+            guard generation == detailGeneration else { return }
+            guard row.id == id, contextMatches(origin) else { throw APICommandError.contextChanged }
+            listContext = origin
+            upsert(row)
         } catch {
+            guard generation == detailGeneration else { return }
+            if !contextMatches(listContext) { clearOrders() }
+            purchaseOrders.removeAll { $0.id == id }
             detailErrorMessage = error.userFriendlyMessage
         }
     }

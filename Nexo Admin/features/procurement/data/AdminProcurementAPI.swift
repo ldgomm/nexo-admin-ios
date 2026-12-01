@@ -307,17 +307,11 @@ struct RemoteAdminProcurementAPI: AdminProcurementAPI {
     func listPurchaseOrders(
         _ request: AdminPurchaseOrderListRequestDTO
     ) async throws -> AdminPurchaseOrderListResponseDTO {
-        try await apiClient.send(
-            endpoint(
-                path: AdminProcurementRoutes.purchaseOrders,
-                method: .get,
-                queryItems: purchaseOrderQueryItems(request)
-            )
-        )
+        try await AdminPurchaseOrderClient(apiClient: apiClient).list(request)
     }
 
     func getPurchaseOrder(id: String) async throws -> AdminPurchaseOrderEnvelopeDTO {
-        try await apiClient.send(endpoint(path: AdminProcurementRoutes.purchaseOrder(id), method: .get))
+        try await AdminPurchaseOrderClient(apiClient: apiClient).detail(id: id)
     }
 
     func listPurchaseReceipts(
@@ -455,18 +449,6 @@ struct RemoteAdminProcurementAPI: AdminProcurementAPI {
         if let branchId = branchId?.trimmingCharacters(in: .whitespacesAndNewlines), !branchId.isEmpty {
             items.append(URLQueryItem(name: "branchId", value: branchId))
         }
-        return items
-    }
-
-    private func purchaseOrderQueryItems(_ request: AdminPurchaseOrderListRequestDTO) -> [URLQueryItem] {
-        var items = [URLQueryItem(name: "limit", value: String(request.limit))]
-        append(&items, name: "branchId", value: request.branchId)
-        append(&items, name: "supplierId", value: request.supplierId)
-        append(&items, name: "status", value: request.status)
-        append(&items, name: "expectedFrom", value: request.expectedFrom)
-        append(&items, name: "expectedTo", value: request.expectedTo)
-        append(&items, name: "query", value: request.query)
-        append(&items, name: "cursor", value: request.cursor)
         return items
     }
 

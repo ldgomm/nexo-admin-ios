@@ -232,7 +232,7 @@ struct AdminPurchaseOrderDetailView: View {
                 }
             }
 
-            Section("Líneas: ordenado frente a recibido") {
+            Section("Recepción por línea") {
                 ForEach(order.lines) { line in
                     VStack(alignment: .leading, spacing: 7) {
                         HStack {
@@ -244,10 +244,14 @@ struct AdminPurchaseOrderDetailView: View {
                                 .foregroundStyle(.secondary)
                         }
 
-                        Text(
-                            "Ordenado: \(line.orderedQuantity.formatted) · Recibido: \(line.receivedQuantityFormatted) \(line.orderedQuantity.unitCode)"
-                        )
-                        .font(.subheadline)
+                        LabeledContent("Ordenado", value: "\(line.orderedQuantity.formatted) \(line.orderedQuantity.unitCode)")
+                        LabeledContent("Aceptado", value: "\(line.receivedQuantityFormatted) \(line.orderedQuantity.unitCode)")
+                        LabeledContent(order.status.outstandingLabel, value: "\(line.outstandingQuantityFormatted) \(line.orderedQuantity.unitCode)")
+                        if order.status.canReceive && line.outstandingQuantity > 0 {
+                            Text("Puedes aceptar hasta \(line.outstandingQuantityFormatted) \(line.orderedQuantity.unitCode). Las unidades rechazadas siguen pendientes.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
 
                         if let sku = line.catalogItemSnapshot?.sku {
                             Label(sku, systemImage: "barcode")

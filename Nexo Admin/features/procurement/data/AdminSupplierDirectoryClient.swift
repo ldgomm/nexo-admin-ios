@@ -15,7 +15,7 @@ struct AdminSupplierDirectoryClient: Sendable {
                 items.append(URLQueryItem(name: key, value: cleaned))
             }
         }
-        let page: AdminSupplierListResponseDTO = try await read(path: AdminProcurementRoutes.suppliers, items: items)
+        let page: AdminSupplierListResponseDTO = try await apiClient.adminProcurementRead(path: AdminProcurementRoutes.suppliers, items: items)
         guard page.suppliers.count <= request.limit, Set(page.suppliers.map(\.id)).count == page.suppliers.count,
               page.hasMore == (page.nextCursor != nil),
               !page.hasMore || (page.suppliers.count == request.limit && page.nextCursor?.isEmpty == false && page.nextCursor != request.cursor)
@@ -24,7 +24,7 @@ struct AdminSupplierDirectoryClient: Sendable {
     }
 
     func detail(id: String) async throws -> AdminSupplierEnvelopeDTO {
-        let result: AdminSupplierEnvelopeDTO = try await read(path: AdminProcurementRoutes.supplier(id), items: [])
+        let result: AdminSupplierEnvelopeDTO = try await apiClient.adminProcurementRead(path: AdminProcurementRoutes.supplier(id), items: [])
         guard result.data.id == id else { throw AppError.decoding("La ficha recibida corresponde a otro proveedor.") }
         return result
     }
@@ -110,13 +110,4 @@ struct AdminSupplierDirectoryClient: Sendable {
         return result
     }
 
-    private func read<Response: Decodable & Sendable>(path: String, items: [URLQueryItem]) async throws -> Response {
-        try Task.checkCancellation()
-        var endpoint = APIEndpoint(path: path, method: .get, queryItems: items, requiresOrganization: true)
-        endpoint.readContext = try context()
-        let result: Response = try await apiClient.send(endpoint)
-        try Task.checkCancellation()
-        guard try context() == endpoint.readContext else { throw APICommandError.contextChanged }
-        return result
-    }
 }

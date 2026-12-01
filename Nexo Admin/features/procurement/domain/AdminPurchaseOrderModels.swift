@@ -30,6 +30,16 @@ enum AdminPurchaseOrderStatus: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    var canReceive: Bool { self == .sent || self == .partiallyReceived }
+
+    var outstandingLabel: String {
+        switch self {
+        case .cancelled, .closed: return "Sin recibir al cierre"
+        case .draft: return "Por recibir si se envía"
+        default: return "Pendiente"
+        }
+    }
+
     var systemImage: String {
         switch self {
         case .draft: return "doc.badge.ellipsis"
@@ -96,12 +106,7 @@ struct AdminPurchaseQuantity: Equatable, Sendable {
     let allowsDecimal: Bool
 
     var formatted: String {
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .decimal
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.minimumFractionDigits = 0
-        formatter.maximumFractionDigits = allowsDecimal ? 6 : 0
-        return formatter.string(from: value as NSDecimalNumber) ?? "\(value)"
+        NSDecimalNumber(decimal: value).stringValue
     }
 }
 
@@ -142,6 +147,9 @@ struct AdminPurchaseOrderLine: Identifiable, Equatable, Sendable {
     let lineTotal: AdminProcurementMoney?
     let targetWarehouseId: String?
     let notes: String?
+
+    var outstandingQuantity: Decimal { orderedQuantity.value - receivedQuantity }
+    var outstandingQuantityFormatted: String { NSDecimalNumber(decimal: outstandingQuantity).stringValue }
 
     var receivedQuantityFormatted: String {
         AdminPurchaseQuantity(
@@ -222,10 +230,10 @@ struct AdminPurchaseOrderListQuery: Equatable, Sendable {
 
 enum AdminPurchaseOrderAccess {
     static func canView(_ permissions: Set<String>) -> Bool {
-        PermissionSet(permissions).can(PermissionCatalog.purchaseOrdersView)
+        permissions.contains("business.full_access") || PermissionSet(permissions).can(PermissionCatalog.purchaseOrdersView)
     }
 
     static func canViewCosts(_ permissions: Set<String>) -> Bool {
-        PermissionSet(permissions).can(PermissionCatalog.purchaseOrdersCostView)
+        permissions.contains("business.full_access") || PermissionSet(permissions).can(PermissionCatalog.purchaseOrdersCostView)
     }
 }

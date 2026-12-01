@@ -51,8 +51,8 @@ extension AdminPurchaseOrderDTO {
         }
         let costsVisible = visibleOrderCostCount == orderCostFields.count
         let mappedLines = try lines.map { try $0.toDomain(currency: currency, costsVisible: costsVisible) }
-        guard !mappedLines.isEmpty else {
-            throw AppError.decoding("La orden de compra no contiene líneas.")
+        guard !mappedLines.isEmpty, Set(mappedLines.map(\.id)).count == mappedLines.count else {
+            throw AppError.decoding("La orden debe incluir líneas con identificadores únicos.")
         }
 
         let mappedSubtotal = try subtotal?.toDomain(validatingCurrency: currency)
@@ -244,7 +244,9 @@ extension AdminPurchaseOrderListQuery {
 }
 
 private func decimalPurchaseValue(_ raw: String, field: String) throws -> Decimal {
-    guard let value = Decimal(string: raw, locale: Locale(identifier: "en_US_POSIX")) else {
+    guard raw.range(of: #"^-?[0-9]+(?:\.[0-9]+)?\z"#, options: .regularExpression) != nil,
+          raw.filter({ $0.isNumber }).drop(while: { $0 == "0" }).count <= 38,
+          let value = Decimal(string: raw, locale: Locale(identifier: "en_US_POSIX")), !value.isNaN else {
         throw AppError.decoding("Valor inválido para \(field).")
     }
     return value
