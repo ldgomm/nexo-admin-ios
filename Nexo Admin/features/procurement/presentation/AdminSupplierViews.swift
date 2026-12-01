@@ -21,6 +21,13 @@ struct AdminSupplierListView: View {
         List {
             filterSection
             feedbackSection
+            if viewModel.canCreate {
+                NavigationLink {
+                    AdminSupplierImportView(viewModel: viewModel)
+                } label: {
+                    Label("Preview supplier CSV", systemImage: "doc.text.magnifyingglass")
+                }
+            }
             supplierSection
         }
         .listStyle(.insetGrouped)

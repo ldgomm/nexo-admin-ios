@@ -29,8 +29,8 @@ struct AdminSupplierDirectoryClient: Sendable {
         return result
     }
 
-    func review(_ input: AdminSupplierWriteRequestDTO) async throws -> AdminSupplierRegistrationReview {
-        let result: AdminSupplierRegistrationReview = try await post(input, preview: true, key: nil, review: nil)
+    func review(_ input: AdminSupplierWriteRequestDTO, origin: APICommandContext? = nil) async throws -> AdminSupplierRegistrationReview {
+        let result: AdminSupplierRegistrationReview = try await post(input, preview: true, key: nil, review: nil, expectedOrigin: origin)
         try result.validate()
         return result
     }
@@ -44,9 +44,9 @@ struct AdminSupplierDirectoryClient: Sendable {
     }
 
     private func post<Response: Decodable & Sendable>(_ input: AdminSupplierWriteRequestDTO, preview: Bool,
-                                                       key: String?, review: String?) async throws -> Response {
+                                                       key: String?, review: String?, expectedOrigin: APICommandContext? = nil) async throws -> Response {
         try Task.checkCancellation()
-        guard let origin = try context() else { throw APICommandError.contextChanged }
+        guard let origin = try context(), expectedOrigin == nil || origin == expectedOrigin else { throw APICommandError.contextChanged }
         let path = AdminProcurementRoutes.suppliers + (preview ? "/preview" : "")
         var endpoint = APIEndpoint(path: path, method: .post, requiresOrganization: true, idempotencyKey: key)
         endpoint.supplierRegistrationContext = origin

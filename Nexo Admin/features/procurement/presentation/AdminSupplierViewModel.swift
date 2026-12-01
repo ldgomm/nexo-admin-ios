@@ -29,6 +29,19 @@ class AdminSupplierViewModel: ObservableObject {
     private var formContext: APICommandContext?
     private var hasFormContext = false
 
+    func supplierImportOrigin() throws -> APICommandContext {
+        guard canCreate else { throw AppError.forbidden }
+        guard let origin = try repository.supplierReadContext() else { throw APICommandError.contextChanged }
+        return origin
+    }
+
+    func previewSupplierCSV(_ data: Data, origin: APICommandContext) async throws -> SupplierImportReport {
+        let source = repository
+        return try await AdminSupplierImportPreview.run(data, origin: origin, permissions: permissions,
+            current: { try source.supplierReadContext() },
+            review: { try await source.reviewSupplier($0, origin: $1) })
+    }
+
     func beginRegistration() {
         clearMessages()
         discardRegistrationReview()

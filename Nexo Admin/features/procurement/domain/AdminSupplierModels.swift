@@ -261,6 +261,7 @@ protocol AdminSupplierRepository: AdminSupplierContextProviding {
     func listSuppliers(query: AdminSupplierListQuery) async throws -> AdminSupplierPage
     func getSupplier(id: String) async throws -> AdminSupplier
     func reviewSupplier(_ input: AdminSupplierWriteInput) async throws -> AdminSupplierRegistrationReview
+    func reviewSupplier(_ input: AdminSupplierWriteInput, origin: APICommandContext) async throws -> AdminSupplierRegistrationReview
     func createSupplier(_ input: AdminSupplierWriteInput, reviewToken: String?) async throws -> AdminSupplierMutationResult
     func createSupplier(_ input: AdminSupplierWriteInput) async throws -> AdminSupplierMutationResult
     func updateSupplier(id: String, input: AdminSupplierWriteInput) async throws -> AdminSupplierMutationResult
@@ -318,6 +319,10 @@ extension AdminSupplierRepository {
     }
 
     func reviewSupplier(_ input: AdminSupplierWriteInput) async throws -> AdminSupplierRegistrationReview {
+        throw AdminSupplierRegistrationError.invalidResponse
+    }
+
+    func reviewSupplier(_ input: AdminSupplierWriteInput, origin: APICommandContext) async throws -> AdminSupplierRegistrationReview {
         throw AdminSupplierRegistrationError.invalidResponse
     }
 
