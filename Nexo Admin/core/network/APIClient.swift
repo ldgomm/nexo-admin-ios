@@ -140,6 +140,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
         } catch let appError as AppError {
             throw appError
         } catch {
+            if endpoint.path == AdminCustomerDirectoryClient.path { throw AppError.transport("Could not connect to the customer directory.") }
             if isPurchaseRecordRead(endpoint.path) { throw AppError.transport("Could not connect to purchasing.") }
             if isSupplierDirectory(endpoint.path) { throw AppError.transport("No se pudo conectar con el directorio de proveedores.") }
             #if DEBUG
@@ -212,6 +213,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             do {
                 return try decoder.decode(Response.self, from: data)
             } catch {
+                if endpoint.path == AdminCustomerDirectoryClient.path { throw AppError.decoding("Could not read the customer directory.") }
                 if isPurchaseRecordRead(endpoint.path) { throw AppError.decoding("Could not read the purchase record.") }
                 if isSupplierDirectory(endpoint.path) {
                     throw AppError.decoding("No se pudo leer la respuesta de proveedores.")
@@ -245,6 +247,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
         } catch let appError as AppError {
             throw appError
         } catch {
+            if endpoint.path == AdminCustomerDirectoryClient.path { throw AppError.transport("Could not connect to the customer directory.") }
             if isPurchaseRecordRead(endpoint.path) { throw AppError.transport("Could not connect to purchasing.") }
             if isSupplierDirectory(endpoint.path) { throw AppError.transport("No se pudo conectar con el directorio de proveedores.") }
             #if DEBUG
@@ -335,7 +338,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
         
         if !endpoint.queryItems.isEmpty {
             components.queryItems = endpoint.queryItems
-            if isSupplierDirectory(endpoint.path) || isPurchaseRecordRead(endpoint.path) {
+            if isSupplierDirectory(endpoint.path) || isPurchaseRecordRead(endpoint.path) || endpoint.path == AdminCustomerDirectoryClient.path {
                 components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
             }
         }
@@ -473,7 +476,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
         print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
         print("➡️ API REQUEST")
         print("METHOD:", request.httpMethod ?? "")
-        if isPurchaseRecordRead(path) { return }
+        if isPurchaseRecordRead(path) || path == AdminCustomerDirectoryClient.path { return }
         if isSupplierDirectory(path) {
             print("Recurso: proveedores")
             return
@@ -498,7 +501,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
     private func debugPrintResponse(data: Data, httpResponse: HTTPURLResponse, urlRequest: URLRequest, path: String) {
         print("⬅️ API RESPONSE")
         print("STATUS:", httpResponse.statusCode)
-        if isPurchaseRecordRead(path) { return }
+        if isPurchaseRecordRead(path) || path == AdminCustomerDirectoryClient.path { return }
         if isSupplierDirectory(path) {
             print("Recurso: proveedores", "BYTES:", data.count)
             return

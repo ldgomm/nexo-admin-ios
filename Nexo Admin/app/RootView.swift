@@ -82,6 +82,7 @@ struct RootView: View {
                 )
             }
         }
+        .environment(\.adminCustomerDirectory, AdminCustomerDirectoryClient(apiClient: container.apiClient))
         .environment(\.adminOnboardingRepository, container.adminOnboardingRepository)
         .environment(\.adminCatalogPriceRepository, container.adminCatalogPriceRepository)
         .environment(\.adminCatalogAdoptionRepository, container.adminCatalogAdoptionRepository)

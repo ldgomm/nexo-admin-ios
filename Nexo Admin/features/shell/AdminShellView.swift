@@ -334,6 +334,8 @@ private struct AdminAuthorityHomeView: View {
     let onRefreshContext: () -> Void
     let onLogout: () -> Void
 
+    @Environment(\.adminCustomerDirectory) private var customerDirectory
+
     private var availableAreas: [AdminShellDestination] {
         policy.availableDestinations.filter { $0 != .home }
     }
@@ -381,6 +383,18 @@ private struct AdminAuthorityHomeView: View {
                             .padding(16)
                             .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
                             .accessibilityHint("Abre una sección autorizada y disponible en Server")
+                        }
+                    }
+
+                    if policy.canAccess(.business), AdminCustomerDirectoryClient.allows(sessionStore.effectivePermissions),
+                       let customerDirectory, let org = sessionStore.activeOrganization?.id,
+                       let user = sessionStore.currentUser?.id, let session = sessionStore.currentSession?.id {
+                        NavigationLink {
+                            AdminCustomerDirectoryView(client: customerDirectory,
+                                origin: APICommandContext(organizationId: org, userId: user, sessionId: session))
+                                .id([org, user, session, sessionStore.effectivePermissions.sorted().joined(separator: ",")])
+                        } label: {
+                            Label("Customers", systemImage: "person.2")
                         }
                     }
 

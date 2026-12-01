@@ -43,7 +43,7 @@ private final class RegistrationRepository: AdminSupplierRepository, @unchecked 
     }
 }
 
-private final class RegistrationURLProtocol: URLProtocol, @unchecked Sendable {
+final class RegistrationURLProtocol: URLProtocol, @unchecked Sendable {
     private static let sync = NSLock()
     private static var handlers: [String:(URLRequest) throws -> (Int,Data)] = [:]
     static func install(_ host: String, _ handler: ((URLRequest) throws -> (Int,Data))?) {
