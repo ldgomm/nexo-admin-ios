@@ -51,18 +51,18 @@ struct AdminCustomerSeparateReceipt: Decodable, Sendable {
 extension AdminCustomerDirectoryClient {
     static let matchesPath = path + "/matches"
     static let separatePath = matchesPath + "/keep-separate"
-    static func isCustomerRoute(_ value: String) -> Bool { [path,matchesPath,separatePath].contains(value) }
+    static func isCustomerRoute(_ value: String) -> Bool { [path,matchesPath,separatePath,mergePath,lineagePath].contains(value) }
     static func canRecordMatchDecision(_ permissions: Set<String>) -> Bool { permissions.contains("business.full_access") }
 
-    private func matchContext(_ wanted: APICommandContext) throws {
+    func matchContext(_ wanted: APICommandContext) throws {
         try Task.checkCancellation()
         guard let provider = apiClient as? APIReadContextProviding, try provider.currentReadContext() == wanted
         else { throw APICommandError.contextChanged }
     }
-    private static func validMatchToken(_ value: String) -> Bool {
+    static func validMatchToken(_ value: String) -> Bool {
         value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
-    private static func validRef(_ v: String) -> Bool {
+    static func validRef(_ v: String) -> Bool {
         !v.isEmpty && v.unicodeScalars.count <= 128 && !v.unicodeScalars.contains { CharacterSet.whitespacesAndNewlines.contains($0) || $0.value == 0 }
     }
 

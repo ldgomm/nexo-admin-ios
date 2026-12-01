@@ -8,10 +8,12 @@ struct AdminCustomerMatchView: View {
     @StateObject private var model = AdminCustomerMatchModel()
     @State private var choice: AdminCustomerMatch?
     @State private var reason = CustomerSeparateReason.distinct
+    @State private var linkRevision = UUID()
     @State private var showingConfirmation = false
 
     var body: some View {
         List {
+            AdminCustomerLineageSection(reference:reference,client:client,origin:origin).id(linkRevision)
             if let source = model.source {
                 Section("Selected customer") { summary(source) }
                 Section("Possible matches") {
@@ -41,12 +43,22 @@ struct AdminCustomerMatchView: View {
         }
         .navigationTitle("Possible matches")
         .task { await load() }
-        .refreshable { await load() }
+        .refreshable { linkRevision = UUID(); await load() }
         .sheet(item:$choice) { row in
             NavigationStack {
                 Form {
                     if let source=model.source { Section("Selected customer") { summary(source) } }
                     Section("Compare with") { summary(row.customer); Text(row.signals.map(\.title).joined(separator:" · ")) }
+                    if let source = model.source, canDecide,
+                       !AdminCustomerDirectoryClient.eligiblePrimaries(source,row.customer).isEmpty {
+                        NavigationLink("Merge these customer profiles") {
+                            AdminCustomerMergeView(source:source,match:row,client:client,origin:origin,allowed:canDecide) {
+                                choice = nil
+                                linkRevision = UUID()
+                                Task { await load() }
+                            }
+                        }
+                    }
                     Section("Keep these customers separate") {
                         Picker("Reason",selection:$reason) { ForEach(row.reasons,id:\.self) { Text($0.title).tag($0) } }
                         Text("Both customer records and their histories will be retained. Your reason will be recorded.")

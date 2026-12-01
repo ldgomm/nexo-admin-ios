@@ -137,6 +137,8 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             )
         } catch let commandError as APICommandError {
             throw commandError
+        } catch let mergeError as CustomerMergeConflict {
+            throw mergeError
         } catch let matchError as CustomerMatchRequestError {
             throw matchError
         } catch let appError as AppError {
@@ -186,6 +188,9 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             if endpoint.customerMatchContext != nil, [400,409].contains(httpResponse.statusCode) {
                 if httpResponse.statusCode == 409 && decodeAPIError(data).error == "CUSTOMER_MATCH_RETRY" {
                     throw AppError.transport("The review is busy. Retry the same decision.")
+                }
+                if endpoint.path == AdminCustomerDirectoryClient.mergePath {
+                    throw CustomerMergeConflict(rawValue:decodeAPIError(data).error ?? "") ?? .other
                 }
                 throw CustomerMatchRequestError.rejected(httpResponse.statusCode)
             }
@@ -252,6 +257,8 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             throw supplierError
         } catch let commandError as APICommandError {
             throw commandError
+        } catch let mergeError as CustomerMergeConflict {
+            throw mergeError
         } catch let matchError as CustomerMatchRequestError {
             throw matchError
         } catch let appError as AppError {
@@ -285,7 +292,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
         }
         let selectedOrganization = organizationSelectionStore.selectedOrganizationId
         if let context = endpoint.customerMatchContext {
-            guard endpoint.path == AdminCustomerDirectoryClient.separatePath, endpoint.method == .post, body != nil,
+            guard [AdminCustomerDirectoryClient.separatePath,AdminCustomerDirectoryClient.mergePath].contains(endpoint.path), endpoint.method == .post, body != nil,
                   endpoint.requiresAuth, endpoint.requiresOrganization, endpoint.headers.isEmpty, endpoint.queryItems.isEmpty,
                   endpoint.branchId == nil, endpoint.catalogRevision == nil, endpoint.readContext == nil,
                   endpoint.inventoryAdjustmentContext == nil, endpoint.supplierRegistrationContext == nil,
@@ -374,7 +381,10 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
         } else {
             request.cachePolicy = .reloadIgnoringLocalCacheData
         }
-        if endpoint.inventoryAdjustmentContext != nil || endpoint.supplierRegistrationContext != nil || endpoint.supplierChangeContext != nil { request.cachePolicy = .reloadIgnoringLocalCacheData }
+        if endpoint.inventoryAdjustmentContext != nil || endpoint.supplierRegistrationContext != nil ||
+            endpoint.supplierChangeContext != nil || endpoint.customerMatchContext != nil {
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+        }
         request.setValue("NexoAdminIOS", forHTTPHeaderField: APIRequestHeaders.clientApp)
         request.setValue(deviceInfoProvider.deviceId, forHTTPHeaderField: APIRequestHeaders.deviceId)
         request.setValue(deviceInfoProvider.appType, forHTTPHeaderField: APIRequestHeaders.appType)
