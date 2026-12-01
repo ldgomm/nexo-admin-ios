@@ -453,6 +453,16 @@ struct AdminSupplierEditorView: View {
                     .lineLimit(2...5)
             }
 
+            if supplier == nil, let review = viewModel.nameReview {
+                Section("Coincidencias por nombre") {
+                    Text("Proveedores con el mismo nombre: \(review.matchCount).")
+                    ForEach(review.matches) { match in Text(match.name) }
+                    Button("Crear como proveedor distinto") { Task { await save(confirmingName: true) } }
+                        .disabled(viewModel.isSaving)
+                    Button("Volver al directorio") { dismiss() }
+                }
+            }
+
             if let error = viewModel.errorMessage {
                 Section {
                     NexoAdminUXInlineMessage(
@@ -481,10 +491,14 @@ struct AdminSupplierEditorView: View {
         .navigationTitle(supplier == nil ? "Nuevo proveedor" : "Editar proveedor")
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
-                Button("Cancelar") { dismiss() }
+                Button("Cancelar") { dismiss() }.disabled(viewModel.isSaving)
             }
         }
-        .onAppear { viewModel.clearMessages() }
+        .onAppear {
+            if supplier == nil { viewModel.beginRegistration() } else { viewModel.clearMessages() }
+        }
+        .onChange(of: draft) { _, _ in viewModel.discardRegistrationReview() }
+        .interactiveDismissDisabled(viewModel.isSaving)
     }
 
     private func makePrimary(_ id: UUID) {
@@ -493,12 +507,12 @@ struct AdminSupplierEditorView: View {
         }
     }
 
-    private func save() async {
+    private var draft: AdminSupplierWriteInput {
         let parsedCategories = categories
             .components(separatedBy: CharacterSet(charactersIn: ",\n"))
             .compactMap(\.trimmedOrNil)
 
-        let input = AdminSupplierWriteInput(
+        return AdminSupplierWriteInput(
             legalName: legalName,
             tradeName: tradeName,
             identificationType: AdminSupplierIdentificationType(rawValue: identificationType),
@@ -517,11 +531,15 @@ struct AdminSupplierEditorView: View {
             idempotencyKey: idempotencyKey
         )
 
+    }
+
+    private func save(confirmingName: Bool = false) async {
+        let input = draft
         let saved: Bool
         if let supplier {
             saved = await viewModel.update(id: supplier.id, input: input)
         } else {
-            saved = await viewModel.create(input)
+            saved = await viewModel.create(input, confirmingName: confirmingName)
         }
         if saved { dismiss() }
     }

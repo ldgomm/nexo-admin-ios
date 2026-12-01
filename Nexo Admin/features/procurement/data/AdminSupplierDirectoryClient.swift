@@ -29,6 +29,33 @@ struct AdminSupplierDirectoryClient: Sendable {
         return result
     }
 
+    func review(_ input: AdminSupplierWriteRequestDTO) async throws -> AdminSupplierRegistrationReview {
+        let result: AdminSupplierRegistrationReview = try await post(input, preview: true, key: nil, review: nil)
+        try result.validate()
+        return result
+    }
+
+    func create(_ input: AdminSupplierWriteRequestDTO, key: String, review: String?) async throws -> AdminSupplierEnvelopeDTO {
+        let result: AdminSupplierEnvelopeDTO = try await post(input, preview: false, key: key, review: review)
+        guard result.data.id.hasPrefix("sup_"), result.data.version >= 1,
+              result.meta.requestId.flatMap(UUID.init(uuidString:)) != nil, result.meta.idempotencyReplayed != nil
+        else { throw AdminSupplierRegistrationError.invalidResponse }
+        return result
+    }
+
+    private func post<Response: Decodable & Sendable>(_ input: AdminSupplierWriteRequestDTO, preview: Bool,
+                                                       key: String?, review: String?) async throws -> Response {
+        try Task.checkCancellation()
+        guard let origin = try context() else { throw APICommandError.contextChanged }
+        let path = AdminProcurementRoutes.suppliers + (preview ? "/preview" : "")
+        var endpoint = APIEndpoint(path: path, method: .post, requiresOrganization: true, idempotencyKey: key)
+        endpoint.supplierRegistrationContext = origin
+        if let review { endpoint.headers["X-Supplier-Review"] = review }
+        let result: Response = try await apiClient.send(endpoint, body: input)
+        guard try context() == origin else { throw APICommandError.contextChanged }
+        return result
+    }
+
     private func read<Response: Decodable & Sendable>(path: String, items: [URLQueryItem]) async throws -> Response {
         try Task.checkCancellation()
         var endpoint = APIEndpoint(path: path, method: .get, queryItems: items, requiresOrganization: true)

@@ -24,6 +24,29 @@ class AdminSupplierViewModel: ObservableObject {
     @Published private(set) var errorMessage: String?
     @Published private(set) var successMessage: String?
 
+    @Published private(set) var nameReview: AdminSupplierRegistrationReview?
+    private var reviewedInput: AdminSupplierWriteInput?
+    private var formContext: APICommandContext?
+    private var hasFormContext = false
+
+    func beginRegistration() {
+        clearMessages()
+        discardRegistrationReview()
+        do {
+            formContext = try repository.supplierReadContext()
+            hasFormContext = true
+        } catch {
+            formContext = nil
+            hasFormContext = true
+            errorMessage = error.userFriendlyMessage
+        }
+    }
+
+    func discardRegistrationReview() {
+        nameReview = nil
+        reviewedInput = nil
+    }
+
     private let repository: any AdminSupplierRepository
     private let permissions: Set<String>
     private var nextCursor: String?
@@ -197,20 +220,61 @@ class AdminSupplierViewModel: ObservableObject {
     }
 
     @discardableResult
-    func create(_ input: AdminSupplierWriteInput) async -> Bool {
+    func create(_ input: AdminSupplierWriteInput, confirmingName: Bool = false) async -> Bool {
         guard canCreate else {
             errorMessage = "Tu usuario no tiene permiso para crear proveedores."
             return false
         }
-        guard input.expectedVersion == nil else {
-            errorMessage = "Un proveedor nuevo no puede incluir una versión previa."
+        guard input.expectedVersion == nil, input.idempotencyKey.trimmedOrNil != nil else {
+            errorMessage = "La solicitud de alta no es válida."
             return false
         }
-        return await mutate(
-            input: input,
-            operation: { try await self.repository.createSupplier(input) },
-            success: "Proveedor creado y auditado."
-        )
+        if let message = validate(input) { errorMessage = message; return false }
+        guard !isSaving else { return false }
+        let token = confirmingName && reviewedInput == input ? nameReview?.reviewToken : nil
+        if confirmingName && token == nil {
+            discardRegistrationReview()
+            errorMessage = "Los datos cambiaron. Revisa de nuevo antes de crear el proveedor."
+            return false
+        }
+        isSaving = true
+        errorMessage = nil
+        successMessage = nil
+        defer { isSaving = false }
+        do {
+            let context = try repository.supplierReadContext()
+            if hasFormContext && formContext != context { throw APICommandError.contextChanged }
+            if !hasFormContext { formContext = context; hasFormContext = true }
+            do {
+                let saved = try await repository.createSupplier(input, reviewToken: token)
+                guard try repository.supplierReadContext() == context else { throw APICommandError.contextChanged }
+                discardRegistrationReview()
+                // Keep an active filtered or paginated result in the order returned by the server.
+                if activeQuery != nil { await refresh() } else { upsert(saved.supplier) }
+                guard try repository.supplierReadContext() == context else { throw APICommandError.contextChanged }
+                successMessage = saved.idempotencyReplayed == true
+                    ? "La operación ya había sido aplicada. Se recuperó el mismo proveedor."
+                    : "Proveedor creado y auditado."
+                return true
+            } catch AdminSupplierRegistrationError.nameReview {
+                discardRegistrationReview()
+                let review = try await repository.reviewSupplier(input)
+                guard try repository.supplierReadContext() == context else { throw APICommandError.contextChanged }
+                try review.validate()
+                switch review.decision {
+                case .reviewName: reviewedInput = input; nameReview = review
+                case .identityConflict: errorMessage = AdminSupplierRegistrationError.identityConflict.errorDescription
+                case .clear: errorMessage = "Las coincidencias cambiaron. Puedes volver a intentar el alta."
+                }
+                return false
+            }
+        } catch {
+            if invalidatesDirectory(error) { clearDirectory() }
+            // A network failure may follow a committed create. Keep the same operation key for the retry.
+            if error is AdminSupplierRegistrationError || error is APICommandError { discardRegistrationReview() }
+            errorMessage = error.userFriendlyMessage
+            return false
+        }
     }
 
     @discardableResult

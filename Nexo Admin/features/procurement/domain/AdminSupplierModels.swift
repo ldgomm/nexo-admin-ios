@@ -232,7 +232,7 @@ enum AdminSupplierAccess {
     }
 
     static func canCreate(_ permissions: Set<String>) -> Bool {
-        PermissionSet(permissions).can(PermissionCatalog.suppliersCreate)
+        canView(permissions) && (PermissionSet(permissions).can(PermissionCatalog.suppliersCreate) || permissions.contains("business.full_access"))
     }
 
     static func canUpdate(_ permissions: Set<String>) -> Bool {
@@ -255,7 +255,56 @@ extension AdminSupplierContextProviding {
 protocol AdminSupplierRepository: AdminSupplierContextProviding {
     func listSuppliers(query: AdminSupplierListQuery) async throws -> AdminSupplierPage
     func getSupplier(id: String) async throws -> AdminSupplier
+    func reviewSupplier(_ input: AdminSupplierWriteInput) async throws -> AdminSupplierRegistrationReview
+    func createSupplier(_ input: AdminSupplierWriteInput, reviewToken: String?) async throws -> AdminSupplierMutationResult
     func createSupplier(_ input: AdminSupplierWriteInput) async throws -> AdminSupplierMutationResult
     func updateSupplier(id: String, input: AdminSupplierWriteInput) async throws -> AdminSupplierMutationResult
     func changeSupplierStatus(id: String, input: AdminSupplierStatusInput) async throws -> AdminSupplierMutationResult
+}
+
+struct AdminSupplierRegistrationReview: Decodable, Equatable, Sendable {
+    enum Decision: String, Decodable, Sendable { case clear = "CLEAR", reviewName = "REVIEW_NAME", identityConflict = "IDENTITY_CONFLICT" }
+    struct Match: Decodable, Equatable, Identifiable, Sendable { let id: String; let name: String }
+    let decision: Decision
+    let matchCount: Int
+    let matches: [Match]
+    let reviewToken: String?
+
+    func validate() throws {
+        switch decision {
+        case .clear, .identityConflict:
+            guard matchCount == 0, matches.isEmpty, reviewToken == nil else { throw AdminSupplierRegistrationError.invalidResponse }
+        case .reviewName:
+            guard matchCount > 0, matches.count == min(matchCount, 5), Set(matches.map(\.id)).count == matches.count,
+                  matches.allSatisfy({ !$0.name.isEmpty && $0.id.hasPrefix("sup_") }),
+                  let token = reviewToken, token.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else {
+                throw AdminSupplierRegistrationError.invalidResponse
+            }
+        }
+    }
+}
+
+enum AdminSupplierRegistrationError: Error, LocalizedError {
+    case nameReview, identityConflict, manualReview, keyReused, invalidDraft, invalidResponse
+    var errorDescription: String? {
+        switch self {
+        case .nameReview: return "Hay proveedores con el mismo nombre. Revisa las coincidencias antes de crear otro."
+        case .identityConflict: return "La identificación ya está registrada en esta organización. Revisa el registro antes de continuar."
+        case .manualReview: return "El alta requiere revisión. Consulta con quien administra los proveedores."
+        case .keyReused: return "Ya se registró otra solicitud con esta clave. Vuelve al directorio y comprueba el alta."
+        case .invalidDraft: return "Revisa los datos del proveedor, la identificación y las condiciones de pago."
+        case .invalidResponse: return "No se pudo verificar la respuesta del registro de proveedores."
+        }
+    }
+}
+
+extension AdminSupplierRepository {
+    func reviewSupplier(_ input: AdminSupplierWriteInput) async throws -> AdminSupplierRegistrationReview {
+        throw AdminSupplierRegistrationError.invalidResponse
+    }
+
+    func createSupplier(_ input: AdminSupplierWriteInput, reviewToken: String?) async throws -> AdminSupplierMutationResult {
+        guard reviewToken == nil else { throw AdminSupplierRegistrationError.invalidResponse }
+        return try await createSupplier(input)
+    }
 }

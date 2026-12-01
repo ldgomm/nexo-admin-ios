@@ -179,6 +179,16 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
                !(200..<300).contains(httpResponse.statusCode), httpResponse.statusCode != 401 {
                 throw APICommandError.rejected(httpResponse.statusCode)
             }
+            if isSupplierDirectory(endpoint.path), endpoint.method == .post, [400, 409].contains(httpResponse.statusCode) {
+                switch decodeAPIError(data).error {
+                case "SUPPLIER_NAME_REVIEW_REQUIRED": throw AdminSupplierRegistrationError.nameReview
+                case "SUPPLIER_IDENTITY_REVIEW": throw AdminSupplierRegistrationError.identityConflict
+                case "SUPPLIER_REGISTRATION_REVIEW_REQUIRED": throw AdminSupplierRegistrationError.manualReview
+                case "SUPPLIER_KEY_REUSED": throw AdminSupplierRegistrationError.keyReused
+                case "SUPPLIER_DRAFT_INVALID": throw AdminSupplierRegistrationError.invalidDraft
+                default: break
+                }
+            }
             try validate(httpResponse: httpResponse, data: data, requiresAuth: endpoint.requiresAuth)
             
             if Response.self == EmptyResponse.self {
@@ -209,6 +219,8 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
                 
                 throw AppError.decoding(error.localizedDescription)
             }
+        } catch let supplierError as AdminSupplierRegistrationError {
+            throw supplierError
         } catch let commandError as APICommandError {
             throw commandError
         } catch let appError as AppError {
@@ -239,6 +251,19 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             requestTokens = nil
         }
         let selectedOrganization = organizationSelectionStore.selectedOrganizationId
+        if let context = endpoint.supplierRegistrationContext {
+            let base = AdminProcurementRoutes.suppliers
+            let preview = endpoint.path == base + "/preview"
+            let review = endpoint.headers["X-Supplier-Review"]
+            let validHeaders = endpoint.headers.isEmpty || (endpoint.headers.count == 1 && review?.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil)
+            guard endpoint.method == .post, body != nil, endpoint.requiresAuth, endpoint.requiresOrganization,
+                  endpoint.queryItems.isEmpty, endpoint.branchId == nil, endpoint.catalogRevision == nil,
+                  endpoint.readContext == nil, endpoint.bodylessCommandContext == nil, endpoint.inventoryAdjustmentContext == nil,
+                  preview || endpoint.path == base, validHeaders,
+                  preview ? (endpoint.idempotencyKey == nil && review == nil) : (endpoint.idempotencyKey.flatMap(UUID.init(uuidString:)) != nil)
+            else { throw APICommandError.invalidRequest }
+            try context.validate(tokens: requestTokens, organizationId: selectedOrganization)
+        }
         if let context = endpoint.inventoryAdjustmentContext {
             let parts = endpoint.path.split(separator: "/")
             guard endpoint.method == .post, body != nil, endpoint.requiresAuth, endpoint.requiresOrganization,
@@ -295,7 +320,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
         } else {
             request.cachePolicy = .reloadIgnoringLocalCacheData
         }
-        if endpoint.inventoryAdjustmentContext != nil { request.cachePolicy = .reloadIgnoringLocalCacheData }
+        if endpoint.inventoryAdjustmentContext != nil || endpoint.supplierRegistrationContext != nil { request.cachePolicy = .reloadIgnoringLocalCacheData }
         request.setValue("NexoAdminIOS", forHTTPHeaderField: APIRequestHeaders.clientApp)
         request.setValue(deviceInfoProvider.deviceId, forHTTPHeaderField: APIRequestHeaders.deviceId)
         request.setValue(deviceInfoProvider.appType, forHTTPHeaderField: APIRequestHeaders.appType)

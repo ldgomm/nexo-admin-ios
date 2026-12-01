@@ -107,6 +107,8 @@ protocol AdminProcurementAPI: AdminSupplierContextProviding {
     ) async throws -> AdminProcurementAccountingCompletenessMatrixDTO
     func listSuppliers(_ request: AdminSupplierListRequestDTO) async throws -> AdminSupplierListResponseDTO
     func getSupplier(id: String) async throws -> AdminSupplierEnvelopeDTO
+    func reviewSupplier(_ input: AdminSupplierWriteRequestDTO) async throws -> AdminSupplierRegistrationReview
+    func createSupplier(_ input: AdminSupplierWriteRequestDTO, idempotencyKey: String, reviewToken: String?) async throws -> AdminSupplierEnvelopeDTO
     func createSupplier(
         _ request: AdminSupplierWriteRequestDTO,
         idempotencyKey: String
@@ -256,15 +258,16 @@ struct RemoteAdminProcurementAPI: AdminProcurementAPI {
         try await directory.detail(id: id)
     }
 
-    func createSupplier(
-        _ request: AdminSupplierWriteRequestDTO,
-        idempotencyKey: String
-    ) async throws -> AdminSupplierEnvelopeDTO {
-        try await apiClient.send(
-            endpoint(path: AdminProcurementRoutes.suppliers, method: .post)
-                .withIdempotencyKey(idempotencyKey),
-            body: request
-        )
+    func reviewSupplier(_ input: AdminSupplierWriteRequestDTO) async throws -> AdminSupplierRegistrationReview {
+        try await directory.review(input)
+    }
+
+    func createSupplier(_ request: AdminSupplierWriteRequestDTO, idempotencyKey: String) async throws -> AdminSupplierEnvelopeDTO {
+        try await directory.create(request, key: idempotencyKey, review: nil)
+    }
+
+    func createSupplier(_ input: AdminSupplierWriteRequestDTO, idempotencyKey: String, reviewToken: String?) async throws -> AdminSupplierEnvelopeDTO {
+        try await directory.create(input, key: idempotencyKey, review: reviewToken)
     }
 
     func updateSupplier(
@@ -556,5 +559,15 @@ struct RemoteAdminProcurementAPI: AdminProcurementAPI {
             return
         }
         items.append(URLQueryItem(name: name, value: value))
+    }
+}
+
+extension AdminProcurementAPI {
+    func reviewSupplier(_ input: AdminSupplierWriteRequestDTO) async throws -> AdminSupplierRegistrationReview {
+        throw AdminSupplierRegistrationError.invalidResponse
+    }
+    func createSupplier(_ input: AdminSupplierWriteRequestDTO, idempotencyKey: String, reviewToken: String?) async throws -> AdminSupplierEnvelopeDTO {
+        guard reviewToken == nil else { throw AdminSupplierRegistrationError.invalidResponse }
+        return try await createSupplier(input, idempotencyKey: idempotencyKey)
     }
 }

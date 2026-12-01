@@ -1,0 +1,124 @@
+import Foundation
+import XCTest
+@testable import Nexo_Admin
+
+private final class RegistrationRepository: AdminSupplierRepository, @unchecked Sendable {
+    var origin = APICommandContext(organizationId: "org", userId: "actor", sessionId: "session")
+    var review = AdminSupplierRegistrationReview(decision: .reviewName, matchCount: 1, matches: [.init(id: "sup_01",name: "Mercado")], reviewToken: String(repeating: "a",count: 64))
+    var keys: [String] = []
+    var tickets: [String?] = []
+    var checks = 0
+    var create: (String?) throws -> AdminSupplierMutationResult = { _ in throw AdminSupplierRegistrationError.nameReview }
+    func supplierReadContext() throws -> APICommandContext? { origin }
+    func listSuppliers(query: AdminSupplierListQuery) async throws -> AdminSupplierPage { .init(suppliers: [], nextCursor: nil, hasMore: false) }
+    func getSupplier(id: String) async throws -> AdminSupplier { .fixture(id: id) }
+    func reviewSupplier(_ input: AdminSupplierWriteInput) async throws -> AdminSupplierRegistrationReview { checks += 1; return review }
+    func createSupplier(_ input: AdminSupplierWriteInput, reviewToken: String?) async throws -> AdminSupplierMutationResult {
+        keys.append(input.idempotencyKey); tickets.append(reviewToken); return try create(reviewToken)
+    }
+    func createSupplier(_ input: AdminSupplierWriteInput) async throws -> AdminSupplierMutationResult { try await createSupplier(input, reviewToken: nil) }
+    func updateSupplier(id: String, input: AdminSupplierWriteInput) async throws -> AdminSupplierMutationResult { throw AppError.forbidden }
+    func changeSupplierStatus(id: String, input: AdminSupplierStatusInput) async throws -> AdminSupplierMutationResult { throw AppError.forbidden }
+}
+
+private final class RegistrationURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let sync = NSLock()
+    private static var handlers: [String:(URLRequest) throws -> (Int,Data)] = [:]
+    static func install(_ host: String, _ handler: ((URLRequest) throws -> (Int,Data))?) {
+        sync.lock(); defer { sync.unlock() };handlers[host]=handler
+    }
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        Self.sync.lock(); let responder=Self.handlers[request.url?.host ?? ""]; Self.sync.unlock()
+        do {
+            guard let responder, let url=request.url else { throw URLError(.badURL) }
+            let (status,data)=try responder(request)
+            let response=HTTPURLResponse(url: url,statusCode: status,httpVersion: "HTTP/1.1",headerFields: ["Content-Type":"application/json","Cache-Control":"no-store"])!
+            client?.urlProtocol(self,didReceive:response,cacheStoragePolicy:.notAllowed);client?.urlProtocol(self,didLoad:data);client?.urlProtocolDidFinishLoading(self)
+        } catch { client?.urlProtocol(self,didFailWithError:error) }
+    }
+    override func stopLoading() {}
+}
+
+@MainActor
+final class AdminSupplierRegistrationTests: XCTestCase {
+    private func draft(_ key: String=UUID().uuidString) -> AdminSupplierWriteInput {
+        .init(legalName:"Mercado",tradeName:"",identificationType:nil,identificationNumber:"",email:"",phone:"",address:"",categories:[],
+              contacts:[],paymentTermsMode:.immediate,netDays:nil,paymentTermsLabel:"",paymentTermsNotes:"",notes:"",expectedVersion:nil,idempotencyKey:key)
+    }
+
+    func testSupplierCreateRequiresSeparateHumanConsentForEqualNames() async {
+        let repo=RegistrationRepository()
+        let vm=AdminSupplierViewModel(repository:repo,permissions:["suppliers.view","suppliers.create"])
+        let input=draft()
+        vm.beginRegistration()
+        let first=await vm.create(input)
+        XCTAssertFalse(first);XCTAssertEqual(repo.tickets.count,1);XCTAssertNil(repo.tickets[0]);XCTAssertEqual(vm.nameReview?.matchCount,1)
+        repo.create = { token in
+            XCTAssertEqual(token,String(repeating:"a",count:64))
+            return .init(supplier:.fixture(id:"sup_created"),requestId:UUID().uuidString,idempotencyReplayed:false)
+        }
+        let second=await vm.create(input,confirmingName:true)
+        XCTAssertTrue(second);XCTAssertNil(vm.nameReview);XCTAssertEqual(repo.keys,[input.idempotencyKey,input.idempotencyKey])
+    }
+
+    func testSupplierCreateRejectsApprovalForEditedDraftOrNewOrganization() async {
+        let repo=RegistrationRepository();let vm=AdminSupplierViewModel(repository:repo,permissions:["business.full_access"])
+        var input=draft();vm.beginRegistration()
+        _ = await vm.create(input)
+        input.legalName="Otro nombre"
+        let edited=await vm.create(input,confirmingName:true)
+        XCTAssertFalse(edited);XCTAssertEqual(repo.keys.count,1);XCTAssertNil(vm.nameReview)
+        repo.origin = .init(organizationId:"otra",userId:"actor",sessionId:"otra")
+        let changed=await vm.create(input)
+        XCTAssertFalse(changed);XCTAssertEqual(repo.keys.count,1)
+    }
+
+    func testSupplierCreateRetriesLostResponseWithOriginalKeyBeforeMatching() async {
+        let repo=RegistrationRepository();let vm=AdminSupplierViewModel(repository:repo,permissions:["business.full_access"]);let input=draft()
+        repo.create = { _ in throw AppError.transport("Se perdió la respuesta") }
+        let lost=await vm.create(input);XCTAssertFalse(lost)
+        repo.create = { _ in .init(supplier:.fixture(id:"sup_receipt"),requestId:UUID().uuidString,idempotencyReplayed:true) }
+        let recovered=await vm.create(input)
+        XCTAssertTrue(recovered);XCTAssertEqual(repo.keys,[input.idempotencyKey,input.idempotencyKey]);XCTAssertEqual(repo.checks,0)
+        XCTAssertEqual(vm.suppliers.map(\.id),["sup_receipt"])
+    }
+
+    func testSupplierIdentityConflictHasNoOverrideAndDoesNotPublishRows() async {
+        let repo=RegistrationRepository();let vm=AdminSupplierViewModel(repository:repo,permissions:["business.full_access"])
+        repo.create = { _ in throw AdminSupplierRegistrationError.identityConflict }
+        let created=await vm.create(draft())
+        XCTAssertFalse(created);XCTAssertNil(vm.nameReview);XCTAssertTrue(vm.suppliers.isEmpty);XCTAssertEqual(repo.checks,0)
+        XCTAssertEqual(vm.errorMessage,AdminSupplierRegistrationError.identityConflict.errorDescription)
+    }
+
+    func testSupplierRegistrationUsesAuthenticatedPOSTAndMapsConflictCode() async throws {
+        let host=UUID().uuidString.lowercased()+".invalid"
+        let cfg=URLSessionConfiguration.ephemeral;cfg.protocolClasses=[RegistrationURLProtocol.self]
+        let session=URLSession(configuration:cfg)
+        defer { RegistrationURLProtocol.install(host,nil); session.invalidateAndCancel() }
+        let token=SessionTokens(accessToken:"fixture",accessTokenExpiresAt:"2099-01-01T00:00:00Z",refreshToken:"fixture-r",refreshTokenExpiresAt:"2099-01-01T00:00:00Z",
+                                sessionId:"s",userId:"u",mustChangePassword:false)
+        let env=AppEnvironment(baseURL:URL(string:"https://"+host)!,appName:"Nexo Admin",apiVersion:"v1",buildConfiguration:.debug)
+        let net=DefaultAPIClient(environment:env,session:session,tokenStore:InMemoryAuthTokenStore(tokens:token),
+                                 organizationSelectionStore:InMemoryOrganizationSelectionStore(selectedOrganizationId:"org"),tokenRefreshCoordinator:TokenRefreshCoordinator())
+        let api=RemoteAdminProcurementAPI(apiClient:net);let input=draft()
+        RegistrationURLProtocol.install(host) { req in
+            XCTAssertEqual(req.httpMethod,"POST");XCTAssertNil(req.url?.query)
+            XCTAssertEqual(req.value(forHTTPHeaderField:"X-Organization-Id"),"org")
+            XCTAssertEqual(req.value(forHTTPHeaderField:"Authorization"),"Bearer fixture")
+            if req.url?.path.hasSuffix("/preview")==true {
+                XCTAssertNil(req.value(forHTTPHeaderField:"Idempotency-Key"))
+                return (200,Data(#"{"decision":"CLEAR","matchCount":0,"matches":[],"reviewToken":null}"#.utf8))
+            }
+            XCTAssertEqual(req.url?.path,"/api/v1/admin/procurement/suppliers")
+            XCTAssertEqual(req.value(forHTTPHeaderField:"Idempotency-Key"),input.idempotencyKey)
+            XCTAssertEqual(req.value(forHTTPHeaderField:"X-Supplier-Review"),String(repeating:"b",count:64))
+            return (409,Data(#"{"error":"SUPPLIER_NAME_REVIEW_REQUIRED"}"#.utf8))
+        }
+        let pre=try await api.reviewSupplier(input.toDTO());XCTAssertEqual(pre.decision,.clear)
+        do { _ = try await api.createSupplier(input.toDTO(),idempotencyKey:input.idempotencyKey,reviewToken:String(repeating:"b",count:64));XCTFail("Faltó revisión") }
+        catch AdminSupplierRegistrationError.nameReview {}
+    }
+}
