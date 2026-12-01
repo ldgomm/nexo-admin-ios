@@ -56,6 +56,38 @@ struct AdminSupplierDirectoryClient: Sendable {
         return result
     }
 
+    func previewStatus(id: String, input: AdminSupplierStatusRequestDTO) async throws -> AdminSupplierStatusReview {
+        let review: AdminSupplierStatusReview = try await statusRequest(id: id, input: input, key: nil)
+        guard review.supplierId == id, review.expectedVersion == input.expectedVersion, review.status == input.status,
+              AdminSupplierStatus(rawValue: review.previousStatus) != nil, review.previousStatus != input.status
+        else { throw AdminSupplierStatusError.invalidResponse }
+        return review
+    }
+
+    func changeStatus(id: String, input: AdminSupplierStatusRequestDTO, key: String) async throws -> AdminSupplierEnvelopeDTO {
+        let result: AdminSupplierEnvelopeDTO = try await statusRequest(id: id, input: input, key: key)
+        guard result.data.id == id, input.expectedVersion >= 1, input.expectedVersion < Int64.max,
+              let version = result.meta.appliedVersion, version == input.expectedVersion + 1,
+              result.meta.appliedStatus == input.status, result.data.version >= version,
+              result.meta.requestId.flatMap(UUID.init(uuidString:)) != nil, let replay = result.meta.idempotencyReplayed,
+              result.data.version == version ? result.data.status == input.status : replay
+        else { throw AdminSupplierStatusError.invalidResponse }
+        return result
+    }
+
+    private func statusRequest<Response: Decodable & Sendable>(id: String, input: AdminSupplierStatusRequestDTO, key: String?) async throws -> Response {
+        try Task.checkCancellation()
+        guard id.range(of: #"^sup_[A-Za-z0-9][A-Za-z0-9._-]{0,123}$"#, options: .regularExpression) != nil,
+              let current = try context(), input.origin == nil || current == input.origin else { throw APICommandError.contextChanged }
+        var endpoint = APIEndpoint(path: AdminProcurementRoutes.supplierStatus(id) + (key == nil ? "/preview" : ""),
+                                   method: .post, requiresOrganization: true, idempotencyKey: key)
+        endpoint.supplierStatusContext = current
+        let result: Response = try await apiClient.send(endpoint, body: input)
+        try Task.checkCancellation()
+        guard try context() == current else { throw APICommandError.contextChanged }
+        return result
+    }
+
     private func read<Response: Decodable & Sendable>(path: String, items: [URLQueryItem]) async throws -> Response {
         try Task.checkCancellation()
         var endpoint = APIEndpoint(path: path, method: .get, queryItems: items, requiresOrganization: true)

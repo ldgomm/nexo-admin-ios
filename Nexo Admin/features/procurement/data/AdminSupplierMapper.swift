@@ -142,7 +142,8 @@ extension AdminSupplierStatusInput {
         AdminSupplierStatusRequestDTO(
             status: status.rawValue,
             reason: reason.trimmingCharacters(in: .whitespacesAndNewlines),
-            expectedVersion: expectedVersion
+            expectedVersion: expectedVersion,
+            origin: origin
         )
     }
 }

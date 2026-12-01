@@ -220,6 +220,7 @@ struct AdminSupplierStatusInput: Equatable, Sendable {
     let reason: String
     let expectedVersion: Int64
     let idempotencyKey: String
+    var origin: APICommandContext? = nil
 }
 
 enum AdminSupplierAccess {
@@ -240,7 +241,7 @@ enum AdminSupplierAccess {
     }
 
     static func canManageStatus(_ permissions: Set<String>) -> Bool {
-        PermissionSet(permissions).can(PermissionCatalog.suppliersStatusManage)
+        canView(permissions) && (PermissionSet(permissions).can(PermissionCatalog.suppliersStatusManage) || permissions.contains("business.full_access"))
     }
 }
 
@@ -253,6 +254,7 @@ extension AdminSupplierContextProviding {
 }
 
 protocol AdminSupplierRepository: AdminSupplierContextProviding {
+    func previewStatus(id: String, input: AdminSupplierStatusInput) async throws -> AdminSupplierStatusReview
     func listSuppliers(query: AdminSupplierListQuery) async throws -> AdminSupplierPage
     func getSupplier(id: String) async throws -> AdminSupplier
     func reviewSupplier(_ input: AdminSupplierWriteInput) async throws -> AdminSupplierRegistrationReview
@@ -299,6 +301,10 @@ enum AdminSupplierRegistrationError: Error, LocalizedError {
 }
 
 extension AdminSupplierRepository {
+    func previewStatus(id: String, input: AdminSupplierStatusInput) async throws -> AdminSupplierStatusReview {
+        throw AdminSupplierStatusError.invalidResponse
+    }
+
     func reviewSupplier(_ input: AdminSupplierWriteInput) async throws -> AdminSupplierRegistrationReview {
         throw AdminSupplierRegistrationError.invalidResponse
     }
@@ -306,5 +312,24 @@ extension AdminSupplierRepository {
     func createSupplier(_ input: AdminSupplierWriteInput, reviewToken: String?) async throws -> AdminSupplierMutationResult {
         guard reviewToken == nil else { throw AdminSupplierRegistrationError.invalidResponse }
         return try await createSupplier(input)
+    }
+}
+
+struct AdminSupplierStatusReview: Decodable, Equatable, Sendable {
+    let supplierId: String
+    let previousStatus: String
+    let status: String
+    let expectedVersion: Int64
+}
+
+enum AdminSupplierStatusError: Error, Equatable, LocalizedError {
+    case outdated, unchanged, keyReused, invalidInput, invalidResponse
+    var errorDescription: String? {
+        switch self {
+        case .outdated, .unchanged: return "La ficha cambió. Cierra este formulario y revisa la versión actualizada."
+        case .keyReused: return "Esta solicitud ya se utilizó para otro cambio. Vuelve a abrir la ficha."
+        case .invalidInput: return "Revisa el estado y escribe un motivo de hasta 1000 caracteres."
+        case .invalidResponse: return "No se pudo verificar el cambio de estado del proveedor."
+        }
     }
 }

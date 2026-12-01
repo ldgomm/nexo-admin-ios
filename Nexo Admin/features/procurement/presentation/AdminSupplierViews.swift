@@ -174,7 +174,7 @@ struct AdminSupplierDetailView: View {
     let supplierId: String
 
     @State private var showingEdit = false
-    @State private var showingStatus = false
+    @State private var statusSupplier: AdminSupplier?
 
     var body: some View {
         Group {
@@ -199,13 +199,9 @@ struct AdminSupplierDetailView: View {
                 }
             }
         }
-        .sheet(isPresented: $showingStatus) {
-            if let supplier = viewModel.detail, supplier.id == supplierId {
-                NavigationStack {
-                    AdminSupplierStatusView(viewModel: viewModel, supplier: supplier)
-                }
+        .sheet(item: $statusSupplier) { supplier in
+            NavigationStack { AdminSupplierStatusView(viewModel: viewModel, supplier: supplier) }
                 .presentationDetents([.medium, .large])
-            }
         }
     }
 
@@ -292,7 +288,7 @@ struct AdminSupplierDetailView: View {
                         Button("Editar proveedor") { showingEdit = true }
                     }
                     if viewModel.canManageStatus {
-                        Button("Cambiar estado") { showingStatus = true }
+                        Button("Cambiar estado") { viewModel.beginStatusChange(); statusSupplier = supplier }
                     }
                 }
             }
@@ -552,6 +548,7 @@ struct AdminSupplierStatusView: View {
 
     @State private var status: AdminSupplierStatus
     @State private var reason = ""
+    @State private var review: AdminSupplierStatusReview?
     @State private var idempotencyKey = UUID().uuidString.lowercased()
 
     init(viewModel: AdminSupplierViewModel, supplier: AdminSupplier) {
@@ -577,6 +574,16 @@ struct AdminSupplierStatusView: View {
                 TextField("Motivo obligatorio", text: $reason, axis: .vertical)
                     .lineLimit(2...4)
             }
+            .disabled(viewModel.isSaving || review != nil)
+            if let review, let from = AdminSupplierStatus(rawValue: review.previousStatus), let to = AdminSupplierStatus(rawValue: review.status) {
+                Section("Revisión") {
+                    LabeledContent("De", value: from.title)
+                    LabeledContent("A", value: to.title)
+                    Text(to == .active ? "Se podrán crear nuevas órdenes de compra para este proveedor." : "Las nuevas órdenes de compra para este proveedor quedarán bloqueadas. Las órdenes anteriores conservan su historial.")
+                    Button("Modificar cambio") { self.review = nil; idempotencyKey = UUID().uuidString.lowercased() }
+                        .disabled(viewModel.isSaving)
+                }
+            }
 
             if let error = viewModel.errorMessage {
                 Section {
@@ -590,38 +597,34 @@ struct AdminSupplierStatusView: View {
 
             Section {
                 Button {
-                    Task { await changeStatus() }
+                    Task { await reviewOrConfirm() }
                 } label: {
                     HStack {
                         Spacer()
                         if viewModel.isSaving { ProgressView().padding(.trailing, 6) }
-                        Text("Confirmar cambio").fontWeight(.semibold)
+                        Text(review == nil ? "Revisar cambio" : "Confirmar cambio").fontWeight(.semibold)
                         Spacer()
                     }
                 }
-                .disabled(viewModel.isSaving)
+                .disabled(viewModel.isSaving || reason.trimmedOrNil == nil || reason.utf16.count > 1000)
             }
         }
         .navigationTitle("Cambiar estado")
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
-                Button("Cancelar") { dismiss() }
+                Button("Cancelar") { dismiss() }.disabled(viewModel.isSaving)
             }
         }
-        .onAppear { viewModel.clearMessages() }
+        .interactiveDismissDisabled(viewModel.isSaving)
     }
 
-    private func changeStatus() async {
-        let changed = await viewModel.changeStatus(
-            id: supplier.id,
-            input: AdminSupplierStatusInput(
-                status: status,
-                reason: reason,
-                expectedVersion: supplier.version,
-                idempotencyKey: idempotencyKey
-            )
-        )
-        if changed { dismiss() }
+    private func reviewOrConfirm() async {
+        let draft = AdminSupplierStatusInput(status: status, reason: reason, expectedVersion: supplier.version, idempotencyKey: idempotencyKey)
+        if review == nil {
+            review = await viewModel.previewStatus(id: supplier.id, input: draft)
+        } else if await viewModel.changeStatus(id: supplier.id, input: draft) {
+            dismiss()
+        }
     }
 }
 

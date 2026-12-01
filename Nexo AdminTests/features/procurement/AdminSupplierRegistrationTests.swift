@@ -18,7 +18,17 @@ private final class RegistrationRepository: AdminSupplierRepository, @unchecked 
     }
     func createSupplier(_ input: AdminSupplierWriteInput) async throws -> AdminSupplierMutationResult { try await createSupplier(input, reviewToken: nil) }
     func updateSupplier(id: String, input: AdminSupplierWriteInput) async throws -> AdminSupplierMutationResult { throw AppError.forbidden }
-    func changeSupplierStatus(id: String, input: AdminSupplierStatusInput) async throws -> AdminSupplierMutationResult { throw AppError.forbidden }
+    var statusReviews = 0
+    var statusInputs: [AdminSupplierStatusInput] = []
+    var statusResult: (String, AdminSupplierStatusInput) throws -> AdminSupplierMutationResult = { _, _ in throw AppError.transport("Respuesta perdida") }
+    func previewStatus(id: String, input: AdminSupplierStatusInput) async throws -> AdminSupplierStatusReview {
+        statusReviews += 1
+        return .init(supplierId:id, previousStatus:"ACTIVE",status:input.status.rawValue,expectedVersion:input.expectedVersion)
+    }
+    func changeSupplierStatus(id: String, input: AdminSupplierStatusInput) async throws -> AdminSupplierMutationResult {
+        statusInputs.append(input)
+        return try statusResult(id,input)
+    }
 }
 
 private final class RegistrationURLProtocol: URLProtocol, @unchecked Sendable {
@@ -120,5 +130,108 @@ final class AdminSupplierRegistrationTests: XCTestCase {
         let pre=try await api.reviewSupplier(input.toDTO());XCTAssertEqual(pre.decision,.clear)
         do { _ = try await api.createSupplier(input.toDTO(),idempotencyKey:input.idempotencyKey,reviewToken:String(repeating:"b",count:64));XCTFail("Faltó revisión") }
         catch AdminSupplierRegistrationError.nameReview {}
+    }
+}
+
+@MainActor
+final class AdminSupplierStatusTests: XCTestCase {
+    private let id = "sup_001"
+    private func change(key: String = UUID().uuidString) -> AdminSupplierStatusInput {
+        AdminSupplierStatusInput(status: .blocked, reason: "  Cambio de contrato  ", expectedVersion: 1, idempotencyKey: key)
+    }
+
+    func testSupplierStatusPreviewIsReadOnlyAndPinsTheFormSession() async {
+        let repo = RegistrationRepository()
+        let vm = AdminSupplierViewModel(repository:repo, permissions:["suppliers.view","suppliers.status_manage"])
+        vm.beginStatusChange()
+        let draft = change()
+        let preview = await vm.previewStatus(id:id,input:draft)
+        XCTAssertEqual(preview?.previousStatus,"ACTIVE"); XCTAssertEqual(preview?.status,"BLOCKED")
+        XCTAssertEqual(repo.statusReviews,1); XCTAssertEqual(repo.statusInputs.count,0)
+        repo.origin = .init(organizationId:"new-org",userId:"new-user",sessionId:"new-session")
+        let accepted = await vm.changeStatus(id:id,input:draft)
+        XCTAssertFalse(accepted); XCTAssertTrue(repo.statusInputs.isEmpty); XCTAssertTrue(vm.suppliers.isEmpty)
+    }
+
+    func testSupplierStatusLostResponseRetriesOriginalKeyAndShowsCurrentState() async {
+        let repo=RegistrationRepository()
+        let vm=AdminSupplierViewModel(repository:repo,permissions:["business.full_access"])
+        vm.beginStatusChange()
+        let draft=change()
+        let first=await vm.changeStatus(id:id,input:draft)
+        XCTAssertFalse(first)
+        repo.statusResult = { id, _ in .init(supplier:.fixture(id:id,status:.active,version:3),requestId:UUID().uuidString,idempotencyReplayed:true) }
+        let second=await vm.changeStatus(id:id,input:draft)
+        XCTAssertTrue(second); XCTAssertEqual(repo.statusInputs.map(\.idempotencyKey),[draft.idempotencyKey,draft.idempotencyKey])
+        XCTAssertEqual(vm.suppliers.first?.status,.active); XCTAssertEqual(vm.suppliers.first?.version,3)
+    }
+
+    func testSupplierStatusDoesNotPublishLateReplyOrAnotherSupplier() async {
+        let repo=RegistrationRepository()
+        let vm=AdminSupplierViewModel(repository:repo,permissions:["business.full_access"])
+        vm.beginStatusChange()
+        repo.statusResult = { _, _ in .init(supplier:.fixture(id:"sup_other",status:.blocked,version:2),requestId:"req",idempotencyReplayed:false) }
+        let wrong = await vm.changeStatus(id:id,input:change()); XCTAssertFalse(wrong)
+        repo.statusResult = { [weak repo] id, _ in
+            repo?.origin = .init(organizationId:"org",userId:"actor",sessionId:"updated-session")
+            return .init(supplier:.fixture(id:id,status:.blocked,version:2),requestId:"req",idempotencyReplayed:false)
+        }
+        let late=await vm.changeStatus(id:id,input:change());XCTAssertFalse(late);XCTAssertTrue(vm.suppliers.isEmpty)
+        let reader=AdminSupplierViewModel(repository:repo,permissions:["suppliers.view"])
+        XCTAssertFalse(reader.canManageStatus)
+        let denied=await reader.previewStatus(id:id,input:change());XCTAssertNil(denied);XCTAssertEqual(repo.statusReviews,0)
+    }
+
+    func testSupplierStatusStaleVersionReloadsDetailBeforeAnotherDecision() async {
+        let repo = RegistrationRepository()
+        let vm = AdminSupplierViewModel(repository: repo, permissions: ["business.full_access"])
+        vm.beginStatusChange()
+        repo.statusResult = { _, _ in throw AdminSupplierStatusError.outdated }
+        let saved = await vm.changeStatus(id:id,input:change())
+        XCTAssertFalse(saved)
+        XCTAssertEqual(vm.detail?.id,id)
+        XCTAssertNil(vm.successMessage)
+        XCTAssertNotNil(vm.errorMessage)
+        XCTAssertEqual(repo.statusInputs.count,1)
+    }
+
+    func testSupplierStatusClientSendsExactScopedPreviewAndConfirmation() async throws {
+        let host=UUID().uuidString.lowercased()+".invalid"
+        let cfg=URLSessionConfiguration.ephemeral; cfg.protocolClasses=[RegistrationURLProtocol.self]
+        let session=URLSession(configuration:cfg)
+        defer { RegistrationURLProtocol.install(host,nil); session.invalidateAndCancel() }
+        let token=SessionTokens(accessToken:"fixture",accessTokenExpiresAt:"2099-01-01T00:00:00Z",refreshToken:"fixture-r",refreshTokenExpiresAt:"2099-01-01T00:00:00Z",sessionId:"s",userId:"u",mustChangePassword:false)
+        let env=AppEnvironment(baseURL:URL(string:"https://"+host)!,appName:"Nexo Admin",apiVersion:"v1",buildConfiguration:.debug)
+        let net=DefaultAPIClient(environment:env,session:session,tokenStore:InMemoryAuthTokenStore(tokens:token),
+                    organizationSelectionStore:InMemoryOrganizationSelectionStore(selectedOrganizationId:"org"),tokenRefreshCoordinator:TokenRefreshCoordinator())
+        let api=RemoteAdminProcurementAPI(apiClient:net)
+        let draft=change()
+        let preview = #"{"supplierId":"sup_001","previousStatus":"ACTIVE","status":"BLOCKED","expectedVersion":1}"#
+        let wire = #"{"data":{"id":"sup_001","legalName":"Proveedor","categories":[],"contacts":null,"paymentTerms":{"mode":"IMMEDIATE","netDays":0},"defaultCurrency":"USD","status":"BLOCKED","createdAt":"2026-01-01","createdBy":"actor","updatedAt":"2026-01-02","updatedBy":"actor","version":2},"meta":{"requestId":"a3a819e2-9816-4312-9848-000000000001","idempotencyReplayed":false,"appliedStatus":"BLOCKED","appliedVersion":2}}"#
+        RegistrationURLProtocol.install(host) { req in
+            XCTAssertEqual(req.httpMethod,"POST");XCTAssertNil(req.url?.query)
+            XCTAssertEqual(req.value(forHTTPHeaderField:"Authorization"),"Bearer fixture")
+            XCTAssertEqual(req.value(forHTTPHeaderField:"X-Organization-Id"),"org")
+            if let data=req.httpBody, let body=try JSONSerialization.jsonObject(with:data) as? [String:Any] {
+                XCTAssertEqual(Set(body.keys),["status","expectedVersion","reason"])
+                XCTAssertEqual(body["reason"] as? String,"Cambio de contrato")
+            }
+            if req.url?.path.hasSuffix("/status/preview") == true {
+                XCTAssertNil(req.value(forHTTPHeaderField:"Idempotency-Key"))
+                return (200,Data(preview.utf8))
+            }
+            XCTAssertEqual(req.url?.path,"/api/v1/admin/procurement/suppliers/sup_001/status")
+            XCTAssertEqual(req.value(forHTTPHeaderField:"Idempotency-Key"),draft.idempotencyKey)
+            return (200,Data(wire.utf8))
+        }
+        let reviewed=try await api.previewStatus(id:id,request:draft.toDTO());XCTAssertEqual(reviewed.supplierId,id)
+        let applied=try await api.changeSupplierStatus(id:id,request:draft.toDTO(),idempotencyKey:draft.idempotencyKey)
+        XCTAssertEqual(applied.meta.appliedVersion,2)
+        RegistrationURLProtocol.install(host) { _ in (200,Data(wire.replacingOccurrences(of:"\"appliedVersion\":2",with:"\"appliedVersion\":1").utf8)) }
+        do { _ = try await api.changeSupplierStatus(id:id,request:draft.toDTO(),idempotencyKey:draft.idempotencyKey);XCTFail("Se aceptó un recibo ajeno a la versión") }
+        catch AdminSupplierStatusError.invalidResponse {}
+        RegistrationURLProtocol.install(host) { _ in (409,Data(#"{"error":"SUPPLIER_STATUS_VERSION_CHANGED"}"#.utf8)) }
+        do { _ = try await api.previewStatus(id:id,request:draft.toDTO());XCTFail("Faltó el conflicto de versión") }
+        catch AdminSupplierStatusError.outdated {}
     }
 }

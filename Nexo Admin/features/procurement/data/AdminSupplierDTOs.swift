@@ -65,6 +65,8 @@ struct AdminSupplierListResponseDTO: Decodable, Sendable {
 struct AdminSupplierResponseMetaDTO: Decodable, Sendable {
     let requestId: String?
     let idempotencyReplayed: Bool?
+    var appliedVersion: Int64? = nil
+    var appliedStatus: String? = nil
 }
 
 struct AdminSupplierEnvelopeDTO: Decodable, Sendable {
@@ -109,4 +111,6 @@ struct AdminSupplierStatusRequestDTO: Encodable, Sendable {
     let status: String
     let reason: String
     let expectedVersion: Int64
+    var origin: APICommandContext? = nil
+    private enum CodingKeys: String, CodingKey { case status, reason, expectedVersion }
 }

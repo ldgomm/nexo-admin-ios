@@ -22,9 +22,10 @@ struct APIEndpoint: Sendable {
     var readContext: APICommandContext? = nil
     var inventoryAdjustmentContext: APICommandContext? = nil
     var supplierRegistrationContext: APICommandContext? = nil
+    var supplierStatusContext: APICommandContext? = nil
 
     var frozenContext: APICommandContext? {
-        bodylessCommandContext ?? readContext ?? inventoryAdjustmentContext ?? supplierRegistrationContext
+        bodylessCommandContext ?? readContext ?? inventoryAdjustmentContext ?? supplierRegistrationContext ?? supplierStatusContext
     }
     
     init(

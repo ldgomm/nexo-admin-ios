@@ -144,6 +144,10 @@ struct RemoteAdminProcurementRepository: AdminProcurementRepository {
         try await api.updateSupplier(id: id, request: input.toDTO()).toDomain()
     }
 
+    func previewStatus(id: String, input: AdminSupplierStatusInput) async throws -> AdminSupplierStatusReview {
+        try await api.previewStatus(id: id, request: input.toDTO())
+    }
+
     func changeSupplierStatus(
         id: String,
         input: AdminSupplierStatusInput

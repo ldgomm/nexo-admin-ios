@@ -114,6 +114,7 @@ protocol AdminProcurementAPI: AdminSupplierContextProviding {
         idempotencyKey: String
     ) async throws -> AdminSupplierEnvelopeDTO
     func updateSupplier(id: String, request: AdminSupplierWriteRequestDTO) async throws -> AdminSupplierEnvelopeDTO
+    func previewStatus(id: String, request: AdminSupplierStatusRequestDTO) async throws -> AdminSupplierStatusReview
     func changeSupplierStatus(
         id: String,
         request: AdminSupplierStatusRequestDTO,
@@ -280,16 +281,12 @@ struct RemoteAdminProcurementAPI: AdminProcurementAPI {
         )
     }
 
-    func changeSupplierStatus(
-        id: String,
-        request: AdminSupplierStatusRequestDTO,
-        idempotencyKey: String
-    ) async throws -> AdminSupplierEnvelopeDTO {
-        try await apiClient.send(
-            endpoint(path: AdminProcurementRoutes.supplierStatus(id), method: .post)
-                .withIdempotencyKey(idempotencyKey),
-            body: request
-        )
+    func previewStatus(id: String, request: AdminSupplierStatusRequestDTO) async throws -> AdminSupplierStatusReview {
+        try await directory.previewStatus(id: id, input: request)
+    }
+
+    func changeSupplierStatus(id: String, request: AdminSupplierStatusRequestDTO, idempotencyKey: String) async throws -> AdminSupplierEnvelopeDTO {
+        try await directory.changeStatus(id: id, input: request, key: idempotencyKey)
     }
 
     func listPurchaseOrders(
@@ -563,6 +560,10 @@ struct RemoteAdminProcurementAPI: AdminProcurementAPI {
 }
 
 extension AdminProcurementAPI {
+    func previewStatus(id: String, request: AdminSupplierStatusRequestDTO) async throws -> AdminSupplierStatusReview {
+        throw AdminSupplierStatusError.invalidResponse
+    }
+
     func reviewSupplier(_ input: AdminSupplierWriteRequestDTO) async throws -> AdminSupplierRegistrationReview {
         throw AdminSupplierRegistrationError.invalidResponse
     }

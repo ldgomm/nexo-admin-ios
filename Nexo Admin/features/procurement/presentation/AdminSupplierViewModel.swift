@@ -55,6 +55,7 @@ class AdminSupplierViewModel: ObservableObject {
     private var directoryContext: APICommandContext?
     private var seenCursors = Set<String>()
     private var detailGeneration = 0
+    private var detailContext: APICommandContext?
     @Published private(set) var detail: AdminSupplier?
     @Published private(set) var detailError: String?
 
@@ -190,6 +191,7 @@ class AdminSupplierViewModel: ObservableObject {
         seenCursors.removeAll()
         hasMore = false
         directoryContext = nil
+        detailContext = nil
         detailGeneration += 1
         detail = nil
         detailError = nil
@@ -209,6 +211,7 @@ class AdminSupplierViewModel: ObservableObject {
             try Task.checkCancellation()
             guard try repository.supplierReadContext() == context else { throw APICommandError.contextChanged }
             guard value.id == id else { throw AppError.decoding("La ficha recibida corresponde a otro proveedor.") }
+            detailContext = context
             detail = value
             if let index = suppliers.firstIndex(where: { $0.id == id }) { suppliers[index] = value }
         } catch {
@@ -294,43 +297,82 @@ class AdminSupplierViewModel: ObservableObject {
         )
     }
 
-    @discardableResult
-    func changeStatus(id: String, input: AdminSupplierStatusInput) async -> Bool {
-        guard canManageStatus else {
-            errorMessage = "Tu usuario no tiene permiso para cambiar el estado del proveedor."
-            return false
-        }
-        guard input.expectedVersion > 0 else {
-            errorMessage = "Falta la versión vigente del proveedor."
-            return false
-        }
-        guard input.reason.trimmedOrNil != nil else {
-            errorMessage = "Indica el motivo del cambio de estado."
-            return false
-        }
-        guard input.idempotencyKey.trimmedOrNil != nil else {
-            errorMessage = "No se pudo generar la clave segura de la operación."
-            return false
-        }
-        if let current = supplier(id: id), current.status == input.status {
-            errorMessage = "El proveedor ya está \(input.status.title.lowercased())."
-            return false
-        }
-        guard !isSaving else { return false }
+    private var statusContext: APICommandContext?
+    private var statusFormOpen = false
+    private var statusGeneration = 0
 
+    func beginStatusChange() {
+        statusGeneration += 1
+        statusFormOpen = true
+        statusContext = try? repository.supplierReadContext()
+        clearMessages()
+    }
+
+    private func scopedStatusInput(_ input: AdminSupplierStatusInput) throws -> AdminSupplierStatusInput {
+        guard canManageStatus else { throw AppError.forbidden }
+        guard input.expectedVersion > 0, input.expectedVersion < Int64.max, input.reason.trimmedOrNil != nil,
+              input.reason.utf16.count <= 1000, input.idempotencyKey.trimmedOrNil != nil else { throw AdminSupplierStatusError.invalidInput }
+        let origin = try repository.supplierReadContext()
+        guard !statusFormOpen || origin == statusContext, directoryContext == nil || origin == directoryContext,
+              detailContext == nil || detailContext == origin
+        else { throw APICommandError.contextChanged }
+        var draft = input
+        draft.origin = origin
+        return draft
+    }
+
+    private func statusError(_ error: Error, id: String, generation: Int) async {
+        guard generation == statusGeneration else { return }
+        if let error = error as? AdminSupplierStatusError, error == .outdated || error == .unchanged {
+            await loadDetail(id: id)
+        }
+        guard generation == statusGeneration else { return }
+        errorMessage = error.userFriendlyMessage
+    }
+
+    func previewStatus(id: String, input: AdminSupplierStatusInput) async -> AdminSupplierStatusReview? {
+        guard !isSaving else { return nil }
         isSaving = true
-        errorMessage = nil
-        successMessage = nil
+        clearMessages()
+        let generation = statusGeneration
         defer { isSaving = false }
         do {
-            let result = try await repository.changeSupplierStatus(id: id, input: input)
+            let draft = try scopedStatusInput(input)
+            let review = try await repository.previewStatus(id: id, input: draft)
+            guard generation == statusGeneration else { return nil }
+            guard try repository.supplierReadContext() == draft.origin else { throw APICommandError.contextChanged }
+            guard review.supplierId == id, review.status == input.status.rawValue, review.expectedVersion == input.expectedVersion,
+                  review.previousStatus != review.status, AdminSupplierStatus(rawValue: review.previousStatus) != nil
+            else { throw AdminSupplierStatusError.invalidResponse }
+            return review
+        } catch {
+            await statusError(error, id: id, generation: generation)
+            return nil
+        }
+    }
+
+    @discardableResult
+    func changeStatus(id: String, input: AdminSupplierStatusInput) async -> Bool {
+        guard !isSaving else { return false }
+        isSaving = true
+        clearMessages()
+        let generation = statusGeneration
+        defer { isSaving = false }
+        do {
+            let draft = try scopedStatusInput(input)
+            let result = try await repository.changeSupplierStatus(id: id, input: draft)
+            guard generation == statusGeneration else { return false }
+            guard try repository.supplierReadContext() == draft.origin else { throw APICommandError.contextChanged }
+            guard result.supplier.id == id, result.supplier.version > draft.expectedVersion,
+                  result.supplier.status == draft.status || result.idempotencyReplayed == true && result.supplier.version > draft.expectedVersion + 1
+            else { throw AdminSupplierStatusError.invalidResponse }
             upsert(result.supplier)
             successMessage = result.idempotencyReplayed == true
-                ? "El cambio ya había sido aplicado; se recuperó el mismo resultado."
+                ? "El cambio ya había sido aplicado. La ficha muestra el estado vigente."
                 : "Estado del proveedor actualizado y auditado."
             return true
         } catch {
-            errorMessage = error.userFriendlyMessage
+            await statusError(error, id: id, generation: generation)
             return false
         }
     }
