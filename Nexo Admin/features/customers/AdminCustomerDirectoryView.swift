@@ -14,6 +14,7 @@ extension EnvironmentValues {
 struct AdminCustomerDirectoryView: View {
     let client: AdminCustomerDirectoryClient
     let origin: APICommandContext
+    let canDecide: Bool
     @StateObject private var model = AdminCustomerDirectoryModel()
     @State private var filter = AdminCustomerFilter()
 
@@ -27,11 +28,15 @@ struct AdminCustomerDirectoryView: View {
             }
             if model.filter == filter {
                 ForEach(model.rows) { customer in
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(customer.displayName).font(.headline)
-                        Text(customer.id).font(.subheadline).textSelection(.enabled)
-                        Text(customer.customerType.replacingOccurrences(of: "_", with: " ").capitalized + " · " + customer.status.title)
-                            .font(.caption).foregroundStyle(.secondary)
+                    NavigationLink {
+                        AdminCustomerMatchView(reference:customer.id,client:client,origin:origin,canDecide:canDecide)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(customer.displayName).font(.headline)
+                            Text(customer.id).font(.subheadline).textSelection(.enabled)
+                            Text(customer.customerType.replacingOccurrences(of: "_", with: " ").capitalized + " · " + customer.status.title)
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                     }
                 }
                 if let error = model.error {
