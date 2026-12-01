@@ -2,6 +2,11 @@ import Foundation
 
 /// Reads the supplier directory under the session and organization that initiated the request.
 struct AdminSupplierDirectoryClient: Sendable {
+    private struct SupplierImportReversalEnvelope: Decodable, Sendable {
+        struct Profile: Decodable, Sendable { let id: String; let status: String; let version: Int64 }
+        let data: Profile
+        let meta: SupplierImportReversalDecision
+    }
     let apiClient: any APIClient
 
     func context() throws -> APICommandContext? {
@@ -32,6 +37,24 @@ struct AdminSupplierDirectoryClient: Sendable {
     func review(_ input: AdminSupplierWriteRequestDTO, origin: APICommandContext? = nil) async throws -> AdminSupplierRegistrationReview {
         let result: AdminSupplierRegistrationReview = try await post(input, preview: true, key: nil, review: nil, expectedOrigin: origin)
         try result.validate()
+        return result
+    }
+
+    func importReversal(_ request: SupplierImportReversalRequest, origin: APICommandContext, operation: SupplierImportReversalOperation) async throws -> SupplierImportReversalDecision {
+        let path = AdminProcurementRoutes.supplierStatus(request.supplierId)
+        let result: SupplierImportReversalDecision
+        switch operation {
+        case .preview:
+            result = try await profileRequest(id: request.supplierId, path: path, input: request, origin: origin, key: nil)
+        case .apply:
+            let envelope: SupplierImportReversalEnvelope = try await profileRequest(id: request.supplierId, path: path,
+                input: request, origin: origin, key: request.registrationId.uuidString.lowercased())
+            guard envelope.data.id == request.supplierId, envelope.data.version >= 2,
+                  envelope.data.version == 2 ? envelope.data.status == "INACTIVE" : envelope.meta.idempotencyReplayed == true
+            else { throw AdminSupplierRegistrationError.invalidResponse }
+            result = envelope.meta
+        }
+        try result.validate(request, operation: operation)
         return result
     }
 

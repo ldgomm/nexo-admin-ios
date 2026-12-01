@@ -39,6 +39,7 @@ struct SupplierImportRow: Identifiable, Sendable {
     let matches: Int
     var draft: AdminSupplierWriteInput? = nil
     var registered: SupplierImportReceipt? = nil
+    var reversalId: UUID? = nil
 }
 
 struct SupplierImportReport: Sendable {
@@ -46,7 +47,8 @@ struct SupplierImportReport: Sendable {
     let sourceSHA256: String
     let rows: [SupplierImportRow]
     var clearCount: Int { rows.filter { $0.findings.isEmpty && $0.registered == nil }.count }
-    var registeredCount: Int { rows.filter { $0.registered != nil }.count }
+    var registeredCount: Int { rows.filter { $0.registered != nil && $0.reversalId == nil }.count }
+    var reversedCount: Int { rows.filter { $0.reversalId != nil }.count }
     var reviewCount: Int { rows.filter { !$0.findings.isEmpty }.count }
 
     // Only fixed codes, numbers and the source fingerprint leave the screen.
@@ -54,7 +56,10 @@ struct SupplierImportReport: Sendable {
         var lines = ["source_sha256,source_line,result,issues,directory_name_matches"]
         for row in rows {
             let codes = row.findings.map(\.rawValue).joined(separator: "|")
-            let state = row.registered != nil ? "REGISTERED" : (codes.isEmpty ? "CLEAR" : "REVIEW")
+            let state: String
+            if row.reversalId != nil { state = "REVERSED" }
+            else if row.registered != nil { state = "REGISTERED" }
+            else { state = codes.isEmpty ? "CLEAR" : "REVIEW" }
             lines.append("\(sourceSHA256),\(row.line),\(state),\(codes),\(row.matches)")
         }
         return lines.joined(separator: "\r\n") + "\r\n"
@@ -147,6 +152,7 @@ enum AdminSupplierImportPreview {
             var count = 0
             var eligible: AdminSupplierWriteInput?
             var registered: SupplierImportReceipt?
+            var reversalId: UUID?
             if issues.isEmpty {
                 do {
                     var draft = row.draft(includeIdentity: sensitive)
@@ -158,7 +164,7 @@ enum AdminSupplierImportPreview {
                     if !sensitive && row.identity != nil { issues.append(.identityUnchecked) }
                     switch status.state {
                     case .registered:
-                        if issues.isEmpty { registered = status.receipt }
+                        if issues.isEmpty { registered = status.receipt; reversalId = status.reversalId }
                     case .sourceConflict:
                         if issues.isEmpty { issues.append(.sourceConflict) }
                     case .available:
@@ -174,7 +180,7 @@ enum AdminSupplierImportPreview {
                     issues.append(.invalidDraft)
                 }
             }
-            result.append(.init(line: row.line, name: row.legalName, findings: issues, matches: count, draft: eligible, registered: registered))
+            result.append(.init(line: row.line, name: row.legalName, findings: issues, matches: count, draft: eligible, registered: registered, reversalId: reversalId))
         }
         try checkScope()
         return SupplierImportReport(origin: origin, sourceSHA256: digest, rows: result)

@@ -30,6 +30,7 @@ struct SupplierImportStatus: Decodable, Equatable, Sendable {
     let state: State
     var supplierId: String? = nil
     var requestId: UUID? = nil
+    var reversalId: UUID? = nil
 
     var receipt: SupplierImportReceipt? {
         guard state == .registered, let supplierId, let requestId,
@@ -45,11 +46,11 @@ extension AdminSupplierRegistrationReview {
         guard let status = importStatus, status.source == expected else { throw AdminSupplierRegistrationError.invalidResponse }
         switch status.state {
         case .available:
-            guard status.supplierId == nil, status.requestId == nil else { throw AdminSupplierRegistrationError.invalidResponse }
+            guard status.reversalId == nil, status.supplierId == nil, status.requestId == nil else { throw AdminSupplierRegistrationError.invalidResponse }
         case .registered:
-            guard decision == .clear, status.receipt != nil else { throw AdminSupplierRegistrationError.invalidResponse }
+            guard decision == .clear, status.receipt != nil, status.reversalId != status.requestId else { throw AdminSupplierRegistrationError.invalidResponse }
         case .sourceConflict:
-            guard decision == .clear, status.supplierId == nil, status.requestId == nil else { throw AdminSupplierRegistrationError.invalidResponse }
+            guard decision == .clear, status.reversalId == nil, status.supplierId == nil, status.requestId == nil else { throw AdminSupplierRegistrationError.invalidResponse }
         }
         return status
     }

@@ -55,13 +55,38 @@ class AdminSupplierViewModel: ObservableObject {
         }
         // A lost reply can follow a committed row, so refresh the directory after either outcome.
         if report.clearCount > 0, canCreate, report.origin == origin {
-            if !Task.isCancelled, (try? source.supplierReadContext()) == origin {
-                await refresh()
-            } else if directoryContext == origin {
-                clearDirectory()
-            }
+            await refreshImportDirectory(origin)
         }
         return try outcome.get()
+    }
+
+    func previewSupplierImportReversal(_ report: SupplierImportReport, origin: APICommandContext) async throws -> SupplierImportReversalPlan {
+        let source = repository
+        return try await AdminSupplierImportReversal.preview(report, origin: origin, permissions: permissions,
+            current: { try source.supplierReadContext() },
+            perform: { try await source.importReversal($0, origin: $1, operation: $2) })
+    }
+
+    func reverseSupplierImport(_ plan: SupplierImportReversalPlan, origin: APICommandContext) async throws -> SupplierImportReversalPlan {
+        let source = repository
+        do {
+            let result = try await AdminSupplierImportReversal.apply(plan, origin: origin, permissions: permissions,
+                current: { try source.supplierReadContext() },
+                perform: { try await source.importReversal($0, origin: $1, operation: $2) })
+            await refreshImportDirectory(origin)
+            return result
+        } catch {
+            await refreshImportDirectory(origin)
+            throw error
+        }
+    }
+
+    private func refreshImportDirectory(_ origin: APICommandContext) async {
+        if !Task.isCancelled, (try? repository.supplierReadContext()) == origin {
+            await refresh()
+        } else if directoryContext == origin {
+            clearDirectory()
+        }
     }
 
     func beginRegistration() {

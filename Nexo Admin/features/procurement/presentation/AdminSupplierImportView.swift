@@ -21,6 +21,9 @@ struct AdminSupplierImportView: View {
     @Environment(\.scenePhase) private var phase
     @State private var picking = false
     @State private var confirmingRegistration = false
+    @State private var confirmingReversal = false
+    @State private var reversal: SupplierImportReversalPlan?
+    @State private var reversalOperation: SupplierImportReversalOperation?
     @State private var selectedReceipt: SupplierImportReceipt?
     @State private var sourceBytes: Data?
     @State private var isRegistering = false
@@ -45,7 +48,7 @@ struct AdminSupplierImportView: View {
                         picking = true
                     } catch { reset(); errorMessage = error.userFriendlyMessage }
                 }
-                .disabled(isRegistering)
+                .disabled(isRegistering || reversalOperation == .apply)
                 Button("Save CSV template") {
                     export(AdminSupplierImportCSV.template, as: "supplier-template")
                 }
@@ -55,8 +58,12 @@ struct AdminSupplierImportView: View {
 
             if operation != nil {
                 Section {
-                    ProgressView(isRegistering ? "Registering suppliers…" : "Checking supplier rows…")
-                    if !isRegistering { Button("Cancel preview") { reset() } }
+                    if let reversalOperation {
+                        ProgressView(reversalOperation == .apply ? "Reversing import…" : "Checking reversal eligibility…")
+                    } else {
+                        ProgressView(isRegistering ? "Registering suppliers…" : "Checking supplier rows…")
+                    }
+                    if !isRegistering && reversalOperation != .apply { Button("Cancel preview") { reset() } }
                 }
             }
             if let errorMessage {
@@ -71,6 +78,11 @@ struct AdminSupplierImportView: View {
                     LabeledContent("Clear at preview", value: String(report.clearCount))
                     LabeledContent("Need review", value: String(report.reviewCount))
                     LabeledContent("Already registered", value: String(report.registeredCount))
+                    if report.reversedCount > 0 { LabeledContent("Reversed", value: String(report.reversedCount)) }
+                    if viewModel.canManageStatus && report.registeredCount + report.reversedCount > 0 {
+                        Button("Review import reversal") { runReversal(report, confirmed: nil) }
+                            .disabled(operation != nil)
+                    }
                     if report.clearCount > 0 {
                         Button("Register clear suppliers (\(report.clearCount))") { confirmingRegistration = true }
                             .disabled(operation != nil)
@@ -82,10 +94,12 @@ struct AdminSupplierImportView: View {
                         } catch { reset(); errorMessage = error.userFriendlyMessage }
                     }
                 }
+                if let reversal { reversalSection(reversal, report: report) }
                 Section("Source rows") {
                     ForEach(report.rows) { row in
                         VStack(alignment: .leading, spacing: 4) {
                             Text("Line \(row.line) · \(row.name)").font(.headline)
+                            if row.reversalId != nil { Text("Import reversed") }
                             if let receipt = row.registered {
                                 Button("View registered supplier") { selectedReceipt = receipt }
                             } else if row.findings.isEmpty { Text("Clear at preview") }
@@ -129,6 +143,34 @@ struct AdminSupplierImportView: View {
         }
     }
 
+    private func reversalSection(_ reversal: SupplierImportReversalPlan, report: SupplierImportReport) -> some View {
+        Section("Reversal review") {
+            LabeledContent("Eligible", value: String(reversal.eligibleCount))
+            LabeledContent("Protected", value: String(reversal.protectedCount))
+            ForEach(reversal.rows, id: \.source.line) { row in
+                Text("Line \(row.source.line) · \(row.state.description)")
+            }
+            if reversal.eligibleCount > 0 {
+                Button("Reverse eligible rows", role: .destructive) { confirmingReversal = true }
+                    .disabled(operation != nil)
+                    .confirmationDialog("Reverse the reviewed rows?", isPresented: $confirmingReversal, titleVisibility: .visible) {
+                        Button(reversal.eligibleCount == 1 ? "Reverse 1 supplier" : "Reverse \(reversal.eligibleCount) suppliers", role: .destructive) {
+                            runReversal(report, confirmed: reversal)
+                        }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("Each eligible supplier will become inactive. Its registration and purchase history are kept. You can reopen this CSV to resume.")
+                    }
+            }
+            Button("Save reversal report") {
+                do {
+                    guard try viewModel.supplierImportOrigin() == reversal.origin else { throw APICommandError.contextChanged }
+                    export(reversal.csv, as: "supplier-reversal-" + reversal.sourceSHA256.prefix(12))
+                } catch { reset(); errorMessage = error.userFriendlyMessage }
+            }
+        }
+    }
+
     private func reset() {
         generation = UUID()
         operation?.cancel()
@@ -137,6 +179,9 @@ struct AdminSupplierImportView: View {
         sourceBytes = nil
         isRegistering = false
         confirmingRegistration = false
+        confirmingReversal = false
+        reversal = nil
+        reversalOperation = nil
         selectedReceipt = nil
         document = SupplierImportCSVDocument("")
         sourceName = ""
@@ -163,6 +208,8 @@ struct AdminSupplierImportView: View {
             return
         }
         operation?.cancel()
+        reversal = nil
+        reversalOperation = nil
         sourceBytes = nil
         let id = UUID()
         generation = id
@@ -189,6 +236,41 @@ struct AdminSupplierImportView: View {
         }
     }
 
+    private func runReversal(_ snapshot: SupplierImportReport, confirmed: SupplierImportReversalPlan?) {
+        guard operation == nil, let selected = origin, let data = sourceBytes, viewModel.canManageStatus else { return }
+        let id = generation
+        errorMessage = nil
+        reversal = nil
+        reversalOperation = confirmed == nil ? .preview : .apply
+        operation = Task {
+            defer { if generation == id { reversalOperation = nil; operation = nil } }
+            do {
+                let checked: SupplierImportReversalPlan
+                if let confirmed {
+                    checked = try await viewModel.reverseSupplierImport(confirmed, origin: selected)
+                    let refreshed = try await viewModel.previewSupplierCSV(data, origin: selected)
+                    try Task.checkCancellation()
+                    guard generation == id, try viewModel.supplierImportOrigin() == selected else { return }
+                    report = refreshed
+                } else {
+                    checked = try await viewModel.previewSupplierImportReversal(snapshot, origin: selected)
+                }
+                try Task.checkCancellation()
+                guard generation == id, try viewModel.supplierImportOrigin() == selected else { return }
+                reversal = checked
+            } catch {
+                if generation == id && !Task.isCancelled {
+                    report = nil
+                    if let stopped = error as? AdminSupplierImportReversal.InterruptedRow {
+                        errorMessage = stopped.localizedDescription
+                    } else {
+                        errorMessage = "Could not complete the reversal review. Refresh the preview to check the current receipts."
+                    }
+                }
+            }
+        }
+    }
+
     private func refreshSource() {
         guard operation == nil, let data = sourceBytes, let selected = origin else { return }
         let id = generation
@@ -209,6 +291,7 @@ struct AdminSupplierImportView: View {
         let id = generation
         errorMessage = nil
         isRegistering = true
+        reversal = nil
         report = nil
         operation = Task {
             defer { if generation == id { operation = nil; isRegistering = false } }
