@@ -68,6 +68,22 @@ class AdminPurchaseOrderViewModel: ObservableObject {
         return purchaseOrders.first(where: { $0.id == id })
     }
 
+    var deliveryReviewContext: APICommandContext? { try? repository.supplierReadContext() }
+
+    func deliveryReview(for selected: AdminPurchaseOrder) async throws -> AdminOrderDeliveryReview {
+        guard canView, canViewReceipts else { throw AppError.forbidden }
+        let origin = try repository.supplierReadContext()
+        guard contextMatches(listContext), let known = order(id: selected.id),
+              known.branchId == selected.branchId, known.supplierId == selected.supplierId else {
+            throw APICommandError.contextChanged
+        }
+        return try await AdminOrderDeliveryReview.load(id: selected.id, branch: selected.branchId, supplier: selected.supplierId,
+            checkContext: {
+                guard try self.repository.supplierReadContext() == origin else { throw APICommandError.contextChanged }
+            }, order: { try await self.repository.getPurchaseOrder(id: $0) },
+            receipts: { try await self.repository.listPurchaseReceipts(query: $0) })
+    }
+
     func makeReceiptViewModel(for purchaseOrderId: String) -> AdminPurchaseReceiptViewModel {
         AdminPurchaseReceiptViewModel(
             repository: repository,

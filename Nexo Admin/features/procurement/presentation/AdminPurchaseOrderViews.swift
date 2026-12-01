@@ -206,6 +206,12 @@ struct AdminPurchaseOrderDetailView: View {
             if viewModel.canViewReceipts {
                 Section("Recepciones vinculadas") {
                     NavigationLink {
+                        AdminOrderDeliveryReviewView(viewModel: viewModel, order: order, openedIn: viewModel.deliveryReviewContext)
+                    } label: {
+                        Label("Review delivery quantities", systemImage: "shippingbox")
+                    }
+
+                    NavigationLink {
                         AdminPurchaseReceiptListView(
                             viewModel: viewModel.makeReceiptViewModel(for: order.id)
                         )
