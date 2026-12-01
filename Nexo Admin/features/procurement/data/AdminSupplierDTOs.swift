@@ -106,6 +106,7 @@ struct AdminSupplierWriteRequestDTO: Encodable, Sendable {
     let defaultCurrency: String
     let notes: String?
     let expectedVersion: Int64?
+    var importSource: SupplierImportSource? = nil
 }
 
 struct AdminSupplierStatusRequestDTO: Encodable, Sendable {

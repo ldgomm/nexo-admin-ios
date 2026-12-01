@@ -42,6 +42,28 @@ class AdminSupplierViewModel: ObservableObject {
             review: { try await source.reviewSupplier($0, origin: $1) })
     }
 
+    func registerClearSupplierRows(_ report: SupplierImportReport, origin: APICommandContext) async throws -> SupplierImportReport {
+        let source = repository
+        let outcome: Result<SupplierImportReport, Error>
+        do {
+            let registered = try await AdminSupplierImportRegistration.apply(report, origin: origin, permissions: permissions,
+                current: { try source.supplierReadContext() }, create: { try await source.registerImportRow($0, origin: $1) },
+                review: { try await source.reviewSupplier($0, origin: $1) })
+            outcome = .success(registered)
+        } catch {
+            outcome = .failure(error)
+        }
+        // A lost reply can follow a committed row, so refresh the directory after either outcome.
+        if report.clearCount > 0, canCreate, report.origin == origin {
+            if !Task.isCancelled, (try? source.supplierReadContext()) == origin {
+                await refresh()
+            } else if directoryContext == origin {
+                clearDirectory()
+            }
+        }
+        return try outcome.get()
+    }
+
     func beginRegistration() {
         clearMessages()
         discardRegistrationReview()

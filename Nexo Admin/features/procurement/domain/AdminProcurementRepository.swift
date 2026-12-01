@@ -126,6 +126,10 @@ struct RemoteAdminProcurementRepository: AdminProcurementRepository {
         try await api.reviewSupplier(input.toDTO(), origin: origin)
     }
 
+    func registerImportRow(_ input: AdminSupplierWriteInput, origin: APICommandContext) async throws -> SupplierImportReceipt {
+        try await api.registerImportRow(input.toDTO(), origin: origin)
+    }
+
     func reviewSupplier(_ input: AdminSupplierWriteInput) async throws -> AdminSupplierRegistrationReview {
         try await api.reviewSupplier(input.toDTO())
     }

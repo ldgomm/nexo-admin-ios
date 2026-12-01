@@ -35,8 +35,15 @@ struct AdminSupplierDirectoryClient: Sendable {
         return result
     }
 
-    func create(_ input: AdminSupplierWriteRequestDTO, key: String, review: String?) async throws -> AdminSupplierEnvelopeDTO {
-        let result: AdminSupplierEnvelopeDTO = try await post(input, preview: false, key: key, review: review)
+    func registerImportRow(_ input: AdminSupplierWriteRequestDTO, origin: APICommandContext) async throws -> SupplierImportReceipt {
+        guard let source = input.importSource else { throw AdminSupplierRegistrationError.invalidDraft }
+        let envelope = try await create(input, key: source.commandKey, review: nil, origin: origin)
+        guard let id = envelope.meta.requestId.flatMap(UUID.init(uuidString:)) else { throw AdminSupplierRegistrationError.invalidResponse }
+        return .init(supplierId: envelope.data.id, requestId: id)
+    }
+
+    func create(_ input: AdminSupplierWriteRequestDTO, key: String, review: String?, origin: APICommandContext? = nil) async throws -> AdminSupplierEnvelopeDTO {
+        let result: AdminSupplierEnvelopeDTO = try await post(input, preview: false, key: key, review: review, expectedOrigin: origin)
         guard result.data.id.hasPrefix("sup_"), result.data.version >= 1,
               result.meta.requestId.flatMap(UUID.init(uuidString:)) != nil, result.meta.idempotencyReplayed != nil
         else { throw AdminSupplierRegistrationError.invalidResponse }

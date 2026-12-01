@@ -12,6 +12,7 @@ enum SupplierImportFinding: String, CaseIterable, Sendable {
     case registeredName = "REGISTERED_NAME"
     case identityUnchecked = "IDENTITY_UNCHECKED"
     case invalidDraft = "INVALID_DRAFT"
+    case sourceConflict = "SOURCE_CONFLICT"
 
     var title: String {
         switch self {
@@ -24,6 +25,7 @@ enum SupplierImportFinding: String, CaseIterable, Sendable {
         case .registeredIdentity: return "Identification already registered"
         case .registeredName: return "Name already registered"
         case .identityUnchecked: return "Identification check requires additional permission"
+        case .sourceConflict: return "This source line already has a different registration receipt"
         case .invalidDraft: return "The server rejected this row"
         }
     }
@@ -35,19 +37,25 @@ struct SupplierImportRow: Identifiable, Sendable {
     let name: String
     let findings: [SupplierImportFinding]
     let matches: Int
+    var draft: AdminSupplierWriteInput? = nil
+    var registered: SupplierImportReceipt? = nil
 }
 
 struct SupplierImportReport: Sendable {
+    let origin: APICommandContext
     let sourceSHA256: String
     let rows: [SupplierImportRow]
-    var clearCount: Int { rows.filter { $0.findings.isEmpty }.count }
+    var clearCount: Int { rows.filter { $0.findings.isEmpty && $0.registered == nil }.count }
+    var registeredCount: Int { rows.filter { $0.registered != nil }.count }
+    var reviewCount: Int { rows.filter { !$0.findings.isEmpty }.count }
 
     // Only fixed codes, numbers and the source fingerprint leave the screen.
     var csv: String {
         var lines = ["source_sha256,source_line,result,issues,directory_name_matches"]
         for row in rows {
             let codes = row.findings.map(\.rawValue).joined(separator: "|")
-            lines.append("\(sourceSHA256),\(row.line),\(codes.isEmpty ? "CLEAR" : "REVIEW"),\(codes),\(row.matches)")
+            let state = row.registered != nil ? "REGISTERED" : (codes.isEmpty ? "CLEAR" : "REVIEW")
+            lines.append("\(sourceSHA256),\(row.line),\(state),\(codes),\(row.matches)")
         }
         return lines.joined(separator: "\r\n") + "\r\n"
     }
@@ -121,6 +129,7 @@ enum AdminSupplierImportPreview {
         }
         try checkScope()
         let csv = try AdminSupplierImportCSV(data)
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         let rows = csv.rows.map { Row($0, header: csv.header) }
         let sensitive = AdminSupplierAccess.canViewSensitive(permissions)
         var nameCounts: [String: Int] = [:]
@@ -136,27 +145,38 @@ enum AdminSupplierImportPreview {
             if let key = row.identity, identityCounts[key, default: 0] > 1 { issues.append(.duplicateIdentity) }
             if row.names.contains(where: { nameCounts[$0, default: 0] > 1 }) { issues.append(.duplicateName) }
             var count = 0
+            var eligible: AdminSupplierWriteInput?
+            var registered: SupplierImportReceipt?
             if issues.isEmpty {
                 do {
-                    let decision = try await review(row.draft(includeIdentity: sensitive), origin)
+                    var draft = row.draft(includeIdentity: sensitive)
+                    let source = SupplierImportSource(sha256: digest, line: row.line)
+                    draft.importSource = source
+                    let decision = try await review(draft, origin)
                     try checkScope()
-                    try decision.validate()
-                    count = decision.matchCount
-                    switch decision.decision {
-                    case .clear: break
-                    case .reviewName: issues.append(.registeredName)
-                    case .identityConflict: issues.append(.registeredIdentity)
-                    }
+                    let status = try decision.status(for: source)
                     if !sensitive && row.identity != nil { issues.append(.identityUnchecked) }
+                    switch status.state {
+                    case .registered:
+                        if issues.isEmpty { registered = status.receipt }
+                    case .sourceConflict:
+                        if issues.isEmpty { issues.append(.sourceConflict) }
+                    case .available:
+                        count = decision.matchCount
+                        switch decision.decision {
+                        case .clear: if issues.isEmpty { eligible = draft }
+                        case .reviewName: issues.insert(.registeredName, at: 0)
+                        case .identityConflict: issues.insert(.registeredIdentity, at: 0)
+                        }
+                    }
                 } catch AdminSupplierRegistrationError.invalidDraft {
                     try checkScope()
                     issues.append(.invalidDraft)
                 }
             }
-            result.append(.init(line: row.line, name: row.legalName, findings: issues, matches: count))
+            result.append(.init(line: row.line, name: row.legalName, findings: issues, matches: count, draft: eligible, registered: registered))
         }
         try checkScope()
-        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        return SupplierImportReport(sourceSHA256: digest, rows: result)
+        return SupplierImportReport(origin: origin, sourceSHA256: digest, rows: result)
     }
 }

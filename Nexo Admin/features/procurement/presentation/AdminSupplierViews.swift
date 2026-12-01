@@ -25,7 +25,7 @@ struct AdminSupplierListView: View {
                 NavigationLink {
                     AdminSupplierImportView(viewModel: viewModel)
                 } label: {
-                    Label("Preview supplier CSV", systemImage: "doc.text.magnifyingglass")
+                    Label("Import supplier CSV", systemImage: "square.and.arrow.down")
                 }
             }
             supplierSection

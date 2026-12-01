@@ -12,13 +12,19 @@ private final class SupplierImportSpy: @unchecked Sendable {
         .init(decision: .clear, matchCount: 0, matches: [], reviewToken: nil)
     }
 
+    func acknowledged(_ input: AdminSupplierWriteInput) throws -> AdminSupplierRegistrationReview {
+        var decision = try response(input)
+        if let source = input.importSource { decision.importStatus = .init(source: source, state: .available) }
+        return decision
+    }
+
     func run(_ bytes: Data, permissions: Set<String> = ["business.full_access"]) async throws -> SupplierImportReport {
         try await AdminSupplierImportPreview.run(bytes, origin: Self.origin, permissions: permissions, current: { self.current }) { input, frozen in
             XCTAssertEqual(frozen, Self.origin)
             self.calls.append(input)
             if self.changeAfterRead { self.current = nil }
             if self.failAfterFirst && self.calls.count == 2 { throw AppError.transport("offline") }
-            return try self.response(input)
+            return try self.acknowledged(input)
         }
     }
 }
@@ -206,7 +212,7 @@ extension SupplierImportSpy: AdminSupplierRepository {
     func reviewSupplier(_ input: AdminSupplierWriteInput, origin: APICommandContext) async throws -> AdminSupplierRegistrationReview {
         XCTAssertEqual(origin,Self.origin)
         calls.append(input)
-        return try response(input)
+        return try acknowledged(input)
     }
     func getSupplier(id: String) async throws -> AdminSupplier { throw AppError.forbidden }
     func listSuppliers(query: AdminSupplierListQuery) async throws -> AdminSupplierPage { throw AppError.forbidden }

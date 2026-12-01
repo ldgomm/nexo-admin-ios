@@ -132,7 +132,8 @@ extension AdminSupplierWriteInput {
             ),
             defaultCurrency: "USD",
             notes: notes.trimmedOrNil,
-            expectedVersion: expectedVersion
+            expectedVersion: expectedVersion,
+            importSource: importSource
         )
     }
 }

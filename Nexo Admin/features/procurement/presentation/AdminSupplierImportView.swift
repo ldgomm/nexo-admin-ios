@@ -20,6 +20,10 @@ struct AdminSupplierImportView: View {
     @ObservedObject var viewModel: AdminSupplierViewModel
     @Environment(\.scenePhase) private var phase
     @State private var picking = false
+    @State private var confirmingRegistration = false
+    @State private var selectedReceipt: SupplierImportReceipt?
+    @State private var sourceBytes: Data?
+    @State private var isRegistering = false
     @State private var exporting = false
     @State private var document = SupplierImportCSVDocument("")
     @State private var exportName = "supplier-template"
@@ -41,6 +45,7 @@ struct AdminSupplierImportView: View {
                         picking = true
                     } catch { reset(); errorMessage = error.userFriendlyMessage }
                 }
+                .disabled(isRegistering)
                 Button("Save CSV template") {
                     export(AdminSupplierImportCSV.template, as: "supplier-template")
                 }
@@ -50,18 +55,26 @@ struct AdminSupplierImportView: View {
 
             if operation != nil {
                 Section {
-                    ProgressView("Checking supplier rows…")
-                    Button("Cancel preview") { reset() }
+                    ProgressView(isRegistering ? "Registering suppliers…" : "Checking supplier rows…")
+                    if !isRegistering { Button("Cancel preview") { reset() } }
                 }
             }
             if let errorMessage {
                 Section { Text(errorMessage).foregroundStyle(.red) }
             }
+            if report == nil, operation == nil, sourceBytes != nil {
+                Button("Refresh preview") { refreshSource() }
+            }
             if let report {
                 Section("Preview") {
                     LabeledContent("Source file", value: sourceName)
                     LabeledContent("Clear at preview", value: String(report.clearCount))
-                    LabeledContent("Need review", value: String(report.rows.count - report.clearCount))
+                    LabeledContent("Need review", value: String(report.reviewCount))
+                    LabeledContent("Already registered", value: String(report.registeredCount))
+                    if report.clearCount > 0 {
+                        Button("Register clear suppliers (\(report.clearCount))") { confirmingRegistration = true }
+                            .disabled(operation != nil)
+                    }
                     Button("Save row report") {
                         do {
                             guard try viewModel.supplierImportOrigin() == origin else { throw APICommandError.contextChanged }
@@ -73,7 +86,9 @@ struct AdminSupplierImportView: View {
                     ForEach(report.rows) { row in
                         VStack(alignment: .leading, spacing: 4) {
                             Text("Line \(row.line) · \(row.name)").font(.headline)
-                            if row.findings.isEmpty { Text("Clear at preview") }
+                            if let receipt = row.registered {
+                                Button("View registered supplier") { selectedReceipt = receipt }
+                            } else if row.findings.isEmpty { Text("Clear at preview") }
                             ForEach(row.findings, id: \.rawValue) { Text($0.title) }
                             if row.matches > 0 { Text("Matching directory entries: \(row.matches)") }
                         }
@@ -81,7 +96,7 @@ struct AdminSupplierImportView: View {
                 }
             }
         }
-        .navigationTitle("Preview supplier CSV")
+        .navigationTitle("Import supplier CSV")
         .fileImporter(isPresented: $picking, allowedContentTypes: [.commaSeparatedText, .plainText]) { selection in
             do { start(try selection.get()) }
             catch { showFileError(error) }
@@ -89,6 +104,24 @@ struct AdminSupplierImportView: View {
         .fileExporter(isPresented: $exporting, document: document, contentType: .commaSeparatedText,
                       defaultFilename: exportName) { outcome in
             if case .failure(let error) = outcome { showFileError(error) }
+        }
+        .sheet(item: $selectedReceipt) { receipt in
+            NavigationStack {
+                AdminSupplierDetailView(viewModel: viewModel, supplierId: receipt.supplierId)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { selectedReceipt = nil }
+                        }
+                    }
+            }
+        }
+        .confirmationDialog("Register the clear suppliers?", isPresented: $confirmingRegistration, titleVisibility: .visible) {
+            if let report {
+                Button(report.clearCount == 1 ? "Register 1 supplier" : "Register \(report.clearCount) suppliers") { apply(report) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Each clear row is registered individually. You can reopen this file to check receipts and continue after an interruption.")
         }
         .onDisappear { reset() }
         .onChange(of: phase) { _, next in
@@ -101,6 +134,10 @@ struct AdminSupplierImportView: View {
         operation?.cancel()
         operation = nil
         report = nil
+        sourceBytes = nil
+        isRegistering = false
+        confirmingRegistration = false
+        selectedReceipt = nil
         document = SupplierImportCSVDocument("")
         sourceName = ""
         errorMessage = nil
@@ -126,6 +163,7 @@ struct AdminSupplierImportView: View {
             return
         }
         operation?.cancel()
+        sourceBytes = nil
         let id = UUID()
         generation = id
         report = nil
@@ -135,14 +173,53 @@ struct AdminSupplierImportView: View {
             do {
                 guard try viewModel.supplierImportOrigin() == selected else { throw APICommandError.contextChanged }
                 let bytes = try await Self.readFile(url)
+                try Task.checkCancellation()
+                guard generation == id else { return }
+                sourceBytes = bytes
+                sourceName = url.lastPathComponent
                 let result = try await viewModel.previewSupplierCSV(bytes, origin: selected)
                 try Task.checkCancellation()
                 guard generation == id, try viewModel.supplierImportOrigin() == selected else { return }
-                sourceName = url.lastPathComponent
                 report = result
             } catch {
                 if generation == id && !Task.isCancelled {
                     errorMessage = (error as? SupplierImportFileError)?.errorDescription ?? error.userFriendlyMessage
+                }
+            }
+        }
+    }
+
+    private func refreshSource() {
+        guard operation == nil, let data = sourceBytes, let selected = origin else { return }
+        let id = generation
+        errorMessage = nil
+        operation = Task {
+            defer { if generation == id { operation = nil } }
+            do {
+                let fresh = try await viewModel.previewSupplierCSV(data, origin: selected)
+                try Task.checkCancellation()
+                guard generation == id, try viewModel.supplierImportOrigin() == selected else { return }
+                report = fresh
+            } catch { if generation == id && !Task.isCancelled { errorMessage = error.userFriendlyMessage } }
+        }
+    }
+
+    private func apply(_ preview: SupplierImportReport) {
+        guard operation == nil, let selected = origin, preview.clearCount > 0 else { return }
+        let id = generation
+        errorMessage = nil
+        isRegistering = true
+        report = nil
+        operation = Task {
+            defer { if generation == id { operation = nil; isRegistering = false } }
+            do {
+                let fresh = try await viewModel.registerClearSupplierRows(preview, origin: selected)
+                try Task.checkCancellation()
+                guard generation == id, try viewModel.supplierImportOrigin() == selected else { return }
+                report = fresh
+            } catch {
+                if generation == id && !Task.isCancelled {
+                    errorMessage = error.userFriendlyMessage + " Refresh the preview to see which rows were registered."
                 }
             }
         }

@@ -213,6 +213,7 @@ struct AdminSupplierWriteInput: Equatable, Sendable {
     var notes: String
     var expectedVersion: Int64?
     let idempotencyKey: String
+    var importSource: SupplierImportSource? = nil
 }
 
 struct AdminSupplierStatusInput: Equatable, Sendable {
@@ -262,6 +263,7 @@ protocol AdminSupplierRepository: AdminSupplierContextProviding {
     func getSupplier(id: String) async throws -> AdminSupplier
     func reviewSupplier(_ input: AdminSupplierWriteInput) async throws -> AdminSupplierRegistrationReview
     func reviewSupplier(_ input: AdminSupplierWriteInput, origin: APICommandContext) async throws -> AdminSupplierRegistrationReview
+    func registerImportRow(_ input: AdminSupplierWriteInput, origin: APICommandContext) async throws -> SupplierImportReceipt
     func createSupplier(_ input: AdminSupplierWriteInput, reviewToken: String?) async throws -> AdminSupplierMutationResult
     func createSupplier(_ input: AdminSupplierWriteInput) async throws -> AdminSupplierMutationResult
     func updateSupplier(id: String, input: AdminSupplierWriteInput) async throws -> AdminSupplierMutationResult
@@ -275,6 +277,7 @@ struct AdminSupplierRegistrationReview: Decodable, Equatable, Sendable {
     let matchCount: Int
     let matches: [Match]
     let reviewToken: String?
+    var importStatus: SupplierImportStatus? = nil
 
     func validate() throws {
         switch decision {
@@ -323,6 +326,10 @@ extension AdminSupplierRepository {
     }
 
     func reviewSupplier(_ input: AdminSupplierWriteInput, origin: APICommandContext) async throws -> AdminSupplierRegistrationReview {
+        throw AdminSupplierRegistrationError.invalidResponse
+    }
+
+    func registerImportRow(_ input: AdminSupplierWriteInput, origin: APICommandContext) async throws -> SupplierImportReceipt {
         throw AdminSupplierRegistrationError.invalidResponse
     }
 

@@ -116,6 +116,7 @@ protocol AdminProcurementAPI: AdminSupplierContextProviding {
     func getSupplier(id: String) async throws -> AdminSupplierEnvelopeDTO
     func reviewSupplier(_ input: AdminSupplierWriteRequestDTO) async throws -> AdminSupplierRegistrationReview
     func reviewSupplier(_ input: AdminSupplierWriteRequestDTO, origin: APICommandContext) async throws -> AdminSupplierRegistrationReview
+    func registerImportRow(_ input: AdminSupplierWriteRequestDTO, origin: APICommandContext) async throws -> SupplierImportReceipt
     func createSupplier(_ input: AdminSupplierWriteRequestDTO, idempotencyKey: String, reviewToken: String?) async throws -> AdminSupplierEnvelopeDTO
     func createSupplier(
         _ request: AdminSupplierWriteRequestDTO,
@@ -273,6 +274,10 @@ struct RemoteAdminProcurementAPI: AdminProcurementAPI {
 
     func reviewSupplier(_ input: AdminSupplierWriteRequestDTO, origin: APICommandContext) async throws -> AdminSupplierRegistrationReview {
         try await directory.review(input, origin: origin)
+    }
+
+    func registerImportRow(_ input: AdminSupplierWriteRequestDTO, origin: APICommandContext) async throws -> SupplierImportReceipt {
+        try await directory.registerImportRow(input, origin: origin)
     }
 
     func createSupplier(_ request: AdminSupplierWriteRequestDTO, idempotencyKey: String) async throws -> AdminSupplierEnvelopeDTO {
@@ -555,6 +560,10 @@ extension AdminProcurementAPI {
     }
 
     func reviewSupplier(_ input: AdminSupplierWriteRequestDTO, origin: APICommandContext) async throws -> AdminSupplierRegistrationReview {
+        throw AdminSupplierRegistrationError.invalidResponse
+    }
+
+    func registerImportRow(_ input: AdminSupplierWriteRequestDTO, origin: APICommandContext) async throws -> SupplierImportReceipt {
         throw AdminSupplierRegistrationError.invalidResponse
     }
     func createSupplier(_ input: AdminSupplierWriteRequestDTO, idempotencyKey: String, reviewToken: String?) async throws -> AdminSupplierEnvelopeDTO {
