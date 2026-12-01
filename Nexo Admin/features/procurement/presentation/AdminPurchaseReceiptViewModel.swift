@@ -19,7 +19,11 @@ class AdminPurchaseReceiptViewModel: ObservableObject {
     @Published var receivedTo = ""
     @Published var statusFilter: AdminPurchaseReceiptStatusFilter = .all
 
-    @Published private(set) var receipts: [AdminPurchaseReceipt] = []
+    @Published private var storedReceipts: [AdminPurchaseReceipt] = []
+    private(set) var receipts: [AdminPurchaseReceipt] {
+        get { contextMatches(readContext) ? storedReceipts : [] }
+        set { storedReceipts = newValue }
+    }
     @Published private(set) var isLoading = false
     @Published private(set) var isLoadingMore = false
     @Published private(set) var isLoadingDetail = false
@@ -38,14 +42,37 @@ class AdminPurchaseReceiptViewModel: ObservableObject {
     private var ordersByReceiptId: [String: AdminPurchaseOrder] = [:]
     private var orderErrorsByReceiptId: [String: String] = [:]
 
+    private var readContext: APICommandContext?
+
+    private func contextMatches(_ origin: APICommandContext?) -> Bool {
+        do { return try repository.supplierReadContext() == origin } catch { return false }
+    }
+
+    private func clearRelated() {
+        effectsByReceiptId.removeAll()
+        effectErrorsByReceiptId.removeAll()
+        ordersByReceiptId.removeAll()
+        orderErrorsByReceiptId.removeAll()
+    }
+
+    private func clearPage() {
+        storedReceipts = []
+        hasMore = false
+        nextCursor = nil
+        activeQuery = nil
+        clearRelated()
+    }
+
     init(
         repository: any AdminProcurementRepository,
         permissions: Set<String>,
-        purchaseOrderId: String? = nil
+        purchaseOrderId: String? = nil,
+        branchId: String? = nil
     ) {
         self.repository = repository
         self.permissions = permissions
         self.purchaseOrderId = purchaseOrderId ?? ""
+        self.branchId = branchId ?? ""
     }
 
     var canView: Bool { AdminPurchaseReceiptAccess.canView(permissions) }
@@ -70,19 +97,19 @@ class AdminPurchaseReceiptViewModel: ObservableObject {
     }
 
     func inventoryEffects(receiptId: String) -> AdminPurchaseReceiptInventoryEffects? {
-        effectsByReceiptId[receiptId]
+        contextMatches(readContext) ? effectsByReceiptId[receiptId] : nil
     }
 
     func effectError(receiptId: String) -> String? {
-        effectErrorsByReceiptId[receiptId]
+        contextMatches(readContext) ? effectErrorsByReceiptId[receiptId] : nil
     }
 
     func linkedPurchaseOrder(receiptId: String) -> AdminPurchaseOrder? {
-        ordersByReceiptId[receiptId]
+        contextMatches(readContext) ? ordersByReceiptId[receiptId] : nil
     }
 
     func linkedPurchaseOrderError(receiptId: String) -> String? {
-        orderErrorsByReceiptId[receiptId]
+        contextMatches(readContext) ? orderErrorsByReceiptId[receiptId] : nil
     }
 
     func makePurchaseOrderViewModel() -> AdminPurchaseOrderViewModel {
@@ -103,6 +130,10 @@ class AdminPurchaseReceiptViewModel: ObservableObject {
         }
         guard let request = validatedQuery(cursor: nil) else { return }
 
+        if !contextMatches(readContext) { clearPage() }
+        detailGeneration += 1
+        isLoadingDetail = false
+        isLoadingMore = false
         refreshGeneration += 1
         let generation = refreshGeneration
         isLoading = true
@@ -112,19 +143,22 @@ class AdminPurchaseReceiptViewModel: ObservableObject {
         }
 
         do {
+            let origin = try repository.supplierReadContext()
             let page = try await repository.listPurchaseReceipts(query: request)
             guard generation == refreshGeneration else { return }
+            guard contextMatches(origin) else { throw APICommandError.contextChanged }
+            clearRelated()
+            readContext = origin
             receipts = unique(page.receipts)
             nextCursor = page.nextCursor
             hasMore = page.hasMore && page.nextCursor?.trimmedOrNil != nil
             activeQuery = request
         } catch {
             guard generation == refreshGeneration else { return }
-            receipts = []
-            nextCursor = nil
-            hasMore = false
-            activeQuery = nil
-            errorMessage = error.userFriendlyMessage
+            clearPage()
+            if error as? AppError == .forbidden && request.branchId == nil {
+                errorMessage = "Enter a branch you have permission to view."
+            } else { errorMessage = error.userFriendlyMessage }
         }
     }
 
@@ -138,9 +172,11 @@ class AdminPurchaseReceiptViewModel: ObservableObject {
               let cursor = nextCursor?.trimmedOrNil,
               let activeQuery else { return }
 
+        guard contextMatches(readContext) else { clearPage(); return }
+        let generation = refreshGeneration
         isLoadingMore = true
         errorMessage = nil
-        defer { isLoadingMore = false }
+        defer { if generation == refreshGeneration { isLoadingMore = false } }
 
         do {
             let page = try await repository.listPurchaseReceipts(
@@ -155,10 +191,14 @@ class AdminPurchaseReceiptViewModel: ObservableObject {
                     cursor: cursor
                 )
             )
+            guard generation == refreshGeneration else { return }
+            guard contextMatches(readContext) else { clearPage(); return }
             receipts = unique(receipts + page.receipts)
             nextCursor = page.nextCursor
             hasMore = page.hasMore && page.nextCursor?.trimmedOrNil != nil
         } catch {
+            guard generation == refreshGeneration else { return }
+            if !contextMatches(readContext) || error as? AppError == .forbidden || error as? AppError == .unauthorized { clearPage() }
             errorMessage = error.userFriendlyMessage
         }
     }
@@ -168,28 +208,33 @@ class AdminPurchaseReceiptViewModel: ObservableObject {
             detailErrorMessage = "Tu usuario no tiene permiso para consultar esta recepción."
             return
         }
-        guard !isLoadingDetail else { return }
+        if !contextMatches(readContext) { clearPage() }
 
         detailGeneration += 1
         let generation = detailGeneration
         isLoadingDetail = true
         detailErrorMessage = nil
-        effectsByReceiptId[id] = nil
-        effectErrorsByReceiptId[id] = nil
-        ordersByReceiptId[id] = nil
-        orderErrorsByReceiptId[id] = nil
+        clearRelated()
         defer {
             if generation == detailGeneration { isLoadingDetail = false }
         }
 
         do {
+            let origin = try repository.supplierReadContext()
             let receipt = try await repository.getPurchaseReceipt(id: id)
             guard generation == detailGeneration else { return }
+            guard contextMatches(origin), receipt.id == id else { throw APICommandError.contextChanged }
+            guard (branchId.trimmedOrNil == nil || branchId.trimmedOrNil == receipt.branchId),
+                  (purchaseOrderId.trimmedOrNil == nil || purchaseOrderId.trimmedOrNil == receipt.purchaseOrderId)
+            else { throw AppError.decoding("The receipt does not match the selected branch and order.") }
+            readContext = origin
             upsert(receipt)
             await loadInventoryEffects(for: receipt, generation: generation)
             await loadLinkedOrder(for: receipt, generation: generation)
         } catch {
             guard generation == detailGeneration else { return }
+            if !contextMatches(readContext) || error as? AppError == .forbidden || error as? AppError == .unauthorized { clearPage() }
+            receipts.removeAll { $0.id == id }
             detailErrorMessage = error.userFriendlyMessage
         }
     }
@@ -222,13 +267,7 @@ class AdminPurchaseReceiptViewModel: ObservableObject {
         do {
             let effects = try await repository.getPurchaseReceiptInventoryEffects(id: receipt.id)
             guard generation == detailGeneration else { return }
-            guard effects.receiptId == receipt.id,
-                  effects.receiptNumber == receipt.receiptNumber,
-                  effects.receiptStatus == receipt.status,
-                  effects.branchId == receipt.branchId,
-                  effects.supplierId == receipt.supplierId,
-                  effects.purchaseOrderId == receipt.purchaseOrderId,
-                  effects.warehouseId == receipt.warehouseId else {
+            guard contextMatches(readContext), effects.corresponds(to: receipt) else {
                 throw AppError.decoding("La evidencia de inventario no corresponde a la recepción.")
             }
             if !canViewCosts, effects.costsVisible {
@@ -251,6 +290,7 @@ class AdminPurchaseReceiptViewModel: ObservableObject {
             orderErrorsByReceiptId[receipt.id] = nil
             return
         }
+        guard contextMatches(readContext) else { return }
         guard canViewLinkedPurchaseOrder else {
             ordersByReceiptId[receipt.id] = nil
             orderErrorsByReceiptId[receipt.id] =
@@ -260,7 +300,7 @@ class AdminPurchaseReceiptViewModel: ObservableObject {
         do {
             let order = try await repository.getPurchaseOrder(id: orderId)
             guard generation == detailGeneration else { return }
-            guard order.id == orderId,
+            guard contextMatches(readContext), order.id == orderId,
                   order.branchId == receipt.branchId,
                   order.supplierId == receipt.supplierId else {
                 throw AppError.decoding("La orden vinculada no corresponde a la recepción.")
@@ -276,8 +316,8 @@ class AdminPurchaseReceiptViewModel: ObservableObject {
     private func validatedQuery(cursor: String?) -> AdminPurchaseReceiptListQuery? {
         let from = receivedFrom.trimmedOrNil
         let to = receivedTo.trimmedOrNil
-        let fromDate = from.flatMap(Self.isoInstant)
-        let toDate = to.flatMap(Self.isoInstant)
+        let fromDate = from.flatMap(AdminReceiptFilterInstant.init)
+        let toDate = to.flatMap(AdminReceiptFilterInstant.init)
 
         if from != nil, fromDate == nil {
             errorMessage = "La fecha inicial debe ser un instante ISO 8601."
@@ -287,7 +327,7 @@ class AdminPurchaseReceiptViewModel: ObservableObject {
             errorMessage = "La fecha final debe ser un instante ISO 8601."
             return nil
         }
-        if let fromDate, let toDate, fromDate > toDate {
+        if let fromDate, let toDate, fromDate.sortKey > toDate.sortKey {
             errorMessage = "La fecha inicial no puede ser posterior a la fecha final."
             return nil
         }
@@ -296,8 +336,8 @@ class AdminPurchaseReceiptViewModel: ObservableObject {
             supplierId: supplierId.trimmedOrNil,
             purchaseOrderId: purchaseOrderId.trimmedOrNil,
             status: statusFilter,
-            receivedFrom: from,
-            receivedTo: to,
+            receivedFrom: fromDate?.wire,
+            receivedTo: toDate?.wire,
             limit: 50,
             cursor: cursor
         )
@@ -319,11 +359,4 @@ class AdminPurchaseReceiptViewModel: ObservableObject {
         return values.filter { seen.insert($0.id).inserted }
     }
 
-    private static func isoInstant(_ value: String) -> Date? {
-        let standard = ISO8601DateFormatter()
-        if let date = standard.date(from: value) { return date }
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return fractional.date(from: value)
-    }
 }

@@ -317,28 +317,15 @@ struct RemoteAdminProcurementAPI: AdminProcurementAPI {
     func listPurchaseReceipts(
         _ request: AdminPurchaseReceiptListRequestDTO
     ) async throws -> AdminPurchaseReceiptListResponseDTO {
-        try await apiClient.send(
-            endpoint(
-                path: AdminProcurementRoutes.purchaseReceipts,
-                method: .get,
-                queryItems: purchaseReceiptQueryItems(request)
-            )
-        )
+        try await AdminReceiptTraceClient(apiClient: apiClient).list(request)
     }
 
     func getPurchaseReceipt(id: String) async throws -> AdminPurchaseReceiptEnvelopeDTO {
-        try await apiClient.send(endpoint(path: AdminProcurementRoutes.purchaseReceipt(id), method: .get))
+        try await AdminReceiptTraceClient(apiClient: apiClient).detail(id)
     }
 
-    func getPurchaseReceiptInventoryEffects(
-        id: String
-    ) async throws -> AdminPurchaseReceiptInventoryEffectsEnvelopeDTO {
-        try await apiClient.send(
-            endpoint(
-                path: AdminProcurementRoutes.purchaseReceiptInventoryEffects(id),
-                method: .get
-            )
-        )
+    func getPurchaseReceiptInventoryEffects(id: String) async throws -> AdminPurchaseReceiptInventoryEffectsEnvelopeDTO {
+        try await AdminReceiptTraceClient(apiClient: apiClient).effects(id)
     }
 
     func listSupplierDocuments(
@@ -449,18 +436,6 @@ struct RemoteAdminProcurementAPI: AdminProcurementAPI {
         if let branchId = branchId?.trimmingCharacters(in: .whitespacesAndNewlines), !branchId.isEmpty {
             items.append(URLQueryItem(name: "branchId", value: branchId))
         }
-        return items
-    }
-
-    private func purchaseReceiptQueryItems(_ request: AdminPurchaseReceiptListRequestDTO) -> [URLQueryItem] {
-        var items = [URLQueryItem(name: "limit", value: String(request.limit))]
-        append(&items, name: "branchId", value: request.branchId)
-        append(&items, name: "supplierId", value: request.supplierId)
-        append(&items, name: "purchaseOrderId", value: request.purchaseOrderId)
-        append(&items, name: "status", value: request.status)
-        append(&items, name: "receivedFrom", value: request.receivedFrom)
-        append(&items, name: "receivedTo", value: request.receivedTo)
-        append(&items, name: "cursor", value: request.cursor)
         return items
     }
 

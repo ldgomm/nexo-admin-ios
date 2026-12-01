@@ -628,7 +628,7 @@ extension AdminPurchaseReceipt {
             purchaseOrderLineId: purchaseOrderId == nil ? nil : "pol_1",
             kind: .stockItem,
             catalogItemId: "item_1",
-            itemSnapshot: AdminPurchaseItemSnapshot(
+            itemSnapshot: AdminReceiptItemSnapshot(
                 catalogItemId: "item_1",
                 localName: "Café de prueba",
                 sku: "CAF-001",

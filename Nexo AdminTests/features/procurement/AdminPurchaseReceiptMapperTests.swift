@@ -138,7 +138,7 @@ class AdminPurchaseReceiptMapperTests: XCTestCase {
         acceptedQuantity: String = "2.000000",
         rejectedQuantity: String = "0.000000"
     ) -> AdminPurchaseReceiptDTO {
-        let snapshot = AdminPurchaseItemSnapshotDTO(
+        let snapshot = AdminReceiptItemSnapshot(
             catalogItemId: "item_1",
             localName: "Café de prueba",
             sku: "CAF-001",

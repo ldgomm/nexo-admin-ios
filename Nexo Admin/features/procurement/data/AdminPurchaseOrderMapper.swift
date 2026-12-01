@@ -243,7 +243,7 @@ extension AdminPurchaseOrderListQuery {
     }
 }
 
-private func decimalPurchaseValue(_ raw: String, field: String) throws -> Decimal {
+func decimalPurchaseValue(_ raw: String, field: String) throws -> Decimal {
     guard raw.range(of: #"^-?[0-9]+(?:\.[0-9]+)?\z"#, options: .regularExpression) != nil,
           raw.filter({ $0.isNumber }).drop(while: { $0 == "0" }).count <= 38,
           let value = Decimal(string: raw, locale: Locale(identifier: "en_US_POSIX")), !value.isNaN else {

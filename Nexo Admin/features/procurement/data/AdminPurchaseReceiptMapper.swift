@@ -103,7 +103,8 @@ extension AdminPurchaseReceiptLineDTO {
                 throw AppError.decoding("La línea de producto no conserva su snapshot de catálogo.")
             }
         }
-        if let snapshot = itemSnapshot, snapshot.catalogItemId != catalogItemId {
+        if let snapshot = itemSnapshot, snapshot.catalogItemId != catalogItemId || snapshot.unitCode != unitCode ||
+            (snapshot.taxProfileId == nil) != (snapshot.taxProfileVersion == nil) {
             throw AppError.decoding("El snapshot de catálogo no corresponde a la línea de recepción.")
         }
 
@@ -112,7 +113,7 @@ extension AdminPurchaseReceiptLineDTO {
             purchaseOrderLineId: purchaseOrderLineId,
             kind: kind,
             catalogItemId: catalogItemId,
-            itemSnapshot: itemSnapshot?.toDomain(),
+            itemSnapshot: itemSnapshot,
             receivedQuantity: received,
             acceptedQuantity: accepted,
             rejectedQuantity: rejected,
@@ -166,7 +167,7 @@ extension AdminPurchaseReceiptInventoryEffectsDTO {
                 costsVisible: costsVisible
             )
         }
-        guard Set(mappedLines.map(\.receiptLineId)).count == mappedLines.count else {
+        guard !mappedLines.isEmpty, Set(mappedLines.map(\.receiptLineId)).count == mappedLines.count else {
             throw AppError.decoding("La conciliación contiene líneas duplicadas.")
         }
         switch quantityStatus {
@@ -175,7 +176,8 @@ extension AdminPurchaseReceiptInventoryEffectsDTO {
                 throw AppError.decoding("El estado sin efecto contradice la evidencia por línea.")
             }
         case .pending:
-            guard mappedLines.allSatisfy({ $0.effectStatus == .pending }) else {
+            guard mappedLines.contains(where: { $0.effectStatus == .pending }),
+                  mappedLines.allSatisfy({ $0.effectStatus == .pending || $0.effectStatus == .notApplicable }) else {
                 throw AppError.decoding("El estado pendiente contradice la evidencia por línea.")
             }
         case .reviewRequired:
@@ -183,7 +185,7 @@ extension AdminPurchaseReceiptInventoryEffectsDTO {
                 throw AppError.decoding("La revisión requerida no identifica una línea no verificable.")
             }
         case .quantityReconciled:
-            guard mappedLines.allSatisfy({
+            guard mappedLines.contains(where: { $0.effectStatus == .quantityReconciled }), mappedLines.allSatisfy({
                 $0.effectStatus == .quantityReconciled || $0.effectStatus == .notApplicable
             }) else {
                 throw AppError.decoding("La conciliación de cantidades contiene una línea incompatible.")
@@ -225,7 +227,8 @@ extension AdminPurchaseReceiptInventoryEffectsDTO {
             }
         case .pending:
             guard quantityStatus == .pending,
-                  mappedLines.allSatisfy({ $0.valueStatus == .pending }) else {
+                  mappedLines.contains(where: { $0.valueStatus == .pending }),
+                  mappedLines.allSatisfy({ $0.valueStatus == .pending || $0.valueStatus == .notApplicable }) else {
                 throw AppError.decoding("El valor pendiente contradice la evidencia por línea.")
             }
         case .unverifiable:
@@ -318,7 +321,7 @@ extension AdminPurchaseReceiptInventoryEffectLineDTO {
         }
 
         if effectStatus == .quantityReconciled {
-            guard receiptStatus == .confirmed,
+            guard receiptStatus == .confirmed, kind == .stockItem, accepted.value > 0,
                   inventoryMovementId?.trimmedOrNil != nil,
                   movementType == "purchase_in",
                   direction == "in",
@@ -398,8 +401,5 @@ private func receiptQuantity(
 }
 
 private func receiptDecimal(_ raw: String, field: String) throws -> Decimal {
-    guard let value = Decimal(string: raw, locale: Locale(identifier: "en_US_POSIX")) else {
-        throw AppError.decoding("Valor inválido para \(field).")
-    }
-    return value
+    try decimalPurchaseValue(raw, field: field)
 }

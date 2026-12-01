@@ -290,9 +290,7 @@ struct AdminPurchaseReceiptDetailView: View {
                             "Recibida acumulada",
                             value: "\(orderLine.receivedQuantityFormatted) \(orderLine.orderedQuantity.unitCode)"
                         )
-                        Text("La cantidad restante no está expuesta por el contrato; Admin no la calcula.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        LabeledContent(order.status.outstandingLabel, value: "\(orderLine.outstandingQuantityFormatted) \(orderLine.orderedQuantity.unitCode)")
                     }
 
                     if let unitCost = line.unitCost, viewModel.canViewCosts {

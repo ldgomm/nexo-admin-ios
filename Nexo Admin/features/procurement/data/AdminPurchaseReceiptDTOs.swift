@@ -31,7 +31,7 @@ struct AdminPurchaseReceiptLineDTO: Decodable, Sendable {
     let purchaseOrderLineId: String?
     let kind: String
     let catalogItemId: String?
-    let itemSnapshot: AdminPurchaseItemSnapshotDTO?
+    let itemSnapshot: AdminReceiptItemSnapshot?
     let receivedQuantity: AdminPurchaseQuantityDTO
     let acceptedQuantity: String
     let rejectedQuantity: String

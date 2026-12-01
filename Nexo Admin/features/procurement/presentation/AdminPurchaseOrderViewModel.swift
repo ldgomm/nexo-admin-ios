@@ -72,7 +72,8 @@ class AdminPurchaseOrderViewModel: ObservableObject {
         AdminPurchaseReceiptViewModel(
             repository: repository,
             permissions: permissions,
-            purchaseOrderId: purchaseOrderId
+            purchaseOrderId: purchaseOrderId,
+            branchId: order(id: purchaseOrderId)?.branchId
         )
     }
 

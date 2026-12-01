@@ -126,12 +126,22 @@ struct AdminPurchaseTrackedUnit: Equatable, Sendable {
     let notes: String?
 }
 
+/// Receipt lines retain the item name, SKU and unit. Only a linked order can supply its historical tax profile.
+struct AdminReceiptItemSnapshot: Decodable, Equatable, Sendable {
+    let catalogItemId: String
+    let localName: String
+    let sku: String?
+    let unitCode: String
+    let taxProfileId: String?
+    let taxProfileVersion: Int64?
+}
+
 struct AdminPurchaseReceiptLine: Identifiable, Equatable, Sendable {
     let id: String
     let purchaseOrderLineId: String?
     let kind: AdminPurchaseLineKind
     let catalogItemId: String?
-    let itemSnapshot: AdminPurchaseItemSnapshot?
+    let itemSnapshot: AdminReceiptItemSnapshot?
     let receivedQuantity: AdminPurchaseQuantity
     let acceptedQuantity: Decimal
     let rejectedQuantity: Decimal
@@ -256,6 +266,21 @@ struct AdminPurchaseReceiptInventoryEffects: Equatable, Sendable {
     let lines: [AdminPurchaseReceiptInventoryEffectLine]
     let requestId: String?
 
+    func corresponds(to receipt: AdminPurchaseReceipt) -> Bool {
+        guard receipt.id == receiptId, receipt.receiptNumber == receiptNumber, receipt.status == receiptStatus,
+              receipt.branchId == branchId, receipt.supplierId == supplierId, receipt.purchaseOrderId == purchaseOrderId,
+              receipt.warehouseId == warehouseId, !lines.isEmpty, lines.count == receipt.lines.count,
+              Set(lines.map(\.receiptLineId)).count == lines.count, Set(receipt.lines.map(\.id)).count == receipt.lines.count else { return false }
+        let rows = Dictionary(uniqueKeysWithValues: receipt.lines.map { ($0.id,$0) })
+        return lines.allSatisfy { effect in
+            guard let row = rows[effect.receiptLineId], row.kind == effect.kind, row.catalogItemId == effect.catalogItemId,
+                  row.warehouseId == effect.warehouseId, row.acceptedQuantity == effect.receiptAcceptedQuantity.value,
+                  row.unitCode == effect.receiptAcceptedQuantity.unitCode else { return false }
+            if effect.effectStatus == .unverifiable { return true }
+            return row.inventoryMovementId == effect.inventoryMovementId
+        }
+    }
+
     var reconciliationScope: AdminPurchaseReceiptReconciliationScope {
         switch (quantityStatus, valueStatus) {
         case (.quantityReconciled, .valueReconciled):
@@ -278,20 +303,53 @@ struct AdminPurchaseReceiptInventoryEffects: Equatable, Sendable {
 
 enum AdminPurchaseReceiptAccess {
     static func canView(_ permissions: Set<String>) -> Bool {
-        PermissionSet(permissions).can(PermissionCatalog.purchaseReceiptsView)
+        permissions.contains("business.full_access") || PermissionSet(permissions).can(PermissionCatalog.purchaseReceiptsView)
     }
 
     static func canViewInventoryEffects(_ permissions: Set<String>) -> Bool {
         let permissionSet = PermissionSet(permissions)
-        return permissionSet.can(PermissionCatalog.purchaseReceiptsView)
-            && permissionSet.can(PermissionCatalog.inventoryView)
+        return permissions.contains("business.full_access") || (permissionSet.can(PermissionCatalog.purchaseReceiptsView)
+            && permissionSet.can(PermissionCatalog.inventoryView))
     }
 
     static func canViewCosts(_ permissions: Set<String>) -> Bool {
-        PermissionSet(permissions).can(PermissionCatalog.purchaseOrdersCostView)
+        permissions.contains("business.full_access") || PermissionSet(permissions).can(PermissionCatalog.purchaseOrdersCostView)
     }
 
     static func canViewAudit(_ permissions: Set<String>) -> Bool {
-        PermissionSet(permissions).can(PermissionCatalog.procurementAuditView)
+        permissions.contains("business.full_access") || PermissionSet(permissions).can(PermissionCatalog.procurementAuditView)
+    }
+}
+
+/// Keep the typed fraction intact when converting a local offset to the server's UTC filter.
+struct AdminReceiptFilterInstant {
+    let wire: String
+    let sortKey: String
+
+    init?(_ input: String) {
+        let pattern = #"^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,9}))?(Z|[+-][0-9]{2}:[0-9]{2})\z"#
+        guard input.utf8.count <= 35, let expression = try? NSRegularExpression(pattern: pattern),
+              let match = expression.firstMatch(in:input,range:NSRange(input.startIndex...,in:input)),
+              let dateRange = Range(match.range(at:1),in:input), let zoneRange = Range(match.range(at:3),in:input) else { return nil }
+        let stamp = String(input[dateRange])
+        let fraction = Range(match.range(at:2),in:input).map { String(input[$0]) } ?? ""
+        let zone = String(input[zoneRange])
+        var offset = 0
+        if zone != "Z" {
+            guard let hours = Int(zone.dropFirst().prefix(2)), let minutes = Int(zone.suffix(2)),
+                  hours <= 18, minutes < 60, hours < 18 || minutes == 0 else { return nil }
+            offset = (hours * 3600 + minutes * 60) * (zone.hasPrefix("-") ? -1 : 1)
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier:"en_US_POSIX")
+        formatter.calendar = Calendar(identifier:.gregorian)
+        formatter.timeZone = TimeZone(secondsFromGMT:0)
+        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+        formatter.isLenient = false
+        guard !stamp.hasPrefix("0000"), let civil = formatter.date(from:stamp), formatter.string(from:civil) == stamp else { return nil }
+        let utc = formatter.string(from:civil.addingTimeInterval(TimeInterval(-offset)))
+        guard utc.count == 19 else { return nil }
+        wire = utc + (fraction.isEmpty ? "" : "." + fraction) + "Z"
+        sortKey = utc + "." + fraction + String(repeating:"0", count:9-fraction.count)
     }
 }

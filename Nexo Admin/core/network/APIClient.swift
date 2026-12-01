@@ -140,7 +140,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
         } catch let appError as AppError {
             throw appError
         } catch {
-            if isPurchaseOrderRead(endpoint.path) { throw AppError.transport("No se pudo conectar con órdenes de compra.") }
+            if isPurchaseRecordRead(endpoint.path) { throw AppError.transport("Could not connect to purchasing.") }
             if isSupplierDirectory(endpoint.path) { throw AppError.transport("No se pudo conectar con el directorio de proveedores.") }
             #if DEBUG
             print("❌ API TRANSPORT ERROR")
@@ -212,7 +212,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             do {
                 return try decoder.decode(Response.self, from: data)
             } catch {
-                if isPurchaseOrderRead(endpoint.path) { throw AppError.decoding("No se pudo leer la orden de compra.") }
+                if isPurchaseRecordRead(endpoint.path) { throw AppError.decoding("Could not read the purchase record.") }
                 if isSupplierDirectory(endpoint.path) {
                     throw AppError.decoding("No se pudo leer la respuesta de proveedores.")
                 }
@@ -245,7 +245,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
         } catch let appError as AppError {
             throw appError
         } catch {
-            if isPurchaseOrderRead(endpoint.path) { throw AppError.transport("No se pudo conectar con órdenes de compra.") }
+            if isPurchaseRecordRead(endpoint.path) { throw AppError.transport("Could not connect to purchasing.") }
             if isSupplierDirectory(endpoint.path) { throw AppError.transport("No se pudo conectar con el directorio de proveedores.") }
             #if DEBUG
             print("❌ API TRANSPORT ERROR")
@@ -335,7 +335,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
         
         if !endpoint.queryItems.isEmpty {
             components.queryItems = endpoint.queryItems
-            if isSupplierDirectory(endpoint.path) || isPurchaseOrderRead(endpoint.path) {
+            if isSupplierDirectory(endpoint.path) || isPurchaseRecordRead(endpoint.path) {
                 components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
             }
         }
@@ -458,9 +458,9 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
         ?? APIErrorResponse(error: nil, message: String(data: data, encoding: .utf8), details: nil)
     }
     
-    private func isPurchaseOrderRead(_ path: String) -> Bool {
-        let base = "/api/v1/admin/procurement/purchase-orders"
-        return path == base || path.hasPrefix(base + "/")
+    private func isPurchaseRecordRead(_ path: String) -> Bool {
+        let roots = [AdminProcurementRoutes.purchaseOrders, AdminProcurementRoutes.purchaseReceipts]
+        return roots.contains(where: { path == $0 || path.hasPrefix($0 + "/") })
     }
 
     private func isSupplierDirectory(_ path: String) -> Bool {
@@ -473,7 +473,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
         print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
         print("➡️ API REQUEST")
         print("METHOD:", request.httpMethod ?? "")
-        if isPurchaseOrderRead(path) { return }
+        if isPurchaseRecordRead(path) { return }
         if isSupplierDirectory(path) {
             print("Recurso: proveedores")
             return
@@ -498,7 +498,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
     private func debugPrintResponse(data: Data, httpResponse: HTTPURLResponse, urlRequest: URLRequest, path: String) {
         print("⬅️ API RESPONSE")
         print("STATUS:", httpResponse.statusCode)
-        if isPurchaseOrderRead(path) { return }
+        if isPurchaseRecordRead(path) { return }
         if isSupplierDirectory(path) {
             print("Recurso: proveedores", "BYTES:", data.count)
             return
