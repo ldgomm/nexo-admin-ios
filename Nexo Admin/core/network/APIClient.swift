@@ -300,6 +300,17 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             requestTokens = nil
         }
         let selectedOrganization = organizationSelectionStore.selectedOrganizationId
+        if endpoint.path == AdminCustomerDirectoryClient.statusPath {
+            switch endpoint.method {
+            case .get:
+                guard endpoint.readContext != nil, endpoint.idempotencyKey == nil, endpoint.headers.isEmpty,
+                      endpoint.branchId == nil, endpoint.queryItems.count == 1, endpoint.queryItems.first?.name == "customer"
+                else { throw APICommandError.invalidRequest }
+            case .post:
+                guard endpoint.customerMatchContext != nil else { throw APICommandError.invalidRequest }
+            default: throw APICommandError.invalidRequest
+            }
+        }
         if let context = endpoint.customerImportContext {
             let preview = [AdminCustomerDirectoryClient.importPreviewPath,AdminCustomerDirectoryClient.reversalPreviewPath].contains(endpoint.path)
             let command = [AdminCustomerDirectoryClient.importRegisterPath,AdminCustomerDirectoryClient.reverseImportPath].contains(endpoint.path)
@@ -312,7 +323,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             try context.validate(tokens:requestTokens,organizationId:selectedOrganization)
         }
         if let context = endpoint.customerMatchContext {
-            guard [AdminCustomerDirectoryClient.separatePath,AdminCustomerDirectoryClient.mergePath].contains(endpoint.path), endpoint.method == .post, body != nil,
+            guard [AdminCustomerDirectoryClient.separatePath,AdminCustomerDirectoryClient.mergePath,AdminCustomerDirectoryClient.statusPath].contains(endpoint.path), endpoint.method == .post, body != nil,
                   endpoint.requiresAuth, endpoint.requiresOrganization, endpoint.headers.isEmpty, endpoint.queryItems.isEmpty,
                   endpoint.branchId == nil, endpoint.catalogRevision == nil, endpoint.readContext == nil,
                   endpoint.inventoryAdjustmentContext == nil, endpoint.supplierRegistrationContext == nil,

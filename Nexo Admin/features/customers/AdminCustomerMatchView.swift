@@ -14,8 +14,17 @@ struct AdminCustomerMatchView: View {
     var body: some View {
         List {
             AdminCustomerLineageSection(reference:reference,client:client,origin:origin).id(linkRevision)
-            if let source = model.source {
-                Section("Selected customer") { summary(source) }
+            Section("Selected customer") {
+                if let source = model.source { summary(source) }
+                if canDecide {
+                    NavigationLink("Manage customer status") {
+                        AdminCustomerStatusView(reference:reference,client:client,origin:origin,allowed:canDecide) {
+                            Task { await load() }
+                        }.id(reference)
+                    }
+                }
+            }
+            if model.source != nil {
                 Section("Possible matches") {
                     ForEach(model.rows) { row in
                         VStack(alignment:.leading,spacing:5) {
