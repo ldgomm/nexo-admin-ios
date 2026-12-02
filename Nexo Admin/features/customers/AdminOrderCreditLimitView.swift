@@ -57,6 +57,13 @@ struct AdminOrderCreditLimitView: View {
                         }
                     }
                 }
+                if model.pending == nil, let code = model.review?.currency ?? model.receipt?.currency,
+                   currency.uppercased() == code {
+                    NavigationLink("View limit changes") {
+                        AdminOrderCreditLimitHistoryView(reference: reference, currency: code, origin: origin, client: client)
+                            .id([reference, code, origin.organizationId, origin.userId, origin.sessionId])
+                    }
+                }
                 if model.busy { ProgressView() }
                 if let message=model.message { Text(message) }
             }

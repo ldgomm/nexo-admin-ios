@@ -40,6 +40,10 @@ struct AdminCustomerOrderCreditView: View {
                             LabeledContent("Order currency", value: row.orderCurrency)
                             LabeledContent("Limit at decision", value: row.limit)
                             LabeledContent("Exposure at decision", value: row.exposure)
+                            if let policy = row.limitRevision {
+                                LabeledContent("Limit policy", value: policy.withdrawn
+                                    ? "Withdrawn at revision \(policy.version)" : "Applied revision \(policy.version)")
+                            } else { LabeledContent("Limit policy", value: "No linked revision") }
                         }
                     }
                     if let next = page.nextCursor {

@@ -14,16 +14,28 @@ enum OrderCreditOutcome: String, Decodable, Sendable {
     }
 }
 
+func creditHistoryDate(_ value: String) -> Date? {
+    guard value.utf8.count == 27,
+          value.range(of: #"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z$"#,
+                      options: .regularExpression) != nil else { return nil }
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return formatter.date(from: value)
+}
+
+struct OrderDecisionLimitRevision: Decodable, Sendable {
+    let id: UUID
+    let version: Int64
+    let withdrawn: Bool
+}
+
 struct CustomerOrderCreditDecision: Decodable, Identifiable, Sendable {
     let id, orderId: UUID
     let outcome: OrderCreditOutcome
     let decidedAt, orderCurrency, limit, exposure: String
 
-    var date: Date? {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter.date(from: decidedAt)
-    }
+    let limitRevision: OrderDecisionLimitRevision?
+    var date: Date? { creditHistoryDate(decidedAt) }
 
     // The order decision stores NUMERIC(38,12). Preserve every stored digit on the wire.
     private static func validAmount(_ value: String) -> Bool {
@@ -37,10 +49,9 @@ struct CustomerOrderCreditDecision: Decodable, Identifiable, Sendable {
 
     var valid: Bool {
         guard CustomerCreditReview.currencyCode(orderCurrency), Self.validAmount(limit), Self.validAmount(exposure),
-              decidedAt.utf8.count == 27, decidedAt.range(of: #"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z$"#,
-                                                         options: .regularExpression) != nil, date != nil
-        else { return false }
-        return true
+              date != nil else { return false }
+        guard let limitRevision else { return true }
+        return limitRevision.version > 0 && (limitRevision.withdrawn || CustomerOrderLimitReview.canonicalAmount(limit) == limit)
     }
 
     func isNewer(than other: Self) -> Bool {

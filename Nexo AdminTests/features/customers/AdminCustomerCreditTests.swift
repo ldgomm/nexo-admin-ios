@@ -368,4 +368,132 @@ private final class CreditHTTP: APIClient, APIReadContextProviding, @unchecked S
         catch { XCTAssertEqual(error as? APICommandError,.invalidRequest) }
     }
     #endif
+    private func revisions(_ versions: [Int], cursor: Any = NSNull(), replacement: [String:Any] = [:]) throws -> Data {
+        let rows: [[String:Any]] = versions.map { version in
+            let fields: [String:Any] = ["id":String(format:"00000000-0000-0000-0000-%012d", version),
+                "version":version, "limit": version == 2 ? NSNull() as Any : "0" as Any,
+                "recordedAt":"2026-12-02T12:18:13.000001Z", "reason":"ACCOUNT_REVIEW"]
+            return fields.merging(replacement) { _, new in new }
+        }
+        return try JSONSerialization.data(withJSONObject: ["customer":"a+b", "currency":"USD", "revisions":rows, "nextCursor":cursor])
+    }
+
+    func testLimitChangeHistoryDistinguishesWithdrawalFromZeroAndKeepsExactAmounts() throws {
+        let data = try revisions([2,1])
+        let page = try JSONDecoder().decode(CustomerOrderLimitHistory.self, from:data)
+        XCTAssertTrue(page.valid(for:"a+b",currency:"USD",before:nil))
+        XCTAssertNil(page.revisions[0].limit)
+        XCTAssertEqual(page.revisions[1].limit,"0")
+        XCTAssertNotNil(page.revisions[0].date)
+        let maximum = "12345678901234567890123456.123456"
+        let high = try JSONDecoder().decode(CustomerOrderLimitHistory.self, from:revisions([1],replacement:["limit":maximum]))
+        XCTAssertTrue(high.valid(for:"a+b",currency:"USD",before:nil))
+        XCTAssertEqual(high.revisions.first?.limit,maximum)
+        for change: [String:Any] in [["limit":"1.0000001"],["limit":"01"],["limit":"-1"],["recordedAt":"2026-12-02"],["version":0]] {
+            let broken = try JSONDecoder().decode(CustomerOrderLimitHistory.self, from:revisions([1],replacement:change))
+            XCTAssertFalse(broken.valid(for:"a+b",currency:"USD",before:nil))
+        }
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String:Any])
+        var items = try XCTUnwrap(object["revisions"] as? [[String:Any]])
+        var incompletePage = object
+        incompletePage.removeValue(forKey: "nextCursor")
+        XCTAssertThrowsError(try JSONDecoder().decode(CustomerOrderLimitHistory.self, from:JSONSerialization.data(withJSONObject:incompletePage)))
+        items[0].removeValue(forKey: "limit")
+        object["revisions"] = items
+        XCTAssertThrowsError(try JSONDecoder().decode(CustomerOrderLimitHistory.self, from:JSONSerialization.data(withJSONObject:object)))
+    }
+
+    func testLimitChangeHistoryChecksRevisionOrderCursorCustomerAndCurrency() throws {
+        func checked(_ versions: [Int], _ cursor: Any = NSNull(), ref: String = "a+b", currency: String = "USD", before: UUID? = nil) throws -> Bool {
+            try JSONDecoder().decode(CustomerOrderLimitHistory.self, from: revisions(versions,cursor:cursor))
+                .valid(for: ref,currency:currency,before:before)
+        }
+        let one = "00000000-0000-0000-0000-000000000001"
+        XCTAssertTrue(try checked(Array((1...20).reversed()),one))
+        XCTAssertTrue(try checked([]))
+        XCTAssertFalse(try checked([2,2]))
+        XCTAssertFalse(try checked([1,2]))
+        XCTAssertFalse(try checked([1],one))
+        XCTAssertFalse(try checked([1],before:UUID(uuidString:one)))
+        XCTAssertFalse(try checked([1],ref:"another"))
+        XCTAssertFalse(try checked([1],currency:"GBP"))
+    }
+
+    func testLimitChangeHistoryRechecksSessionAndSendsScopedCurrencyAndCursor() async throws {
+        let http = CreditHTTP()
+        http.data = try revisions([1])
+        let client = AdminCustomerDirectoryClient(apiClient:http)
+        let cursor = UUID()
+        let page = try await client.orderLimitHistory(for:"a+b",currency:"USD",before:cursor,origin:http.scope)
+        XCTAssertEqual(page.revisions.count,1)
+        let endpoint = try XCTUnwrap(http.calls.last)
+        XCTAssertEqual(endpoint.path,AdminCustomerDirectoryClient.limitHistoryPath)
+        XCTAssertEqual(endpoint.queryItems,[.init(name:"customer",value:"a+b"),.init(name:"currency",value:"USD"),
+                                           .init(name:"before",value:cursor.uuidString.lowercased())])
+        XCTAssertEqual(endpoint.readContext,http.scope)
+        http.switchAfter = true
+        do { _ = try await client.orderLimitHistory(for:"a+b",currency:"USD",before:nil,origin:http.scope); XCTFail() }
+        catch { XCTAssertTrue(error is APICommandError) }
+        let sent = http.calls.count
+        do { _ = try await client.orderLimitHistory(for:"a+b",currency:"USD",before:nil,origin:http.scope); XCTFail() } catch {}
+        XCTAssertEqual(http.calls.count,sent)
+    }
+
+    func testDecisionHistoryReadsLinkedActiveWithdrawnAndLegacyPolicies() throws {
+        let id = UUID()
+        func decision(_ fields: [String:Any]) throws -> CustomerOrderCreditDecision {
+            let page = try JSONDecoder().decode(CustomerOrderCreditPage.self,from:orderPage(change:fields))
+            return try XCTUnwrap(page.decisions.first)
+        }
+        let active: [String:Any] = ["id":id.uuidString,"version":1,"withdrawn":false]
+        let withdrawn: [String:Any] = ["id":id.uuidString,"version":2,"withdrawn":true]
+        let zero = try decision(["limit":"0","limitRevision":active])
+        XCTAssertTrue(zero.valid)
+        XCTAssertEqual(zero.limitRevision?.id,id)
+        XCTAssertEqual(zero.limitRevision?.withdrawn,false)
+        let fallback = try decision(["limit":"750.000000000001","limitRevision":withdrawn])
+        XCTAssertTrue(fallback.valid)
+        XCTAssertEqual(fallback.limitRevision?.withdrawn,true)
+        let legacy = try decision([:])
+        XCTAssertTrue(legacy.valid)
+        XCTAssertNil(legacy.limitRevision)
+        XCTAssertFalse(try decision(["limitRevision":["id":id.uuidString,"version":0,"withdrawn":true]]).valid)
+    }
+
+    #if canImport(UIKit)
+    func testLimitChangeHistoryRealTransportUsesPrivateReadsAndEncodesCurrencyAndCursor() async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [RegistrationURLProtocol.self]
+        let session = URLSession(configuration:config)
+        defer { RegistrationURLProtocol.install(host,nil); session.invalidateAndCancel() }
+        let tokens = SessionTokens(accessToken:"fixture",accessTokenExpiresAt:"2099-01-01T00:00:00Z",
+                                  refreshToken:"r",refreshTokenExpiresAt:"2099-01-01T00:00:00Z",sessionId:"s",userId:"u",mustChangePassword:false)
+        let client = DefaultAPIClient(environment: AppEnvironment(baseURL:URL(string:"https://"+host)!,appName:"Admin",apiVersion:"v1",buildConfiguration:.debug),
+            session:session,tokenStore:InMemoryAuthTokenStore(tokens:tokens),organizationSelectionStore:InMemoryOrganizationSelectionStore(selectedOrganizationId:"org"),
+            tokenRefreshCoordinator:TokenRefreshCoordinator())
+        let origin = try client.currentReadContext()
+        let data = try revisions([1])
+        let cursor = UUID()
+        RegistrationURLProtocol.install(host) { request in
+            XCTAssertEqual(request.httpMethod,"GET")
+            XCTAssertEqual(request.url?.path,AdminCustomerDirectoryClient.limitHistoryPath)
+            XCTAssertEqual(request.url?.query,"customer=a%2Bb&currency=USD&before="+cursor.uuidString.lowercased())
+            XCTAssertEqual(request.value(forHTTPHeaderField:"X-Organization-Id"),"org")
+            XCTAssertNil(request.httpBody)
+            XCTAssertNil(request.value(forHTTPHeaderField:"Idempotency-Key"))
+            XCTAssertEqual(request.cachePolicy,.reloadIgnoringLocalCacheData)
+            return (200,data)
+        }
+        _ = try await AdminCustomerDirectoryClient(apiClient:client).orderLimitHistory(for:"a+b",currency:"USD",before:cursor,origin:origin)
+        for method: HTTPMethod in [.get,.post] {
+            var wrong = APIEndpoint(path:AdminCustomerDirectoryClient.limitHistoryPath,method:method,
+                                    queryItems:[.init(name:"customer",value:"a+b"),.init(name:"currency",value:"USD")],requiresOrganization:true)
+            wrong.readContext = origin
+            do { let _: CustomerOrderLimitHistory = try await client.send(wrong,body:["outcome":"PASS"]); XCTFail() }
+            catch { XCTAssertEqual(error as? APICommandError,.invalidRequest) }
+        }
+    }
+    #endif
+
 }
