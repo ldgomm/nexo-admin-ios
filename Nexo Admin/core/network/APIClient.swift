@@ -300,6 +300,18 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             requestTokens = nil
         }
         let selectedOrganization = organizationSelectionStore.selectedOrganizationId
+        if endpoint.path == AdminCustomerDirectoryClient.orderCreditPath {
+            let params = endpoint.queryItems
+            let names = params.map(\.name)
+            guard endpoint.method == .get, body == nil, endpoint.requiresAuth, endpoint.requiresOrganization,
+                  endpoint.readContext != nil, endpoint.branchId == nil, endpoint.headers.isEmpty, endpoint.idempotencyKey == nil,
+                  names == ["customer"] || names == ["customer","before"],
+                  params.first?.value.map(AdminCustomerDirectoryClient.validRef) == true else { throw APICommandError.invalidRequest }
+            if params.count == 2 {
+                guard let value = params.last?.value, UUID(uuidString: value)?.uuidString.lowercased() == value
+                else { throw APICommandError.invalidRequest }
+            }
+        }
         if [AdminCustomerDirectoryClient.statusPath,AdminCustomerDirectoryClient.detailsPath,AdminCustomerDirectoryClient.creditPath].contains(endpoint.path) {
             switch endpoint.method {
             case .get:

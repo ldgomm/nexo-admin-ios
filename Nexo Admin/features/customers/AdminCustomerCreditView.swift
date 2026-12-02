@@ -21,6 +21,10 @@ struct AdminCustomerCreditView: View {
     var body: some View {
         Form {
             if scene == .active && allowed {
+                NavigationLink("View order credit decisions") {
+                    AdminCustomerOrderCreditView(reference: reference, client: client, origin: origin, allowed: allowed)
+                        .id([reference, origin.organizationId, origin.userId, origin.sessionId])
+                }
                 if let review, let position = review.position(selected) {
                     Section("Outstanding receivables") {
                         LabeledContent("Customer", value: reference)
