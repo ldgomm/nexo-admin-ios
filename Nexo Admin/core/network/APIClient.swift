@@ -300,14 +300,14 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             requestTokens = nil
         }
         let selectedOrganization = organizationSelectionStore.selectedOrganizationId
-        if [AdminCustomerDirectoryClient.statusPath,AdminCustomerDirectoryClient.detailsPath].contains(endpoint.path) {
+        if [AdminCustomerDirectoryClient.statusPath,AdminCustomerDirectoryClient.detailsPath,AdminCustomerDirectoryClient.creditPath].contains(endpoint.path) {
             switch endpoint.method {
             case .get:
                 guard endpoint.readContext != nil, endpoint.idempotencyKey == nil, endpoint.headers.isEmpty,
                       endpoint.branchId == nil, endpoint.queryItems.count == 1, endpoint.queryItems.first?.name == "customer"
                 else { throw APICommandError.invalidRequest }
             case .post:
-                guard endpoint.customerMatchContext != nil else { throw APICommandError.invalidRequest }
+                guard endpoint.path != AdminCustomerDirectoryClient.creditPath, endpoint.customerMatchContext != nil else { throw APICommandError.invalidRequest }
             default: throw APICommandError.invalidRequest
             }
         }

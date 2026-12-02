@@ -17,6 +17,9 @@ struct AdminCustomerMatchView: View {
             Section("Selected customer") {
                 if let source = model.source { summary(source) }
                 if canDecide {
+                    NavigationLink("Preview a credit limit") {
+                        AdminCustomerCreditView(reference:reference,client:client,origin:origin,allowed:canDecide)
+                    }
                     NavigationLink("Edit customer details") {
                         AdminCustomerDetailsView(reference:reference,client:client,origin:origin,allowed:canDecide) {
                             Task { await load() }
