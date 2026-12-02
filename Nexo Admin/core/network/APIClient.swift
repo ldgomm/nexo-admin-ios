@@ -300,7 +300,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             requestTokens = nil
         }
         let selectedOrganization = organizationSelectionStore.selectedOrganizationId
-        if endpoint.path == AdminCustomerDirectoryClient.statusPath {
+        if [AdminCustomerDirectoryClient.statusPath,AdminCustomerDirectoryClient.detailsPath].contains(endpoint.path) {
             switch endpoint.method {
             case .get:
                 guard endpoint.readContext != nil, endpoint.idempotencyKey == nil, endpoint.headers.isEmpty,
@@ -323,7 +323,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             try context.validate(tokens:requestTokens,organizationId:selectedOrganization)
         }
         if let context = endpoint.customerMatchContext {
-            guard [AdminCustomerDirectoryClient.separatePath,AdminCustomerDirectoryClient.mergePath,AdminCustomerDirectoryClient.statusPath].contains(endpoint.path), endpoint.method == .post, body != nil,
+            guard [AdminCustomerDirectoryClient.separatePath,AdminCustomerDirectoryClient.mergePath,AdminCustomerDirectoryClient.statusPath,AdminCustomerDirectoryClient.detailsPath].contains(endpoint.path), endpoint.method == .post, body != nil,
                   endpoint.requiresAuth, endpoint.requiresOrganization, endpoint.headers.isEmpty, endpoint.queryItems.isEmpty,
                   endpoint.branchId == nil, endpoint.catalogRevision == nil, endpoint.readContext == nil,
                   endpoint.inventoryAdjustmentContext == nil, endpoint.supplierRegistrationContext == nil,
