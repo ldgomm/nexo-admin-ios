@@ -234,4 +234,138 @@ private final class CreditHTTP: APIClient, APIReadContextProviding, @unchecked S
         }
     }
     #endif
+    private func policyReview(_ values: [String:Any] = [:]) throws -> Data {
+        let fields: [String:Any] = ["customer":"a+b","currency":"USD","version":0,"limit":NSNull(),
+                                    "editable":true,"reviewToken":String(repeating:"a",count:64)]
+        return try JSONSerialization.data(withJSONObject:fields.merging(values) { _,v in v })
+    }
+
+    func testOrderLimitReviewChecksCurrencyVersionProtectionAndExactPrecision() throws {
+        func valid(_ values: [String:Any]) throws -> Bool {
+            try JSONDecoder().decode(CustomerOrderLimitReview.self,from:policyReview(values)).valid(for:"a+b",currency:"USD")
+        }
+        let wide = String(repeating:"9",count:26)
+        XCTAssertEqual(CustomerOrderLimitReview.canonicalAmount(" "+wide+",000001 "), wide+".000001")
+        XCTAssertNil(CustomerOrderLimitReview.canonicalAmount(wide+"1"))
+        XCTAssertNil(CustomerOrderLimitReview.canonicalAmount("0.0000001"))
+        XCTAssertTrue(try valid([:]))
+        XCTAssertTrue(try valid(["version":2,"limit":"0"]))
+        XCTAssertTrue(try valid(["editable":false,"reviewToken":NSNull()]))
+        for value: [String:Any] in [["currency":"GBP"],["version":-1],["version":0,"limit":"0"],
+                                   ["editable":false],["reviewToken":NSNull()],["version":1,"limit":"01"]] {
+            XCTAssertFalse(try valid(value))
+        }
+        var incomplete = try XCTUnwrap(JSONSerialization.jsonObject(with:policyReview()) as? [String:Any])
+        incomplete.removeValue(forKey:"limit")
+        XCTAssertThrowsError(try JSONDecoder().decode(CustomerOrderLimitReview.self,from:JSONSerialization.data(withJSONObject:incomplete)))
+    }
+
+    func testOrderLimitReviewBindsTheCustomerCurrencyAndSessionToItsRead() async throws {
+        let http = CreditHTTP()
+        let client = AdminCustomerDirectoryClient(apiClient:http)
+        http.data = try policyReview()
+        _ = try await client.orderCreditLimit(for:"a+b",currency:"USD",origin:http.scope)
+        let ep = try XCTUnwrap(http.calls.last)
+        XCTAssertEqual(ep.queryItems,[.init(name:"customer",value:"a+b"),.init(name:"currency",value:"USD")])
+        XCTAssertEqual(ep.readContext,http.scope)
+        do { _ = try await client.orderCreditLimit(for:"a+b",currency:"GBP",origin:http.scope); XCTFail() }
+        catch { XCTAssertTrue(error is AppError) }
+        http.switchAfter=true
+        do { _ = try await client.orderCreditLimit(for:"a+b",currency:"USD",origin:http.scope); XCTFail() }
+        catch { XCTAssertTrue(error is APICommandError) }
+    }
+
+    func testOrderLimitWithdrawalSendsExplicitNullAndProtectedReviewsCannotSubmit() async throws {
+        let http = CreditHTTP()
+        let client = AdminCustomerDirectoryClient(apiClient:http)
+        let model = AdminOrderCreditLimitModel()
+        http.data=try policyReview(["limit":"0","version":1])
+        await model.load("a+b",currency:"USD",client:client,origin:http.scope)
+        model.prepare(amount:"0",withdraw:false,reason:.customerRequest,origin:http.scope)
+        XCTAssertNil(model.pending)
+        model.prepare(amount:"",withdraw:true,reason:.accountReview,origin:http.scope)
+        let pending = try XCTUnwrap(model.pending)
+        let cmd=CustomerOrderLimitCommand(customer:"a+b",currency:"USD",reviewToken:try XCTUnwrap(pending.review.reviewToken),
+                                         expectedVersion:pending.review.version,limit:pending.amount,reason:pending.reason)
+        let data=try XCTUnwrap(JSONSerialization.jsonObject(with:JSONEncoder().encode(cmd)) as? [String:Any])
+        XCTAssertTrue(data["limit"] is NSNull)
+        XCTAssertEqual(data["confirmation"] as? String,"CHANGE_ORDER_CREDIT_LIMIT")
+        model.cancel()
+        http.data=try policyReview(["editable":false,"reviewToken":NSNull()])
+        await model.load("a+b",currency:"USD",client:client,origin:http.scope)
+        model.prepare(amount:"10",withdraw:false,reason:.customerRequest,origin:http.scope)
+        XCTAssertNil(model.pending)
+    }
+
+    #if canImport(UIKit)
+    private func policyConnection() throws -> (String,URLSession,DefaultAPIClient) {
+        let host=UUID().uuidString.lowercased()+".invalid"
+        let config=URLSessionConfiguration.ephemeral
+        config.protocolClasses=[RegistrationURLProtocol.self]
+        let session=URLSession(configuration:config)
+        let tokens=SessionTokens(accessToken:"fixture",accessTokenExpiresAt:"2099-01-01T00:00:00Z",refreshToken:"r",
+                                 refreshTokenExpiresAt:"2099-01-01T00:00:00Z",sessionId:"s",userId:"u",mustChangePassword:false)
+        let net=DefaultAPIClient(environment:.init(baseURL:try XCTUnwrap(URL(string:"https://"+host)),appName:"Admin",apiVersion:"v1",
+                    buildConfiguration:.debug),session:session,tokenStore:InMemoryAuthTokenStore(tokens:tokens),
+                    organizationSelectionStore:InMemoryOrganizationSelectionStore(selectedOrganizationId:"org"),tokenRefreshCoordinator:TokenRefreshCoordinator())
+        return (host,session,net)
+    }
+
+    func testOrderLimitTransportRetriesTheConfirmedIntentWithTheSameReceiptKey() async throws {
+        let (host,session,net)=try policyConnection()
+        defer { RegistrationURLProtocol.install(host,nil); session.invalidateAndCancel() }
+        let client=AdminCustomerDirectoryClient(apiClient:net), model=AdminOrderCreditLimitModel()
+        let origin=try net.currentReadContext(), initial=try policyReview()
+        RegistrationURLProtocol.install(host) { req in
+            XCTAssertEqual(req.httpMethod,"GET")
+            XCTAssertEqual(req.url?.query,"customer=a%2Bb&currency=USD")
+            XCTAssertEqual(req.cachePolicy,.reloadIgnoringLocalCacheData)
+            return (200,initial)
+        }
+        await model.load("a+b",currency:"USD",client:client,origin:origin)
+        model.prepare(amount:"0,000005",withdraw:false,reason:.accountReview,origin:origin)
+        let intent=try XCTUnwrap(model.pending)
+        let id=intent.key.uuidString.lowercased()
+        RegistrationURLProtocol.install(host) { req in
+            XCTAssertEqual(req.value(forHTTPHeaderField:"Idempotency-Key"),id)
+            throw URLError(.networkConnectionLost)
+        }
+        await model.confirm(client:client,origin:origin)
+        XCTAssertTrue(model.uncertain)
+        model.cancel()
+        XCTAssertEqual(model.pending?.key,intent.key)
+        let fields:[String:Any]=["customer":"a+b","currency":"USD","version":1,"limit":"0.000005","requestId":id,
+                                 "reason":"ACCOUNT_REVIEW","reviewToken":try XCTUnwrap(intent.review.reviewToken)]
+        let receipt=try JSONSerialization.data(withJSONObject:fields)
+        RegistrationURLProtocol.install(host) { req in
+            XCTAssertEqual(req.httpMethod,"POST")
+            XCTAssertEqual(req.url?.path,AdminCustomerDirectoryClient.orderLimitPath)
+            XCTAssertNil(req.url?.query)
+            XCTAssertEqual(req.value(forHTTPHeaderField:"X-Organization-Id"),"org")
+            XCTAssertEqual(req.value(forHTTPHeaderField:"Idempotency-Key"),id)
+            return (200,receipt)
+        }
+        await model.confirm(client:client,origin:origin)
+        XCTAssertNil(model.pending)
+        XCTAssertFalse(model.uncertain)
+        XCTAssertEqual(model.receipt?.requestId,intent.key)
+        XCTAssertEqual(model.receipt?.limit,"0.000005")
+    }
+
+    func testOrderLimitRejectsAnUnexpectedReceiptAndUnsignedWrite() async throws {
+        let (host,session,net)=try policyConnection()
+        defer { RegistrationURLProtocol.install(host,nil); session.invalidateAndCancel() }
+        let client=AdminCustomerDirectoryClient(apiClient:net), origin=try net.currentReadContext(), key=UUID()
+        let row=try JSONDecoder().decode(CustomerOrderLimitReview.self,from:policyReview())
+        let corrupt=try JSONSerialization.data(withJSONObject:["customer":"a+b","currency":"GBP","version":1,"limit":"10",
+              "requestId":key.uuidString,"reason":"ACCOUNT_REVIEW","reviewToken":try XCTUnwrap(row.reviewToken)])
+        RegistrationURLProtocol.install(host) { _ in (200,corrupt) }
+        do { _ = try await client.saveOrderLimit(row,limit:"10",reason:.accountReview,key:key,origin:origin); XCTFail() }
+        catch { XCTAssertTrue(error is AppError) }
+        var unsigned=APIEndpoint(path:AdminCustomerDirectoryClient.orderLimitPath,method:.post,requiresOrganization:true)
+        unsigned.customerMatchContext=origin
+        do { let _: CustomerOrderLimitReceipt = try await net.send(unsigned,body:["limit":"10"]); XCTFail() }
+        catch { XCTAssertEqual(error as? APICommandError,.invalidRequest) }
+    }
+    #endif
 }

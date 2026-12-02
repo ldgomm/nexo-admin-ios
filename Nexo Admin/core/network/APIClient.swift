@@ -300,6 +300,21 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             requestTokens = nil
         }
         let selectedOrganization = organizationSelectionStore.selectedOrganizationId
+        if endpoint.path == AdminCustomerDirectoryClient.orderLimitPath {
+            guard endpoint.requiresAuth, endpoint.requiresOrganization, endpoint.branchId == nil, endpoint.headers.isEmpty else {
+                throw APICommandError.invalidRequest
+            }
+            switch endpoint.method {
+            case .get:
+                let q = endpoint.queryItems
+                guard body == nil, endpoint.readContext != nil, endpoint.customerMatchContext == nil, endpoint.idempotencyKey == nil,
+                      q.map(\.name) == ["customer","currency"], q[0].value.map(AdminCustomerDirectoryClient.validRef) == true,
+                      q[1].value.map(CustomerCreditReview.currencyCode) == true else { throw APICommandError.invalidRequest }
+            case .post:
+                guard body != nil, endpoint.customerMatchContext != nil else { throw APICommandError.invalidRequest }
+            default: throw APICommandError.invalidRequest
+            }
+        }
         if endpoint.path == AdminCustomerDirectoryClient.orderCreditPath {
             let params = endpoint.queryItems
             let names = params.map(\.name)
@@ -335,7 +350,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             try context.validate(tokens:requestTokens,organizationId:selectedOrganization)
         }
         if let context = endpoint.customerMatchContext {
-            guard [AdminCustomerDirectoryClient.separatePath,AdminCustomerDirectoryClient.mergePath,AdminCustomerDirectoryClient.statusPath,AdminCustomerDirectoryClient.detailsPath].contains(endpoint.path), endpoint.method == .post, body != nil,
+            guard [AdminCustomerDirectoryClient.separatePath,AdminCustomerDirectoryClient.mergePath,AdminCustomerDirectoryClient.statusPath,AdminCustomerDirectoryClient.detailsPath,AdminCustomerDirectoryClient.orderLimitPath].contains(endpoint.path), endpoint.method == .post, body != nil,
                   endpoint.requiresAuth, endpoint.requiresOrganization, endpoint.headers.isEmpty, endpoint.queryItems.isEmpty,
                   endpoint.branchId == nil, endpoint.catalogRevision == nil, endpoint.readContext == nil,
                   endpoint.inventoryAdjustmentContext == nil, endpoint.supplierRegistrationContext == nil,

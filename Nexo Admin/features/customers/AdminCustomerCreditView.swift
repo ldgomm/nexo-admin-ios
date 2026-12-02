@@ -41,6 +41,10 @@ struct AdminCustomerCreditView: View {
                         LabeledContent(
                             "Overdue (\(position.overdueCount))", value: "\(selected) \(position.overdue)")
                     }
+                    NavigationLink("Manage order credit limit") {
+                        AdminOrderCreditLimitView(reference:reference,client:client,origin:origin,initialCurrency:selected)
+                            .id([reference,origin.organizationId,origin.userId,origin.sessionId,selected])
+                    }
                     Section("Try a credit limit") {
                         TextField("Proposed limit in \(selected)", text: $limit).keyboardType(.decimalPad)
                         if !limit.isEmpty {
