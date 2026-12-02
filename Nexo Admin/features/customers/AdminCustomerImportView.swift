@@ -50,8 +50,14 @@ struct AdminCustomerImportView: View {
                     case .blocked:
                         let count=report.rows.filter { !$0.issues.isEmpty }.count
                         Text("\(count) of \(report.rows.count) rows need attention. Correct the file and preview it again.")
-                    case .registered:
-                        Text("\(report.rows.count) customer records are registered.")
+                    case .registered, .reversed:
+                        Text(report.state == .registered ? "\(report.rows.count) customer records are registered." : "This import has been reversed.")
+                        NavigationLink(report.state == .registered ? "Review import reversal" : "View reversal receipt") {
+                            AdminCustomerReversalView(client:client,origin:origin,source:report,allowed:allowed) { receipt in
+                                model.acceptReversal(receipt)
+                                if report.state == .registered { onRegistered() }
+                            }
+                        }
                         LabeledContent("Batch",value:report.batchId.uuidString.lowercased()).textSelection(.enabled)
                     }
                     Button("Save row report") {

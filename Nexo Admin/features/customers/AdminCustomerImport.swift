@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-enum AdminCustomerImportState: String, Decodable, Sendable { case ready = "READY", blocked = "BLOCKED", registered = "REGISTERED" }
+enum AdminCustomerImportState: String, Decodable, Sendable { case ready = "READY", blocked = "BLOCKED", registered = "REGISTERED", reversed = "REVERSED" }
 
 enum CustomerImportIssue: String, Decodable, Sendable, Hashable {
     case columns = "COLUMN_COUNT", control = "CONTROL_CHARACTER", name = "INVALID_NAME", kind = "INVALID_ID_TYPE", number = "INVALID_ID_NUMBER", mail = "INVALID_EMAIL"
@@ -63,7 +63,7 @@ struct AdminCustomerImportReport: Decodable, Sendable {
             guard !hasIssues, values.isEmpty, reviewToken.map(AdminCustomerDirectoryClient.validMatchToken) == true else { throw CustomerImportFailure.invalidReport }
         case .blocked:
             guard hasIssues, values.isEmpty, reviewToken == nil else { throw CustomerImportFailure.invalidReport }
-        case .registered:
+        case .registered, .reversed:
             guard !hasIssues, values.count == rows.count, reviewToken == nil else { throw CustomerImportFailure.invalidReport }
         }
     }
@@ -93,6 +93,8 @@ enum CustomerImportFailure: Error, LocalizedError {
                 return "Check the quotation marks in the record starting on line " + String(line) + "."
             }
             switch code {
+            case "CUSTOMER_IMPORT_ALREADY_REVERSED": return "This import has been reversed. Reopen the file to see its receipt."
+            case "CUSTOMER_IMPORT_REVERSAL_CHANGED": return "The reversal review changed. Refresh it to check the affected customers."
             case "CUSTOMER_IMPORT_SIZE": return "Choose a CSV no larger than 256 KiB."
             case "CUSTOMER_IMPORT_HEADER": return "Use the template header. The email column is optional."
             case "CUSTOMER_IMPORT_ENCODING": return "Save the CSV as UTF-8 without null characters."

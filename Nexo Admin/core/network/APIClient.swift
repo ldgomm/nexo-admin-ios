@@ -301,8 +301,9 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
         }
         let selectedOrganization = organizationSelectionStore.selectedOrganizationId
         if let context = endpoint.customerImportContext {
-            let preview = endpoint.path == AdminCustomerDirectoryClient.importPreviewPath
-            guard (preview || endpoint.path == AdminCustomerDirectoryClient.importRegisterPath), endpoint.method == .post, body != nil,
+            let preview = [AdminCustomerDirectoryClient.importPreviewPath,AdminCustomerDirectoryClient.reversalPreviewPath].contains(endpoint.path)
+            let command = [AdminCustomerDirectoryClient.importRegisterPath,AdminCustomerDirectoryClient.reverseImportPath].contains(endpoint.path)
+            guard (preview || command), endpoint.method == .post, body != nil,
                   endpoint.requiresAuth, endpoint.requiresOrganization, endpoint.headers.isEmpty, endpoint.queryItems.isEmpty,
                   endpoint.branchId == nil, endpoint.catalogRevision == nil, endpoint.readContext == nil, endpoint.bodylessCommandContext == nil,
                   endpoint.customerMatchContext == nil, endpoint.inventoryAdjustmentContext == nil, endpoint.supplierRegistrationContext == nil,

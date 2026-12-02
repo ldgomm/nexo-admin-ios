@@ -50,6 +50,14 @@ final class AdminCustomerImportModel: ObservableObject {
             else { ambiguous=true; message="The receipt could not be confirmed. Retry this same file to recover the result." }
         }
     }
+    func acceptReversal(_ receipt: AdminCustomerReversalReport) {
+        guard let old=report, receipt.state == .reversed,
+              (try? receipt.validate(batch:old.batchId,digest:old.sourceSHA256)) != nil,
+              (try? receipt.verifySourceRows(old)) != nil else { return }
+        report=AdminCustomerImportReport(state:.reversed,sourceSHA256:old.sourceSHA256,batchId:old.batchId,
+                                         template:old.template,reviewToken:nil,rows:old.rows)
+        file=nil; ambiguous=false; message=nil
+    }
     private func clear(_ text: String) { report=nil; file=nil; ambiguous=false; message=text }
     private static func message(for error: Error) -> String {
         if let f=error as? CustomerImportFailure { return f.errorDescription ?? "Check the import file." }
