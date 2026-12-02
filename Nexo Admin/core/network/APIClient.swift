@@ -137,6 +137,8 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             )
         } catch let commandError as APICommandError {
             throw commandError
+        } catch let importError as CustomerImportFailure {
+            throw importError
         } catch let mergeError as CustomerMergeConflict {
             throw mergeError
         } catch let matchError as CustomerMatchRequestError {
@@ -184,6 +186,11 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             if endpoint.bodylessCommandContext != nil,
                !(200..<300).contains(httpResponse.statusCode), httpResponse.statusCode != 401 {
                 throw APICommandError.rejected(httpResponse.statusCode)
+            }
+            if endpoint.customerImportContext != nil, [400,409,413].contains(httpResponse.statusCode) {
+                let code = httpResponse.statusCode == 413 ? "CUSTOMER_IMPORT_SIZE" : (decodeAPIError(data).error ?? "")
+                if code == "CUSTOMER_IMPORT_BUSY" { throw CustomerImportFailure.busy }
+                throw CustomerImportFailure.rejected(code)
             }
             if endpoint.customerMatchContext != nil, [400,409].contains(httpResponse.statusCode) {
                 if httpResponse.statusCode == 409 && decodeAPIError(data).error == "CUSTOMER_MATCH_RETRY" {
@@ -257,6 +264,8 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             throw supplierError
         } catch let commandError as APICommandError {
             throw commandError
+        } catch let importError as CustomerImportFailure {
+            throw importError
         } catch let mergeError as CustomerMergeConflict {
             throw mergeError
         } catch let matchError as CustomerMatchRequestError {
@@ -291,6 +300,16 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             requestTokens = nil
         }
         let selectedOrganization = organizationSelectionStore.selectedOrganizationId
+        if let context = endpoint.customerImportContext {
+            let preview = endpoint.path == AdminCustomerDirectoryClient.importPreviewPath
+            guard (preview || endpoint.path == AdminCustomerDirectoryClient.importRegisterPath), endpoint.method == .post, body != nil,
+                  endpoint.requiresAuth, endpoint.requiresOrganization, endpoint.headers.isEmpty, endpoint.queryItems.isEmpty,
+                  endpoint.branchId == nil, endpoint.catalogRevision == nil, endpoint.readContext == nil, endpoint.bodylessCommandContext == nil,
+                  endpoint.customerMatchContext == nil, endpoint.inventoryAdjustmentContext == nil, endpoint.supplierRegistrationContext == nil,
+                  endpoint.supplierChangeContext == nil, preview ? endpoint.idempotencyKey == nil : endpoint.idempotencyKey.flatMap(UUID.init(uuidString:)) != nil
+            else { throw APICommandError.invalidRequest }
+            try context.validate(tokens:requestTokens,organizationId:selectedOrganization)
+        }
         if let context = endpoint.customerMatchContext {
             guard [AdminCustomerDirectoryClient.separatePath,AdminCustomerDirectoryClient.mergePath].contains(endpoint.path), endpoint.method == .post, body != nil,
                   endpoint.requiresAuth, endpoint.requiresOrganization, endpoint.headers.isEmpty, endpoint.queryItems.isEmpty,
@@ -382,7 +401,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             request.cachePolicy = .reloadIgnoringLocalCacheData
         }
         if endpoint.inventoryAdjustmentContext != nil || endpoint.supplierRegistrationContext != nil ||
-            endpoint.supplierChangeContext != nil || endpoint.customerMatchContext != nil {
+            endpoint.supplierChangeContext != nil || endpoint.customerMatchContext != nil || endpoint.customerImportContext != nil {
             request.cachePolicy = .reloadIgnoringLocalCacheData
         }
         request.setValue("NexoAdminIOS", forHTTPHeaderField: APIRequestHeaders.clientApp)

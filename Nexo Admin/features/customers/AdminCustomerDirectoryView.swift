@@ -20,6 +20,11 @@ struct AdminCustomerDirectoryView: View {
 
     var body: some View {
         List {
+            if canDecide {
+                NavigationLink("Import customer CSV") {
+                    AdminCustomerImportView(client:client,origin:origin,allowed:canDecide) { Task { await load() } }
+                }
+            }
             Picker("Status", selection: $filter.status) {
                 Text("All current").tag(nil as AdminCustomerStatus?)
                 ForEach(AdminCustomerStatus.allCases, id: \.self) { status in
