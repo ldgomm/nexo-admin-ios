@@ -26,7 +26,7 @@ struct AdminBusinessHomeView: View {
     @State private var selectedFocus: AdminBusinessHomeFocus = .setup
 
     private let businessHomePermissions: Set<String> = [
-        PermissionCatalog.organizationView
+        PermissionCatalog.organizationView, "business.full_access"
     ]
 
     private let catalogPermissions: Set<String> = [
@@ -36,7 +36,7 @@ struct AdminBusinessHomeView: View {
     ]
 
     private let inventoryPermissions: Set<String> = [
-        PermissionCatalog.inventoryView
+        PermissionCatalog.inventoryView, "business.inventory.view", "business.full_access"
     ]
 
     init(

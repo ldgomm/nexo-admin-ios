@@ -8,6 +8,7 @@
 import Foundation
 
 struct RemoteAdminInventoryRepository: AdminInventoryRepository {
+    var warehouseRegistration: AdminWarehouseRegistrationClient? { api.warehouseRegistration }
     let api: AdminInventoryAPI
     let adjustmentJournal: AdminInventoryAdjustmentJournal
 

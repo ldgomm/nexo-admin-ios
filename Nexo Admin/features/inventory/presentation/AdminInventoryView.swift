@@ -227,6 +227,14 @@ private struct InventoryWarehousePicker: View {
                     if model.selectedWarehouse == nil { Image(systemName: "checkmark") }
                 }
             }
+            if let client = model.warehouseRegistration, let origin = try? client.context(),
+               let branch = model.branches.first(where: { $0.id == model.selectedBranchId && $0.status == .active }) {
+                NavigationLink("Nueva bodega") {
+                    AdminWarehouseRegistrationView(branchId:branch.id,branchName:branch.name,client:client,origin:origin) {
+                        await model.loadWarehouses()
+                    }.id([branch.id,origin.organizationId,origin.userId,origin.sessionId])
+                }
+            }
             switch model.warehouseDirectory {
             case .loading:
                 ProgressView("Cargando bodegas…")

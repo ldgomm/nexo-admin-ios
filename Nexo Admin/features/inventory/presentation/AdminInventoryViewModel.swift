@@ -84,8 +84,12 @@ class AdminInventoryViewModel: ObservableObject {
         selectedActivityId = activeActivities.first?.id ?? ""
     }
 
+    var warehouseRegistration: AdminWarehouseRegistrationClient? {
+        permissions.contains("business.full_access") ? repository.warehouseRegistration : nil
+    }
+
     var canView: Bool {
-        canAny([PermissionCatalog.inventoryView])
+        canAny([PermissionCatalog.inventoryView,"business.inventory.view","business.full_access"])
     }
 
     var canAdjust: Bool {

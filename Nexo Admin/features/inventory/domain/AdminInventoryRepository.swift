@@ -8,6 +8,7 @@
 import Foundation
 
 protocol AdminInventoryRepository: Sendable {
+    var warehouseRegistration: AdminWarehouseRegistrationClient? { get }
     func listTrackedUnits(scope: AdminInventoryUnitScope, branchId: String, warehouseId: String) async throws -> [AdminInventoryTrackedUnit]
     func listLots(balanceId: String, branchId: String, warehouseId: String) async throws -> [AdminInventoryLot]
     func listWarehouses(branchId: String) async throws -> [AdminInventoryWarehouse]
@@ -24,6 +25,7 @@ protocol AdminInventoryRepository: Sendable {
     ) async throws -> AdminInventoryDownloadedFile
 }
 extension AdminInventoryRepository {
+    var warehouseRegistration: AdminWarehouseRegistrationClient? { nil }
     func downloadConsolidatedKardex(
         branchId: String, activityId: String, from: String, to: String,
         warehouseId: String?, movementType: String?
