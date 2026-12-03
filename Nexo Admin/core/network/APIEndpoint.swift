@@ -24,12 +24,12 @@ struct APIEndpoint: Sendable {
     var supplierRegistrationContext: APICommandContext? = nil
     var supplierChangeContext: APICommandContext? = nil
 
-    var warehouseRegistrationContext: APICommandContext? = nil
+    var warehouseCommandContext: APICommandContext? = nil
     var customerImportContext: APICommandContext? = nil
     var customerMatchContext: APICommandContext? = nil
 
     var frozenContext: APICommandContext? {
-        if let warehouseRegistrationContext { return warehouseRegistrationContext }
+        if let warehouseCommandContext { return warehouseCommandContext }
         if let customerImportContext { return customerImportContext }
         if let customerMatchContext { return customerMatchContext }
         return bodylessCommandContext ?? readContext ?? inventoryAdjustmentContext ?? supplierRegistrationContext ?? supplierChangeContext

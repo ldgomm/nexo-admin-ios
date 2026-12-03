@@ -42,7 +42,7 @@ import Foundation
             receipt = try await client.register(intent.preview,draft:intent.draft,key:intent.key,origin:origin)
             self.intent = nil; uncertain = false
         } catch {
-            if error is WarehouseRegistrationFailure || error is APICommandError ||
+            if error is WarehouseCommandFailure || error is APICommandError ||
                 error as? AppError == .forbidden || error as? AppError == .unauthorized || error as? AppError == .notFound {
                 self.intent = nil; uncertain = false
                 message = "La revisión o el acceso cambió. Revisa de nuevo los datos de la bodega."

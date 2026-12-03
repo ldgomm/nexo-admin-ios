@@ -48,31 +48,20 @@ struct WarehouseRegistrationReceipt: Decodable, Sendable {
     let requestId: UUID
 }
 
-enum WarehouseRegistrationFailure: Error, Sendable { case conflict, invalid }
+enum WarehouseCommandFailure: Error, Sendable { case conflict, invalid }
 
 struct AdminWarehouseRegistrationClient: Sendable {
     static let path = "/api/v1/admin/inventory/warehouses"
     static let previewPath = path + "/preview"
     let apiClient: APIClient
 
-    static func isRoute(_ value: String) -> Bool { value == path || value == previewPath }
+    private var transport: AdminWarehouseCommandTransport { .init(apiClient:apiClient) }
 
-    func context() throws -> APICommandContext {
-        guard let provider = apiClient as? APIReadContextProviding else { throw APICommandError.invalidRequest }
-        return try provider.currentReadContext()
-    }
-
-    private func check(_ origin: APICommandContext) throws {
-        guard try context() == origin else { throw APICommandError.contextChanged }
-    }
+    func context() throws -> APICommandContext { try transport.context() }
 
     func preview(_ draft: WarehouseRegistrationDraft, origin: APICommandContext) async throws -> WarehouseRegistrationPreview {
-        try check(origin)
         guard draft.valid else { throw APICommandError.invalidRequest }
-        var endpoint = APIEndpoint(path:Self.previewPath,method:.post,requiresOrganization:true)
-        endpoint.warehouseRegistrationContext = origin
-        let preview: WarehouseRegistrationPreview = try await apiClient.send(endpoint,body:draft)
-        try check(origin)
+        let preview: WarehouseRegistrationPreview = try await transport.send(Self.previewPath,body:draft,origin:origin)
         guard preview.matches(draft) else { throw AppError.decoding("No se pudo verificar la revisión de la bodega.") }
         return preview
     }
@@ -84,13 +73,9 @@ struct AdminWarehouseRegistrationClient: Sendable {
 
     func register(_ preview: WarehouseRegistrationPreview, draft: WarehouseRegistrationDraft, key: UUID,
                   origin: APICommandContext) async throws -> WarehouseRegistrationReceipt {
-        try check(origin)
         guard preview.matches(draft), preview.available, let token = preview.reviewToken else { throw APICommandError.invalidRequest }
         let command = Command(branchId:draft.branchId,code:draft.code,name:draft.name,reviewToken:token)
-        var endpoint = APIEndpoint(path:Self.path,method:.post,requiresOrganization:true,idempotencyKey:key.uuidString.lowercased())
-        endpoint.warehouseRegistrationContext = origin
-        let receipt: WarehouseRegistrationReceipt = try await apiClient.send(endpoint,body:command)
-        try check(origin)
+        let receipt: WarehouseRegistrationReceipt = try await transport.send(Self.path,body:command,key:key,origin:origin)
         guard receipt.branchId == draft.branchId, receipt.code == draft.code, receipt.name == draft.name,
               receipt.timezoneId == preview.timezoneId, !receipt.isDefault, receipt.reviewToken == token, receipt.requestId == key,
               receipt.warehouseId.hasPrefix("wh_"), let id = UUID(uuidString:String(receipt.warehouseId.dropFirst(3))),

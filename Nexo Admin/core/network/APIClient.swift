@@ -147,7 +147,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             throw appError
         } catch {
             if AdminCustomerDirectoryClient.isCustomerRoute(endpoint.path) { throw AppError.transport("Could not connect to the customer directory.") }
-            if AdminWarehouseRegistrationClient.isRoute(endpoint.path) { throw AppError.transport("No se recibió la respuesta de bodega.") }
+            if AdminWarehouseCommandRoute.contains(endpoint.path) { throw AppError.transport("No se recibió la respuesta de bodega.") }
             if isPurchaseRecordRead(endpoint.path) { throw AppError.transport("Could not connect to purchasing.") }
             if isSupplierDirectory(endpoint.path) { throw AppError.transport("No se pudo conectar con el directorio de proveedores.") }
             #if DEBUG
@@ -188,8 +188,8 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
                !(200..<300).contains(httpResponse.statusCode), httpResponse.statusCode != 401 {
                 throw APICommandError.rejected(httpResponse.statusCode)
             }
-            if endpoint.warehouseRegistrationContext != nil, [400,409].contains(httpResponse.statusCode) {
-                throw httpResponse.statusCode == 409 ? WarehouseRegistrationFailure.conflict : WarehouseRegistrationFailure.invalid
+            if endpoint.warehouseCommandContext != nil, [400,409].contains(httpResponse.statusCode) {
+                throw httpResponse.statusCode == 409 ? WarehouseCommandFailure.conflict : WarehouseCommandFailure.invalid
             }
             if endpoint.customerImportContext != nil, [400,409,413].contains(httpResponse.statusCode) {
                 let code = httpResponse.statusCode == 413 ? "CUSTOMER_IMPORT_SIZE" : (decodeAPIError(data).error ?? "")
@@ -237,7 +237,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             do {
                 return try decoder.decode(Response.self, from: data)
             } catch {
-                if AdminWarehouseRegistrationClient.isRoute(endpoint.path) { throw AppError.decoding("No se pudo verificar la respuesta de bodega.") }
+                if AdminWarehouseCommandRoute.contains(endpoint.path) { throw AppError.decoding("No se pudo verificar la respuesta de bodega.") }
                 if AdminCustomerDirectoryClient.isCustomerRoute(endpoint.path) { throw AppError.decoding("Could not read the customer directory.") }
                 if isPurchaseRecordRead(endpoint.path) { throw AppError.decoding("Could not read the purchase record.") }
                 if isSupplierDirectory(endpoint.path) {
@@ -261,7 +261,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
                 
                 throw AppError.decoding(error.localizedDescription)
             }
-        } catch let warehouseError as WarehouseRegistrationFailure {
+        } catch let warehouseError as WarehouseCommandFailure {
             throw warehouseError
         } catch let termsError as AdminSupplierTermsError {
             throw termsError
@@ -281,7 +281,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             throw appError
         } catch {
             if AdminCustomerDirectoryClient.isCustomerRoute(endpoint.path) { throw AppError.transport("Could not connect to the customer directory.") }
-            if AdminWarehouseRegistrationClient.isRoute(endpoint.path) { throw AppError.transport("No se recibió la respuesta de bodega.") }
+            if AdminWarehouseCommandRoute.contains(endpoint.path) { throw AppError.transport("No se recibió la respuesta de bodega.") }
             if isPurchaseRecordRead(endpoint.path) { throw AppError.transport("Could not connect to purchasing.") }
             if isSupplierDirectory(endpoint.path) { throw AppError.transport("No se pudo conectar con el directorio de proveedores.") }
             #if DEBUG
@@ -308,14 +308,14 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             requestTokens = nil
         }
         let selectedOrganization = organizationSelectionStore.selectedOrganizationId
-        if AdminWarehouseRegistrationClient.isRoute(endpoint.path) || endpoint.warehouseRegistrationContext != nil {
-            guard AdminWarehouseRegistrationClient.isRoute(endpoint.path), let origin = endpoint.warehouseRegistrationContext,
+        if AdminWarehouseCommandRoute.contains(endpoint.path) || endpoint.warehouseCommandContext != nil {
+            guard AdminWarehouseCommandRoute.contains(endpoint.path), let origin = endpoint.warehouseCommandContext,
                   endpoint.method == .post, body != nil, endpoint.requiresAuth, endpoint.requiresOrganization,
                   endpoint.queryItems.isEmpty, endpoint.headers.isEmpty, endpoint.branchId == nil, endpoint.catalogRevision == nil,
                   endpoint.readContext == nil, endpoint.bodylessCommandContext == nil, endpoint.inventoryAdjustmentContext == nil,
                   endpoint.customerImportContext == nil, endpoint.customerMatchContext == nil, endpoint.supplierChangeContext == nil,
                   endpoint.supplierRegistrationContext == nil else { throw APICommandError.invalidRequest }
-            if endpoint.path == AdminWarehouseRegistrationClient.previewPath {
+            if AdminWarehouseCommandRoute.isPreview(endpoint.path) {
                 guard endpoint.idempotencyKey == nil else { throw APICommandError.invalidRequest }
             } else {
                 guard let key = endpoint.idempotencyKey, UUID(uuidString:key)?.uuidString.lowercased() == key else {
@@ -469,7 +469,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
         } else {
             request.cachePolicy = .reloadIgnoringLocalCacheData
         }
-        if endpoint.warehouseRegistrationContext != nil || endpoint.inventoryAdjustmentContext != nil || endpoint.supplierRegistrationContext != nil ||
+        if endpoint.warehouseCommandContext != nil || endpoint.inventoryAdjustmentContext != nil || endpoint.supplierRegistrationContext != nil ||
             endpoint.supplierChangeContext != nil || endpoint.customerMatchContext != nil || endpoint.customerImportContext != nil {
             request.cachePolicy = .reloadIgnoringLocalCacheData
         }
@@ -593,7 +593,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
         print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
         print("➡️ API REQUEST")
         print("METHOD:", request.httpMethod ?? "")
-        if AdminWarehouseRegistrationClient.isRoute(path) || isPurchaseRecordRead(path) || AdminCustomerDirectoryClient.isCustomerRoute(path) { return }
+        if AdminWarehouseCommandRoute.contains(path) || isPurchaseRecordRead(path) || AdminCustomerDirectoryClient.isCustomerRoute(path) { return }
         if isSupplierDirectory(path) {
             print("Recurso: proveedores")
             return
@@ -618,7 +618,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
     private func debugPrintResponse(data: Data, httpResponse: HTTPURLResponse, urlRequest: URLRequest, path: String) {
         print("⬅️ API RESPONSE")
         print("STATUS:", httpResponse.statusCode)
-        if AdminWarehouseRegistrationClient.isRoute(path) || isPurchaseRecordRead(path) || AdminCustomerDirectoryClient.isCustomerRoute(path) { return }
+        if AdminWarehouseCommandRoute.contains(path) || isPurchaseRecordRead(path) || AdminCustomerDirectoryClient.isCustomerRoute(path) { return }
         if isSupplierDirectory(path) {
             print("Recurso: proveedores", "BYTES:", data.count)
             return

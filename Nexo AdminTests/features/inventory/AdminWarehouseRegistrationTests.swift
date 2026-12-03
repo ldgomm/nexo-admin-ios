@@ -23,7 +23,7 @@ private final class WarehouseRegistrationHTTP: APIClient, APIReadContextProvidin
             response.merge(previewFields) { _,v in v }
         } else {
             if lost { lost=false; throw AppError.transport("Lost receipt") }
-            if reject { throw WarehouseRegistrationFailure.conflict }
+            if reject { throw WarehouseCommandFailure.conflict }
             response["requestId"]=ep.idempotencyKey; response["isDefault"]=false; response["warehouseId"]=warehouse
             response.merge(receiptFields) { _,v in v }
         }
@@ -62,7 +62,7 @@ private final class WarehouseRegistrationHTTP: APIClient, APIReadContextProvidin
         let count=http.sent.count
         do { _ = try await client.preview(draft,origin:http.scope); XCTFail() } catch {}
         XCTAssertEqual(http.sent.count,count)
-        XCTAssertEqual(http.sent.first?.0.warehouseRegistrationContext,http.scope)
+        XCTAssertEqual(http.sent.first?.0.warehouseCommandContext,http.scope)
         XCTAssertEqual(Set(try XCTUnwrap(http.sent.first).1.keys),["branchId","code","name"])
     }
 
@@ -147,12 +147,12 @@ private final class WarehouseRegistrationHTTP: APIClient, APIReadContextProvidin
         let receipt=try await client.register(checked,draft:draft,key:key,origin:origin)
         XCTAssertEqual(receipt.requestId,key)
         var unsigned=APIEndpoint(path:AdminWarehouseRegistrationClient.path,method:.post,requiresOrganization:true)
-        unsigned.warehouseRegistrationContext=origin
+        unsigned.warehouseCommandContext=origin
         do { let _: WarehouseRegistrationReceipt=try await net.send(unsigned,body:draft);XCTFail() }
         catch { XCTAssertEqual(error as? APICommandError,.invalidRequest) }
         RegistrationURLProtocol.install(host) { _ in (409,Data(#"{"error":"WAREHOUSE_CODE_IN_USE"}"#.utf8)) }
         do { _=try await client.register(checked,draft:draft,key:key,origin:origin);XCTFail() }
-        catch { XCTAssertTrue(error is WarehouseRegistrationFailure) }
+        catch { XCTAssertTrue(error is WarehouseCommandFailure) }
     }
     #endif
 }
