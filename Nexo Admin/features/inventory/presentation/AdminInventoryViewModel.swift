@@ -88,6 +88,11 @@ class AdminInventoryViewModel: ObservableObject {
         permissions.contains("business.full_access") ? repository.warehouseRegistration : nil
     }
 
+    var assignedWarehouseLocation: WarehousePhysicalReader? {
+        guard canView, !permissions.contains("business.full_access"), let transport = repository.warehouseRegistration else { return nil }
+        return WarehousePhysicalReader(apiClient: transport.apiClient, access: .assignment)
+    }
+
     var canView: Bool {
         canAny([PermissionCatalog.inventoryView,"business.inventory.view","business.full_access"])
     }

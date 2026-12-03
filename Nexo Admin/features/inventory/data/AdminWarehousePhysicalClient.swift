@@ -59,6 +59,29 @@ struct WarehousePhysicalReceipt: Decodable, Sendable {
     let previous, applied: WarehousePhysicalAddress
 }
 
+struct WarehousePhysicalReader: Sendable {
+    enum Access: Sendable { case administration, assignment }
+    static let assignedPath = "/api/v1/business/inventory/warehouses/physical-location"
+    let apiClient: APIClient
+    let access: Access
+
+    var path: String { access == .assignment ? Self.assignedPath : AdminWarehousePhysicalClient.readPath }
+    func context() throws -> APICommandContext { try AdminWarehouseCommandTransport(apiClient: apiClient).context() }
+
+    func read(_ choice: WarehouseDefaultSelection, origin: APICommandContext) async throws -> WarehousePhysicalSnapshot {
+        guard choice.valid else { throw APICommandError.invalidRequest }
+        guard try context() == origin else { throw APICommandError.contextChanged }
+        var endpoint = APIEndpoint(path: path, method: .get, queryItems: [
+            .init(name:"branchId",value:choice.branchId), .init(name:"warehouseId",value:choice.warehouseId)
+        ], requiresOrganization: true)
+        endpoint.readContext = origin
+        let value: WarehousePhysicalSnapshot = try await apiClient.send(endpoint)
+        guard try context() == origin else { throw APICommandError.contextChanged }
+        guard value.matches(choice) else { throw AppError.decoding("No se pudo verificar la ubicación de la bodega.") }
+        return value
+    }
+}
+
 struct AdminWarehousePhysicalClient: Sendable {
     static let readPath = "/api/v1/admin/inventory/warehouses/physical-location"
     static let updatePath = readPath + "/update"
@@ -68,16 +91,7 @@ struct AdminWarehousePhysicalClient: Sendable {
     func context() throws -> APICommandContext { try transport.context() }
 
     func read(_ choice: WarehouseDefaultSelection, origin: APICommandContext) async throws -> WarehousePhysicalSnapshot {
-        guard choice.valid else { throw APICommandError.invalidRequest }
-        guard try context() == origin else { throw APICommandError.contextChanged }
-        var endpoint = APIEndpoint(path: Self.readPath, method: .get, queryItems: [
-            .init(name:"branchId",value:choice.branchId), .init(name:"warehouseId",value:choice.warehouseId)
-        ], requiresOrganization: true)
-        endpoint.readContext = origin
-        let value: WarehousePhysicalSnapshot = try await apiClient.send(endpoint)
-        guard try context() == origin else { throw APICommandError.contextChanged }
-        guard value.matches(choice) else { throw AppError.decoding("No se pudo verificar la ubicación de la bodega.") }
-        return value
+        try await WarehousePhysicalReader(apiClient: apiClient, access: .administration).read(choice, origin: origin)
     }
 
     private func fields(_ choice: WarehouseDefaultSelection, _ address: WarehousePhysicalAddress) -> [String:String] {

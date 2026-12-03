@@ -598,7 +598,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
     }
     
     private func isWarehouseRead(_ path: String) -> Bool {
-        path == AdminWarehouseAccessClient.path || path == AdminWarehousePhysicalClient.readPath
+        path == AdminWarehouseAccessClient.path || path == AdminWarehousePhysicalClient.readPath || path == WarehousePhysicalReader.assignedPath
     }
 
     private func isWarehouseResource(_ path: String) -> Bool {

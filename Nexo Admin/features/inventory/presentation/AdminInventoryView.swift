@@ -114,6 +114,16 @@ struct AdminInventoryView: View {
                     LabeledContent("Bodega", value: viewModel.selectedWarehouse?.name ?? "Todas")
                 }
 
+                if let warehouse = viewModel.selectedWarehouse, warehouse.branchId == viewModel.selectedBranchId,
+                   let reader = viewModel.assignedWarehouseLocation, let origin = try? reader.context() {
+                    NavigationLink("Ver ubicación de la bodega") {
+                        AdminAssignedWarehouseLocationView(inventory: viewModel,
+                            selection: .init(branchId: warehouse.branchId, warehouseId: warehouse.id),
+                            reader: reader, origin: origin)
+                            .id([warehouse.branchId,warehouse.id,origin.organizationId,origin.userId,origin.sessionId])
+                    }
+                }
+
                 TextField("Producto, SKU o código", text: $viewModel.query)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()

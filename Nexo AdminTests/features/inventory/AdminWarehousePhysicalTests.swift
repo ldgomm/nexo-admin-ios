@@ -10,6 +10,7 @@ private final class PhysicalHTTP: APIClient, APIInventoryContextProviding, @unch
     var switched=false, switchAfter=false, failReceipt=false, deny=false, conflict=false
     var state="ABSENT", current=["aisle":"","bin":""]
     var overrides:[String:Any]=[:], receipts:[String:Data]=[:]
+    var afterRead: (@Sendable () async -> Void)?
     var sent:[(APIEndpoint,[String:String])]=[]
     var updates=0
     func currentReadContext() throws -> APICommandContext { switched ? .init(organizationId:"otra",userId:"u",sessionId:"t") : origin }
@@ -22,6 +23,7 @@ private final class PhysicalHTTP: APIClient, APIInventoryContextProviding, @unch
     func send<R:Decodable & Sendable>(_ e:APIEndpoint) async throws -> R {
         sent.append((e,[:])); if deny { throw AppError.forbidden }
         if switchAfter { switched=true }
+        await afterRead?()
         return try decode(snapshot)
     }
     func send<B:Encodable & Sendable,R:Decodable & Sendable>(_ e:APIEndpoint,body:B) async throws -> R {
@@ -181,6 +183,116 @@ private final class PhysicalHTTP: APIClient, APIInventoryContextProviding, @unch
         _=try await client.read(fixture.choice,origin:origin)
         let review=try await client.preview(fixture.choice,address:target,origin:origin)
         let saved=try await client.confirm(review,key:key,origin:origin); XCTAssertEqual(saved.applied,target)
+    }
+    #endif
+}
+
+@MainActor final class AdminAssignedWarehouseLocationTests: XCTestCase {
+    func testAssignedLocationUsesOnlyThePersonalReadRouteAndTheSelectedPair() async throws {
+        let http=PhysicalHTTP(), reader=WarehousePhysicalReader(apiClient:http,access:.assignment)
+        let row=try await reader.read(http.choice,origin:http.origin)
+        XCTAssertEqual(row.selection,http.choice)
+        let request=try XCTUnwrap(http.sent.first?.0)
+        XCTAssertEqual(request.path,"/api/v1/business/inventory/warehouses/physical-location")
+        XCTAssertTrue(AdminWarehouseAccessClient.accepts(request,hasBody:false,matching:WarehousePhysicalReader.assignedPath))
+        XCTAssertEqual(request.queryItems.map(\.value),[http.choice.branchId,http.choice.warehouseId])
+        XCTAssertEqual(request.readContext,http.origin); XCTAssertNil(request.warehouseCommandContext)
+        XCTAssertEqual(http.sent.count,1); XCTAssertEqual(http.updates,0)
+    }
+
+    func testAssignedLocationCannotAddAnActorGrantOrCommandToTheRead() async throws {
+        let http=PhysicalHTTP(), reader=WarehousePhysicalReader(apiClient:http,access:.assignment)
+        _ = try await reader.read(http.choice,origin:http.origin)
+        let valid=try XCTUnwrap(http.sent.first?.0)
+        XCTAssertFalse(AdminWarehouseAccessClient.accepts(valid,hasBody:true,matching:reader.path))
+        for mutate: (inout APIEndpoint) -> Void in [
+            { $0.queryItems.append(.init(name:"actorId",value:"someone")) },
+            { $0.queryItems.append(.init(name:"locationId",value:"area")) },
+            { $0.warehouseCommandContext=http.origin }, { $0.idempotencyKey=UUID().uuidString },
+            { $0.requiresAuth = false }, { $0.readContext=nil }, { $0.headers=["X-Branch-Id":"other"] }
+        ] {
+            var modified=valid; mutate(&modified)
+            XCTAssertFalse(AdminWarehouseAccessClient.accepts(modified,hasBody:false,matching:reader.path))
+        }
+        let model=AdminAssignedWarehouseLocationModel()
+        await model.load(http.choice,reader:.init(apiClient:http,access:.administration),origin:http.origin)
+        guard case .denied=model.state else { return XCTFail("Se usó la ruta administrativa en la consulta personal") }
+        XCTAssertEqual(http.sent.count,1)
+    }
+
+    func testAssignedLocationValidatesTheOriginAndClearsMismatchedWarehouseData() async throws {
+        let http=PhysicalHTTP(), reader=WarehousePhysicalReader(apiClient:http,access:.assignment)
+        let model=AdminAssignedWarehouseLocationModel()
+        http.switchAfter=true
+        for _ in 0..<2 {
+            do { _=try await reader.read(http.choice,origin:http.origin); XCTFail("Se aceptó otra sesión") }
+            catch { XCTAssertEqual(error as? APICommandError,.contextChanged) }
+        }
+        XCTAssertEqual(http.sent.count,1)
+        http.switchAfter=false; http.switched=false
+        for fields:[String:Any] in [["branchId":"other"],["warehouseId":"other"],["state":"UNAVAILABLE","address":["aisle":"X","bin":"Y"]]] {
+            http.overrides=fields
+            await model.load(http.choice,reader:reader,origin:http.origin)
+            guard case .failed=model.state else { return XCTFail("Se mostró una ficha incompatible") }
+        }
+    }
+
+    func testAssignedLocationRefetchesOnRevocationAndDiscardsAnInterruptedResponse() async throws {
+        let http=PhysicalHTTP(), reader=WarehousePhysicalReader(apiClient:http,access:.assignment)
+        let model=AdminAssignedWarehouseLocationModel()
+        http.state="ACTIVE"; http.current=["aisle":"A","bin":"1"]
+        await model.load(http.choice,reader:reader,origin:http.origin)
+        guard case .ready(let row)=model.state else { return XCTFail("Falta la ubicación autorizada") }
+        XCTAssertEqual(row.address.aisle,"A")
+        http.deny=true
+        await model.load(http.choice,reader:reader,origin:http.origin)
+        guard case .denied=model.state else { return XCTFail("Quedó información en pantalla tras perder el permiso") }
+        http.deny=false; http.afterRead = { await model.clear() }
+        await model.load(http.choice,reader:reader,origin:http.origin)
+        guard case .loading=model.state else { return XCTFail("Una consulta anterior restauró la ficha") }
+        XCTAssertEqual(http.updates,0)
+    }
+
+    func testAssignedLocationDistinguishesMissingAndUnavailableMetadataFromDeniedAccess() async throws {
+        let http=PhysicalHTTP(), reader=WarehousePhysicalReader(apiClient:http,access:.assignment)
+        let model=AdminAssignedWarehouseLocationModel()
+        for state in ["ABSENT","UNAVAILABLE"] {
+            http.state=state
+            await model.load(http.choice,reader:reader,origin:http.origin)
+            guard case .ready(let row)=model.state else { return XCTFail("No se mostró el estado de la ficha") }
+            XCTAssertEqual(row.state.rawValue,state); XCTAssertEqual(row.address,.empty)
+        }
+        do { _=try await reader.read(.init(branchId:" ",warehouseId:"W"),origin:http.origin); XCTFail() }
+        catch { XCTAssertEqual(error as? APICommandError,.invalidRequest) }
+        XCTAssertEqual(http.sent.count,2)
+    }
+
+    #if canImport(UIKit)
+    func testAssignedLocationUsesAuthenticatedUncachedTransportWithoutAWriteOrActorHeader() async throws {
+        let host=UUID().uuidString.lowercased()+".invalid", config=URLSessionConfiguration.ephemeral
+        config.protocolClasses=[RegistrationURLProtocol.self]
+        let session=URLSession(configuration:config)
+        defer { RegistrationURLProtocol.install(host,nil); session.invalidateAndCancel() }
+        let tokens=SessionTokens(accessToken:"fixture",accessTokenExpiresAt:"2099-01-01T00:00:00Z",refreshToken:"r",
+            refreshTokenExpiresAt:"2099-01-01T00:00:00Z",sessionId:"s",userId:"u",mustChangePassword:false)
+        let net=DefaultAPIClient(environment:.init(baseURL:try XCTUnwrap(URL(string:"https://"+host)),appName:"Admin",apiVersion:"v1",buildConfiguration:.debug),
+            session:session,tokenStore:InMemoryAuthTokenStore(tokens:tokens),organizationSelectionStore:InMemoryOrganizationSelectionStore(selectedOrganizationId:"org"),
+            tokenRefreshCoordinator:TokenRefreshCoordinator())
+        let fixture=PhysicalHTTP(), reader=WarehousePhysicalReader(apiClient:net,access:.assignment)
+        let data=try JSONSerialization.data(withJSONObject:fixture.snapshot)
+        RegistrationURLProtocol.install(host) { request in
+            XCTAssertEqual(request.httpMethod,"GET"); XCTAssertNil(request.httpBody)
+            XCTAssertEqual(request.value(forHTTPHeaderField:"Authorization"),"Bearer fixture")
+            XCTAssertEqual(request.value(forHTTPHeaderField:"X-Organization-Id"),"org")
+            for header in ["X-Branch-Id","X-Actor-Id","Idempotency-Key"] { XCTAssertNil(request.value(forHTTPHeaderField:header)) }
+            XCTAssertEqual(request.url?.path,WarehousePhysicalReader.assignedPath)
+            XCTAssertEqual(request.cachePolicy,.reloadIgnoringLocalCacheData)
+            XCTAssertTrue(request.url?.absoluteString.contains("br%2Bmatriz") == true)
+            XCTAssertTrue(request.url?.absoluteString.contains("wh%2Bcocina") == true)
+            return (200,data)
+        }
+        let row=try await reader.read(fixture.choice,origin:try net.currentReadContext())
+        XCTAssertEqual(row.selection,fixture.choice)
     }
     #endif
 }
