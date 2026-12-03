@@ -496,4 +496,161 @@ private final class CreditHTTP: APIClient, APIReadContextProviding, @unchecked S
     }
     #endif
 
+    private func termsData(_ values: [String:Any] = [:]) throws -> Data {
+        let fields: [String:Any] = ["customer":"a+b", "version":0, "days":NSNull(),
+                                    "editable":true, "reviewToken":String(repeating:"b",count:64)]
+        return try JSONSerialization.data(withJSONObject: fields.merging(values) { _, new in new })
+    }
+
+    func testOrderTermsDistinguishOmittedNullAndZeroAndBoundDeferredDays() throws {
+        func review(_ values: [String:Any]) throws -> CustomerOrderTermsReview {
+            try JSONDecoder().decode(CustomerOrderTermsReview.self,from:termsData(values))
+        }
+        XCTAssertTrue(try review([:]).valid(for:"a+b"))
+        XCTAssertTrue(try review(["version":1,"days":0]).valid(for:"a+b"))
+        XCTAssertTrue(try review(["version":2,"days":3650]).valid(for:"a+b"))
+        for invalid: [String:Any] in [["days":0],["version":1,"days":3651],["version":1,"days":-1],
+                                      ["reviewToken":NSNull()],["editable":false],["customer":"other"]] {
+            XCTAssertFalse(try review(invalid).valid(for:"a+b"))
+        }
+        var missing = try XCTUnwrap(JSONSerialization.jsonObject(with:termsData()) as? [String:Any])
+        missing.removeValue(forKey:"days")
+        XCTAssertThrowsError(try JSONDecoder().decode(CustomerOrderTermsReview.self,from:JSONSerialization.data(withJSONObject:missing)))
+        XCTAssertEqual(CustomerTermsChoice.deferredDays(" 3650 "),3650)
+        XCTAssertEqual(CustomerTermsChoice.deferredDays("1"),1)
+        for bad in ["", "0", "3651", "-1", "1.5", "+3", "３"] { XCTAssertNil(CustomerTermsChoice.deferredDays(bad)) }
+    }
+
+    func testOrderTermsReviewAndFormRequireSameSessionEligibleCustomerAndChangedTerms() async throws {
+        let http = CreditHTTP(), model = AdminCustomerOrderTermsModel()
+        let client = AdminCustomerDirectoryClient(apiClient:http)
+        http.data = try termsData(["version":2,"days":15])
+        await model.load("a+b",client:client,origin:http.scope)
+        XCTAssertEqual(http.calls.last?.queryItems,[.init(name:"customer",value:"a+b")])
+        XCTAssertEqual(http.calls.last?.readContext,http.scope)
+        model.prepare(.deferred,input:"15",reason:.accountReview,origin:http.scope)
+        XCTAssertNil(model.pending)
+        model.prepare(.deferred,input:"12",reason:nil,origin:http.scope)
+        XCTAssertNil(model.pending)
+        model.prepare(.deferred,input:"30",reason:.customerRequest,origin:http.scope)
+        XCTAssertEqual(model.pending?.days,30)
+        model.edit()
+        model.prepare(.immediate,input:"",reason:.accountReview,origin:http.scope)
+        XCTAssertEqual(model.pending?.days,0)
+        model.edit()
+        http.data = try termsData(["editable":false,"reviewToken":NSNull()])
+        await model.load("a+b",client:client,origin:http.scope)
+        model.prepare(.immediate,input:"",reason:.accountReview,origin:http.scope)
+        XCTAssertNil(model.pending)
+        http.switchAfter = true
+        do { _ = try await client.orderPaymentTerms(for:"a+b",origin:http.scope); XCTFail() }
+        catch { XCTAssertTrue(error is APICommandError) }
+        let count = http.calls.count
+        do { _ = try await client.orderPaymentTerms(for:"a+b",origin:http.scope); XCTFail() } catch {}
+        XCTAssertEqual(http.calls.count,count)
+    }
+
+    private final class TermsCommandHTTP: APIClient, APIReadContextProviding, @unchecked Sendable {
+        let scope = APICommandContext(organizationId:"org",userId:"u",sessionId:"s")
+        var review = Data()
+        var patches = [[String:Any]]()
+        var calls = [APIEndpoint]()
+        var corrupt: [String:Any] = [:]
+        var loseFirst = false
+        func currentReadContext() throws -> APICommandContext { scope }
+        func send<R: Decodable & Sendable>(_ endpoint: APIEndpoint) async throws -> R {
+            try JSONDecoder().decode(R.self,from:review)
+        }
+        func send<B: Encodable & Sendable, R: Decodable & Sendable>(_ endpoint: APIEndpoint, body: B) async throws -> R {
+            let fields = try XCTUnwrap(JSONSerialization.jsonObject(with:JSONEncoder().encode(body)) as? [String:Any])
+            calls.append(endpoint)
+            patches.append(fields)
+            if loseFirst && calls.count == 1 { throw AppError.transport("Lost acknowledgement") }
+            let receipt: [String:Any] = ["customer":try XCTUnwrap(fields["customer"]),
+                "version":(try XCTUnwrap(fields["expectedVersion"] as? Int)) + 1, "days":try XCTUnwrap(fields["days"]),
+                "requestId":try XCTUnwrap(endpoint.idempotencyKey), "reviewToken":try XCTUnwrap(fields["reviewToken"]),
+                "reason":try XCTUnwrap(fields["reason"])]
+            return try JSONDecoder().decode(R.self,from:JSONSerialization.data(withJSONObject:receipt.merging(corrupt){ _, v in v }))
+        }
+    }
+
+    func testOrderTermsWithdrawalRetriesTheExactConfirmedBodyAndKeyAfterLostReceipt() async throws {
+        let http = TermsCommandHTTP(), model = AdminCustomerOrderTermsModel()
+        let client = AdminCustomerDirectoryClient(apiClient:http)
+        http.review = try termsData(["version":3,"days":0])
+        http.loseFirst = true
+        await model.load("a+b",client:client,origin:http.scope)
+        model.prepare(.remove,input:"",reason:.accountReview,origin:http.scope)
+        let key = try XCTUnwrap(model.pending?.key)
+        await model.save(client:client,origin:http.scope)
+        XCTAssertTrue(model.uncertain)
+        model.edit()
+        XCTAssertEqual(model.pending?.key,key)
+        await model.save(client:client,origin:http.scope)
+        XCTAssertEqual(http.calls.count,2)
+        XCTAssertEqual(http.calls.map(\.idempotencyKey),Array(repeating:key.uuidString.lowercased(),count:2))
+        XCTAssertEqual(http.calls.map(\.customerMatchContext),Array(repeating:http.scope,count:2))
+        let fields = try XCTUnwrap(http.patches.first)
+        XCTAssertEqual(Set(fields.keys),["customer","days","expectedVersion","reviewToken","confirmation","reason"])
+        XCTAssertEqual(fields["expectedVersion"] as? Int,3)
+        XCTAssertEqual(fields["confirmation"] as? String,"CHANGE_ORDER_PAYMENT_TERMS")
+        XCTAssertTrue(fields["days"] is NSNull)
+        XCTAssertTrue(NSDictionary(dictionary:fields).isEqual(to:try XCTUnwrap(http.patches.last)))
+        XCTAssertNil(model.pending)
+        XCTAssertFalse(model.uncertain)
+        XCTAssertEqual(model.receipt?.requestId,key)
+        XCTAssertEqual(model.receipt?.version,4)
+        XCTAssertNil(model.receipt?.days)
+    }
+
+    func testOrderTermsRejectMismatchedReceiptsIncludingDaysReasonRevisionAndKey() async throws {
+        let http = TermsCommandHTTP(), client = AdminCustomerDirectoryClient(apiClient:http)
+        let review = try JSONDecoder().decode(CustomerOrderTermsReview.self,from:termsData())
+        let key = UUID()
+        for mismatch: [String:Any] in [["days":NSNull()],["days":0],["version":2],["customer":"other"],
+                                       ["requestId":UUID().uuidString],["reason":"CUSTOMER_REQUEST"],["reviewToken":"wrong"]] {
+            http.corrupt = mismatch
+            do { _ = try await client.saveOrderPaymentTerms(review,days:30,reason:.accountReview,key:key,origin:http.scope); XCTFail() }
+            catch { XCTAssertTrue(error is AppError) }
+        }
+        http.corrupt = [:]
+        let saved = try await client.saveOrderPaymentTerms(review,days:30,reason:.accountReview,key:key,origin:http.scope)
+        XCTAssertEqual(saved.days,30)
+    }
+
+    #if canImport(UIKit)
+    func testOrderTermsRealTransportEncodesSelectedCustomerAndSignsOnlyConfirmedChanges() async throws {
+        let (host,session,network) = try policyConnection()
+        defer { RegistrationURLProtocol.install(host,nil); session.invalidateAndCancel() }
+        let client = AdminCustomerDirectoryClient(apiClient:network), origin = try network.currentReadContext()
+        let data = try termsData(), key = UUID()
+        RegistrationURLProtocol.install(host) { req in
+            XCTAssertEqual(req.httpMethod,"GET")
+            XCTAssertEqual(req.url?.path,AdminCustomerDirectoryClient.orderTermsPath)
+            XCTAssertEqual(req.url?.query,"customer=a%2Bb")
+            XCTAssertEqual(req.value(forHTTPHeaderField:"X-Organization-Id"),"org")
+            XCTAssertEqual(req.cachePolicy,.reloadIgnoringLocalCacheData)
+            XCTAssertNil(req.value(forHTTPHeaderField:"Idempotency-Key"))
+            return (200,data)
+        }
+        let row = try await client.orderPaymentTerms(for:"a+b",origin:origin)
+        let result = try JSONSerialization.data(withJSONObject:["customer":"a+b","days":0,"version":1,
+            "reason":"CUSTOMER_REQUEST","requestId":key.uuidString,"reviewToken":try XCTUnwrap(row.reviewToken)])
+        RegistrationURLProtocol.install(host) { req in
+            XCTAssertEqual(req.httpMethod,"POST")
+            XCTAssertEqual(req.url?.path,AdminCustomerDirectoryClient.orderTermsPath)
+            XCTAssertNil(req.url?.query)
+            XCTAssertEqual(req.value(forHTTPHeaderField:"X-Organization-Id"),"org")
+            XCTAssertEqual(req.value(forHTTPHeaderField:"Idempotency-Key"),key.uuidString.lowercased())
+            return (200,result)
+        }
+        let receipt = try await client.saveOrderPaymentTerms(row,days:0,reason:.customerRequest,key:key,origin:origin)
+        XCTAssertEqual(receipt.days,0)
+        var unsigned = APIEndpoint(path:AdminCustomerDirectoryClient.orderTermsPath,method:.post,requiresOrganization:true)
+        unsigned.customerMatchContext = origin
+        do { let _: CustomerOrderTermsReceipt = try await network.send(unsigned,body:["days":0]); XCTFail() }
+        catch { XCTAssertEqual(error as? APICommandError,.invalidRequest) }
+    }
+    #endif
+
 }

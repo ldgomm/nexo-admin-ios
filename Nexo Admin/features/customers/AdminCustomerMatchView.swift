@@ -17,6 +17,10 @@ struct AdminCustomerMatchView: View {
             Section("Selected customer") {
                 if let source = model.source { summary(source) }
                 if canDecide {
+                    NavigationLink("Order payment terms") {
+                        AdminCustomerOrderTermsView(reference: reference, client: client, origin: origin)
+                            .id([reference, origin.organizationId, origin.userId, origin.sessionId])
+                    }
                     NavigationLink("Preview a credit limit") {
                         AdminCustomerCreditView(reference:reference,client:client,origin:origin,allowed:canDecide)
                     }
