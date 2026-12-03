@@ -324,7 +324,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             requestTokens = nil
         }
         let selectedOrganization = organizationSelectionStore.selectedOrganizationId
-        if endpoint.path == AdminWarehouseAccessClient.path && !AdminWarehouseAccessClient.accepts(endpoint, hasBody: body != nil) {
+        if isWarehouseRead(endpoint.path) && !AdminWarehouseAccessClient.accepts(endpoint, hasBody: body != nil, matching: endpoint.path) {
             throw APICommandError.invalidRequest
         }
         if AdminWarehouseCommandRoute.contains(endpoint.path) || endpoint.warehouseCommandContext != nil {
@@ -471,7 +471,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
         
         if !endpoint.queryItems.isEmpty {
             components.queryItems = endpoint.queryItems
-            if endpoint.path == AdminWarehouseAccessClient.path || isSupplierDirectory(endpoint.path) || isPurchaseRecordRead(endpoint.path) || AdminCustomerDirectoryClient.isCustomerRoute(endpoint.path) {
+            if isWarehouseRead(endpoint.path) || isSupplierDirectory(endpoint.path) || isPurchaseRecordRead(endpoint.path) || AdminCustomerDirectoryClient.isCustomerRoute(endpoint.path) {
                 components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
             }
         }
@@ -597,8 +597,12 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
         ?? APIErrorResponse(error: nil, message: String(data: data, encoding: .utf8), details: nil)
     }
     
+    private func isWarehouseRead(_ path: String) -> Bool {
+        path == AdminWarehouseAccessClient.path || path == AdminWarehousePhysicalClient.readPath
+    }
+
     private func isWarehouseResource(_ path: String) -> Bool {
-        AdminWarehouseCommandRoute.contains(path) || path == AdminWarehouseAccessClient.path
+        AdminWarehouseCommandRoute.contains(path) || isWarehouseRead(path)
     }
 
     private func isPurchaseRecordRead(_ path: String) -> Bool {

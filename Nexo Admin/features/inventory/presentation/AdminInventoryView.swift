@@ -229,6 +229,11 @@ private struct InventoryWarehousePicker: View {
             }
             if let client = model.warehouseRegistration, let origin = try? client.context(),
                let branch = model.branches.first(where: { $0.id == model.selectedBranchId && $0.status == .active }) {
+                NavigationLink("Ubicación física") {
+                    AdminWarehousePhysicalLocationView(inventory: model, branchId: branch.id, branchName: branch.name,
+                        client: AdminWarehousePhysicalClient(apiClient: client.apiClient), origin: origin)
+                        .id([branch.id,origin.organizationId,origin.userId,origin.sessionId])
+                }
                 NavigationLink("Permisos operativos") {
                     AdminWarehouseAccessDirectoryView(inventory: model, branchId: branch.id, branchName: branch.name,
                                                        client: AdminWarehouseAccessClient(apiClient: client.apiClient), origin: origin)

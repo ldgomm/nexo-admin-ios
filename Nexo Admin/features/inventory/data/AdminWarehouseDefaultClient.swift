@@ -2,11 +2,11 @@ import Foundation
 
 enum AdminWarehouseCommandRoute {
     static func isPreview(_ path: String) -> Bool {
-        path == AdminWarehouseRegistrationClient.previewPath || path == AdminWarehouseDefaultClient.previewPath
+        path == AdminWarehouseRegistrationClient.previewPath || path == AdminWarehouseDefaultClient.previewPath || path == AdminWarehousePhysicalClient.previewPath
     }
 
     static func contains(_ path: String) -> Bool {
-        isPreview(path) || path == AdminWarehouseRegistrationClient.path || path == AdminWarehouseDefaultClient.path
+        isPreview(path) || path == AdminWarehouseRegistrationClient.path || path == AdminWarehouseDefaultClient.path || path == AdminWarehousePhysicalClient.updatePath
     }
 }
 

@@ -56,9 +56,9 @@ struct AdminWarehouseAccessClient: Sendable {
 
     func context() throws -> APICommandContext { try AdminWarehouseCommandTransport(apiClient: apiClient).context() }
 
-    static func accepts(_ endpoint: APIEndpoint, hasBody: Bool) -> Bool {
+    static func accepts(_ endpoint: APIEndpoint, hasBody: Bool, matching expectedPath: String = AdminWarehouseAccessClient.path) -> Bool {
         let items = endpoint.queryItems
-        return endpoint.path == path && endpoint.method == .get && !hasBody && endpoint.requiresAuth && endpoint.requiresOrganization &&
+        return endpoint.path == expectedPath && endpoint.method == .get && !hasBody && endpoint.requiresAuth && endpoint.requiresOrganization &&
             endpoint.readContext != nil && endpoint.headers.isEmpty && endpoint.idempotencyKey == nil && endpoint.branchId == nil &&
             endpoint.catalogRevision == nil && endpoint.bodylessCommandContext == nil && endpoint.warehouseCommandContext == nil &&
             endpoint.inventoryAdjustmentContext == nil && endpoint.customerMatchContext == nil && endpoint.customerImportContext == nil &&
