@@ -58,12 +58,15 @@ struct AdminWarehouseAccessClient: Sendable {
 
     static func accepts(_ endpoint: APIEndpoint, hasBody: Bool, matching expectedPath: String = AdminWarehouseAccessClient.path) -> Bool {
         let items = endpoint.queryItems
+        let validItems = expectedPath == AdminWarehouseDirectoryClient.assignedPath ?
+            AdminWarehouseDirectoryClient.validQuery(items) :
+            items.map(\.name) == ["branchId","warehouseId"] && items.allSatisfy { $0.value.map(WarehouseDefaultSelection.validReference) == true }
         return endpoint.path == expectedPath && endpoint.method == .get && !hasBody && endpoint.requiresAuth && endpoint.requiresOrganization &&
             endpoint.readContext != nil && endpoint.headers.isEmpty && endpoint.idempotencyKey == nil && endpoint.branchId == nil &&
             endpoint.catalogRevision == nil && endpoint.bodylessCommandContext == nil && endpoint.warehouseCommandContext == nil &&
             endpoint.inventoryAdjustmentContext == nil && endpoint.customerMatchContext == nil && endpoint.customerImportContext == nil &&
             endpoint.supplierRegistrationContext == nil && endpoint.supplierChangeContext == nil &&
-            items.map(\.name) == ["branchId","warehouseId"] && items.allSatisfy { $0.value.map(WarehouseDefaultSelection.validReference) == true }
+            validItems
     }
 
     func coverage(for selection: WarehouseDefaultSelection, origin: APICommandContext) async throws -> WarehouseAccessReport {

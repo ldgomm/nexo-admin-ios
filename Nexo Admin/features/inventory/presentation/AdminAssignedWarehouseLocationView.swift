@@ -5,12 +5,13 @@ struct AdminAssignedWarehouseLocationView: View {
     let selection: WarehouseDefaultSelection
     let reader: WarehousePhysicalReader
     let origin: APICommandContext
+    var requiresSelectedWarehouse = true
     @StateObject private var model = AdminAssignedWarehouseLocationModel()
     @Environment(\.scenePhase) private var scene
 
     private var authorized: Bool {
-        scene == .active && inventory.selectedBranchId == selection.branchId && inventory.selectedWarehouse?.id == selection.warehouseId &&
-            inventory.assignedWarehouseLocation != nil &&
+        scene == .active && inventory.selectedBranchId == selection.branchId && (!requiresSelectedWarehouse || inventory.selectedWarehouse?.id == selection.warehouseId) &&
+            inventory.personalWarehouseReader != nil &&
             (try? reader.context()) == origin
     }
     private func refresh() async {

@@ -114,6 +114,15 @@ struct AdminInventoryView: View {
                     LabeledContent("Bodega", value: viewModel.selectedWarehouse?.name ?? "Todas")
                 }
 
+                if let reader = viewModel.personalWarehouseReader, let origin = try? reader.context(),
+                   let branch = viewModel.branches.first(where: { $0.id == viewModel.selectedBranchId && $0.status == .active }) {
+                    NavigationLink("Mis bodegas asignadas") {
+                        AdminAssignedWarehouseDirectoryView(inventory: viewModel, branchId: branch.id, branchName: branch.name,
+                                                           reader: reader, origin: origin)
+                            .id([branch.id,origin.organizationId,origin.userId,origin.sessionId])
+                    }
+                }
+
                 if let warehouse = viewModel.selectedWarehouse, warehouse.branchId == viewModel.selectedBranchId,
                    let reader = viewModel.assignedWarehouseLocation, let origin = try? reader.context() {
                     NavigationLink("Ver ubicación de la bodega") {

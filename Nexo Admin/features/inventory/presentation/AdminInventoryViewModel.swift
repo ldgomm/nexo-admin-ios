@@ -89,7 +89,11 @@ class AdminInventoryViewModel: ObservableObject {
     }
 
     var assignedWarehouseLocation: WarehousePhysicalReader? {
-        guard canView, !permissions.contains("business.full_access"), let transport = repository.warehouseRegistration else { return nil }
+        permissions.contains("business.full_access") ? nil : personalWarehouseReader
+    }
+
+    var personalWarehouseReader: WarehousePhysicalReader? {
+        guard canView, let transport = repository.warehouseRegistration else { return nil }
         return WarehousePhysicalReader(apiClient: transport.apiClient, access: .assignment)
     }
 
