@@ -15,6 +15,9 @@ struct AdminCustomerOrderTermsView: View {
         Form {
             if scene == .active {
                 LabeledContent("Customer", value: reference)
+                NavigationLink("Payment terms history") {
+                    AdminCustomerPaymentTermsHistoryView(reference: reference, origin: origin, client: client)
+                }
                 if let intent = model.pending {
                     Section("Confirm change") {
                         LabeledContent("Current", value: CustomerOrderTermsReview.display(intent.review.days))

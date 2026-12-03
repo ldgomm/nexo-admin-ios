@@ -315,16 +315,18 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             default: throw APICommandError.invalidRequest
             }
         }
-        if endpoint.path == AdminCustomerDirectoryClient.orderCreditPath || endpoint.path == AdminCustomerDirectoryClient.limitHistoryPath {
+        if [AdminCustomerDirectoryClient.orderCreditPath,AdminCustomerDirectoryClient.limitHistoryPath,AdminCustomerDirectoryClient.termsHistoryPath].contains(endpoint.path) {
             let params = endpoint.queryItems
             let hasCurrency = endpoint.path == AdminCustomerDirectoryClient.limitHistoryPath
-            let baseNames = hasCurrency ? ["customer", "currency"] : ["customer"]
+            let hasSection = endpoint.path == AdminCustomerDirectoryClient.termsHistoryPath
+            let baseNames = ["customer"] + (hasCurrency ? ["currency"] : hasSection ? ["section"] : [])
             let names = params.map(\.name)
             guard endpoint.method == .get, body == nil, endpoint.requiresAuth, endpoint.requiresOrganization,
                   endpoint.readContext != nil, endpoint.branchId == nil, endpoint.headers.isEmpty, endpoint.idempotencyKey == nil,
                   names == baseNames || names == baseNames + ["before"],
                   params.first?.value.map(AdminCustomerDirectoryClient.validRef) == true else { throw APICommandError.invalidRequest }
             if hasCurrency, params[1].value.map(CustomerCreditReview.currencyCode) != true { throw APICommandError.invalidRequest }
+            if hasSection, params[1].value.flatMap(PaymentTermsHistorySection.init(rawValue:)) == nil { throw APICommandError.invalidRequest }
             if names.last == "before" {
                 guard let value = params.last?.value, UUID(uuidString: value)?.uuidString.lowercased() == value
                 else { throw APICommandError.invalidRequest }

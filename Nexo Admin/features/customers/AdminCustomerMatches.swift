@@ -51,7 +51,7 @@ struct AdminCustomerSeparateReceipt: Decodable, Sendable {
 extension AdminCustomerDirectoryClient {
     static let matchesPath = path + "/matches"
     static let separatePath = matchesPath + "/keep-separate"
-    static func isCustomerRoute(_ value: String) -> Bool { [path,matchesPath,separatePath,mergePath,lineagePath,importPreviewPath,importRegisterPath,reversalPreviewPath,reverseImportPath,statusPath,detailsPath,creditPath,orderCreditPath,orderLimitPath,limitHistoryPath,orderTermsPath].contains(value) }
+    static func isCustomerRoute(_ value: String) -> Bool { [path,matchesPath,separatePath,mergePath,lineagePath,importPreviewPath,importRegisterPath,reversalPreviewPath,reverseImportPath,statusPath,detailsPath,creditPath,orderCreditPath,orderLimitPath,limitHistoryPath,orderTermsPath,termsHistoryPath].contains(value) }
     static func canRecordMatchDecision(_ permissions: Set<String>) -> Bool { permissions.contains("business.full_access") }
 
     func matchContext(_ wanted: APICommandContext) throws {

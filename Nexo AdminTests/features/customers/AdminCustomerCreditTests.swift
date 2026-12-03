@@ -653,4 +653,134 @@ private final class CreditHTTP: APIClient, APIReadContextProviding, @unchecked S
     }
     #endif
 
+    private func termsHistoryFixture(_ section: PaymentTermsHistorySection, ids: [Int] = [2], cursor: Any = NSNull(),
+                                     update: [String:Any] = [:], remove: String? = nil) throws -> Data {
+        let records: [[String:Any]] = ids.map { n in
+            var row: [String:Any] = ["id":String(format:"00000000-0000-0000-0000-%012d",n)]
+            let stamp = "2026-12-02T14:15:16.123456Z"
+            if section == .changes {
+                row.merge(["version":n,"days":n == 2 ? NSNull() as Any : 0 as Any,"reason":"ACCOUNT_REVIEW","recordedAt":stamp]) { _,v in v }
+            } else {
+                row.merge(["source":"DIRECT","termsCode":"NET30","days":30,"defaultRevision":NSNull(),"createdAt":stamp]) { _,v in v }
+            }
+            row.merge(update) { _,v in v }
+            if let remove { row.removeValue(forKey:remove) }
+            return row
+        }
+        return try JSONSerialization.data(withJSONObject:["customer":"a+b","section":section.rawValue,
+            section == .changes ? "changes" : "orders":records,"nextCursor":cursor])
+    }
+
+    func testTermsHistoryDecodesExplicitWithdrawalsAndImmediateTermsAndRequiresTheSection() throws {
+        func decode(_ bytes: Data) throws -> CustomerPaymentTermsHistoryPage {
+            try JSONDecoder().decode(CustomerPaymentTermsHistoryPage.self,from:bytes)
+        }
+        let page = try decode(termsHistoryFixture(.changes,ids:[2,1]))
+        guard case .changes(let rows) = page.items else { return XCTFail() }
+        XCTAssertNil(rows[0].days); XCTAssertEqual(rows[1].days,0)
+        XCTAssertTrue(page.valid(for:"a+b",section:.changes,before:nil))
+        XCTAssertFalse(page.valid(for:"a+b",section:.orders,before:nil))
+        for field in ["days","reason","recordedAt","version"] {
+            XCTAssertThrowsError(try decode(termsHistoryFixture(.changes,remove:field)))
+        }
+        for wrong: [String:Any] in [["days":3651],["days":-1],["version":0],["recordedAt":"yesterday"]] {
+            XCTAssertFalse(try decode(termsHistoryFixture(.changes,update:wrong)).valid(for:"a+b",section:.changes,before:nil))
+        }
+        var mixed = try XCTUnwrap(JSONSerialization.jsonObject(with:termsHistoryFixture(.orders)) as? [String:Any])
+        mixed["changes"] = []
+        XCTAssertThrowsError(try decode(JSONSerialization.data(withJSONObject:mixed)))
+        mixed.removeValue(forKey:"changes")
+        mixed.removeValue(forKey:"nextCursor")
+        XCTAssertThrowsError(try decode(JSONSerialization.data(withJSONObject:mixed)))
+    }
+
+    func testOrderTermsHistoryShowsTheStoredOriginAndNeverInfersADefaultFromMatchingDays() throws {
+        func row(_ change: [String:Any] = [:]) throws -> PaymentTermsOrderRecord {
+            let page = try JSONDecoder().decode(CustomerPaymentTermsHistoryPage.self,from:termsHistoryFixture(.orders,update:change))
+            guard case .orders(let orders) = page.items else { throw APICommandError.invalidRequest }
+            return try XCTUnwrap(orders.first)
+        }
+        let link: [String:Any] = ["id":UUID().uuidString,"version":7]
+        XCTAssertEqual(try row().termsOrigin,"Recorded on direct order")
+        XCTAssertEqual(try row(["source":"PROFORMA"]).termsOrigin,"From proforma")
+        XCTAssertEqual(try row(["source":"IMPORT","termsCode":"old code"]).termsOrigin,"From imported order")
+        let applied = try row(["defaultRevision":link])
+        XCTAssertTrue(applied.valid)
+        XCTAssertEqual(applied.termsOrigin,"Customer default · revision 7")
+        XCTAssertFalse(try row(["defaultRevision":link,"source":"PROFORMA"]).valid)
+        XCTAssertFalse(try row(["defaultRevision":link,"termsCode":"OTHER"]).valid)
+        XCTAssertFalse(try row(["days":3651]).valid)
+        XCTAssertTrue(try row(["defaultRevision":link,"days":0,"termsCode":"DUE_ON_RECEIPT"]).valid)
+        XCTAssertThrowsError(try JSONDecoder().decode(CustomerPaymentTermsHistoryPage.self,from:termsHistoryFixture(.orders,remove:"defaultRevision")))
+    }
+
+    func testTermsHistoryChecksCursorAndPageOrderInBothSections() throws {
+        let ids = Array((1...20).reversed()), last = "00000000-0000-0000-0000-000000000001"
+        for section: PaymentTermsHistorySection in [.changes,.orders] {
+            func page(_ ids: [Int], _ cursor: Any = NSNull()) throws -> CustomerPaymentTermsHistoryPage {
+                try JSONDecoder().decode(CustomerPaymentTermsHistoryPage.self,from:termsHistoryFixture(section,ids:ids,cursor:cursor))
+            }
+            XCTAssertTrue(try page(ids,last).valid(for:"a+b",section:section,before:nil))
+            XCTAssertTrue(try page([]).valid(for:"a+b",section:section,before:nil))
+            XCTAssertFalse(try page([1,2]).valid(for:"a+b",section:section,before:nil))
+            XCTAssertFalse(try page([2,2]).valid(for:"a+b",section:section,before:nil))
+            XCTAssertFalse(try page([1],last).valid(for:"a+b",section:section,before:nil))
+            XCTAssertFalse(try page(ids).valid(for:"a+b",section:section,before:UUID(uuidString:last)))
+            XCTAssertFalse(try page(ids,last).valid(for:"another",section:section,before:nil))
+        }
+    }
+
+    func testTermsHistoryRechecksOrganisationSessionAndSectionOnEveryPage() async throws {
+        let http = CreditHTTP(), cursor = UUID()
+        let client = AdminCustomerDirectoryClient(apiClient:http)
+        http.data = try termsHistoryFixture(.changes)
+        _ = try await client.paymentTermsHistory(for:"a+b",section:.changes,before:cursor,origin:http.scope)
+        let ep = try XCTUnwrap(http.calls.last)
+        XCTAssertEqual(ep.path,AdminCustomerDirectoryClient.termsHistoryPath)
+        XCTAssertEqual(ep.queryItems,[.init(name:"customer",value:"a+b"),.init(name:"section",value:"CHANGES"),
+                                    .init(name:"before",value:cursor.uuidString.lowercased())])
+        XCTAssertEqual(ep.readContext,http.scope)
+        do { _ = try await client.paymentTermsHistory(for:"a+b",section:.orders,before:nil,origin:http.scope); XCTFail() }
+        catch { XCTAssertTrue(error is AppError) }
+        http.switchAfter = true
+        do { _ = try await client.paymentTermsHistory(for:"a+b",section:.changes,before:nil,origin:http.scope); XCTFail() }
+        catch { XCTAssertTrue(error is APICommandError) }
+        let sent = http.calls.count
+        do { _ = try await client.paymentTermsHistory(for:"a+b",section:.changes,before:nil,origin:http.scope); XCTFail() } catch {}
+        XCTAssertEqual(http.calls.count,sent)
+    }
+
+    #if canImport(UIKit)
+    func testPaymentTermsHistoryRealTransportOnlyAllowsScopedPrivateReads() async throws {
+        let (host,session,network) = try policyConnection()
+        defer { RegistrationURLProtocol.install(host,nil); session.invalidateAndCancel() }
+        let origin = try network.currentReadContext(), cursor = UUID()
+        let data = try termsHistoryFixture(.orders)
+        let path = AdminCustomerDirectoryClient.termsHistoryPath
+        RegistrationURLProtocol.install(host) { req in
+            XCTAssertEqual(req.httpMethod,"GET")
+            XCTAssertEqual(req.url?.path,path)
+            XCTAssertEqual(req.url?.query,"customer=a%2Bb&section=ORDERS&before="+cursor.uuidString.lowercased())
+            XCTAssertEqual(req.value(forHTTPHeaderField:"X-Organization-Id"),"org")
+            XCTAssertNil(req.value(forHTTPHeaderField:"Idempotency-Key"))
+            XCTAssertNil(req.httpBody)
+            XCTAssertEqual(req.cachePolicy,.reloadIgnoringLocalCacheData)
+            return (200,data)
+        }
+        _ = try await AdminCustomerDirectoryClient(apiClient:network).paymentTermsHistory(for:"a+b",section:.orders,before:cursor,origin:origin)
+        for method: HTTPMethod in [.get,.post] {
+            var endpoint = APIEndpoint(path:path,method:method,queryItems:[.init(name:"customer",value:"a+b"),.init(name:"section",value:"ORDERS")],
+                                       requiresOrganization:true)
+            endpoint.readContext = origin
+            do { let _: CustomerPaymentTermsHistoryPage = try await network.send(endpoint,body:["days":0]); XCTFail() }
+            catch { XCTAssertEqual(error as? APICommandError,.invalidRequest) }
+        }
+        var invalid = APIEndpoint(path:path,method:.get,queryItems:[.init(name:"customer",value:"a+b"),.init(name:"section",value:"INVALID")],
+                                  requiresOrganization:true)
+        invalid.readContext = origin
+        do { let _: CustomerPaymentTermsHistoryPage = try await network.send(invalid); XCTFail() }
+        catch { XCTAssertEqual(error as? APICommandError,.invalidRequest) }
+    }
+    #endif
+
 }
