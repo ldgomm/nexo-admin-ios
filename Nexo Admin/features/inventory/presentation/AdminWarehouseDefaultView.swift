@@ -17,13 +17,13 @@ struct AdminWarehouseDefaultView: View {
                     Section {
                         LabeledContent("Sucursal",value:review.result.branchName)
                         if model.receipt != nil {
-                            LabeledContent("Predeterminada",value:label(review.result.proposed))
+                            LabeledContent("Bodega confirmada",value:label(review.result.proposed))
                         } else if review.result.reviewToken == nil {
                             Text(label(review.result.proposed) + " ya es la bodega predeterminada.")
                         } else {
-                            LabeledContent("Actual",value:review.result.current.map(label) ?? "Sin asignar")
+                            LabeledContent(model.uncertain ? "Predeterminada al revisar" : "Actual",value:review.result.current.map(label) ?? "Sin asignar")
                             LabeledContent("Propuesta",value:label(review.result.proposed))
-                            Button(model.uncertain ? "Recuperar recibo" : "Confirmar cambio") {
+                            Button(model.uncertain ? "Reintentar cambio" : "Confirmar cambio") {
                                 Task {
                                     await model.confirm(client:client,origin:origin)
                                     if model.receipt != nil { await inventory.loadWarehouses() }
@@ -64,6 +64,7 @@ struct AdminWarehouseDefaultView: View {
             }
         }
         .refreshable { if model.review == nil && !model.busy { await inventory.loadWarehouses() } }
+        .onAppear { model.restore(branchId: branchId, client: client, origin: origin) }
         .navigationTitle("Bodega predeterminada")
         .privacySensitive()
     }

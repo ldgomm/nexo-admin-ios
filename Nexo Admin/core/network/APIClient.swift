@@ -25,6 +25,22 @@ protocol APIInventoryContextProviding: APIReadContextProviding {
     var inventoryServerURL: URL { get }
 }
 
+extension APIInventoryContextProviding {
+    func inventoryServerIdentifier() throws -> String {
+        guard var location = URLComponents(url: inventoryServerURL, resolvingAgainstBaseURL: false),
+              let scheme = location.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = location.host?.lowercased(), !host.isEmpty else { throw AppError.invalidURL }
+        location.scheme = scheme
+        location.host = host
+        location.user = nil
+        location.password = nil
+        location.query = nil
+        location.fragment = nil
+        guard let server = location.string else { throw AppError.invalidURL }
+        return server
+    }
+}
+
 struct APIDataResponse: Sendable {
     let data: Data
     let statusCode: Int

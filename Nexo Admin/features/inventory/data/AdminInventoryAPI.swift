@@ -181,17 +181,7 @@ struct RemoteAdminInventoryAPI: AdminInventoryAPI {
 
     func adjustmentContext() throws -> AdminInventoryAdjustmentContext {
         guard let client = apiClient as? any APIInventoryContextProviding else { throw APICommandError.contextChanged }
-        guard var location = URLComponents(url: client.inventoryServerURL, resolvingAgainstBaseURL: false),
-              let scheme = location.scheme?.lowercased(), ["http", "https"].contains(scheme),
-              let host = location.host?.lowercased(), !host.isEmpty else { throw AppError.invalidURL }
-        location.scheme = scheme
-        location.host = host
-        location.user = nil
-        location.password = nil
-        location.query = nil
-        location.fragment = nil
-        guard let server = location.string else { throw AppError.invalidURL }
-        return try AdminInventoryAdjustmentContext(server: server, session: client.currentReadContext())
+        return try AdminInventoryAdjustmentContext(server: client.inventoryServerIdentifier(), session: client.currentReadContext())
     }
 
     func adjust(_ request: AdminInventoryAdjustmentRequestDTO, session: APICommandContext) async throws -> AdminInventoryAdjustmentResponseDTO {

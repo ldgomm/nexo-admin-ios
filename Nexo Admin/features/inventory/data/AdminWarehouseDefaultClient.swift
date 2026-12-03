@@ -41,7 +41,7 @@ struct WarehouseDefaultSelection: Codable, Equatable, Sendable {
     var valid: Bool { Self.validReference(branchId) && Self.validReference(warehouseId) }
 }
 
-struct WarehouseDefaultChoice: Decodable, Equatable, Sendable {
+struct WarehouseDefaultChoice: Codable, Equatable, Sendable {
     let id, code, name: String
     let version: Int64
 
@@ -51,7 +51,7 @@ struct WarehouseDefaultChoice: Decodable, Equatable, Sendable {
     }
 }
 
-struct WarehouseDefaultReview: Decodable, Sendable {
+struct WarehouseDefaultReview: Codable, Equatable, Sendable {
     let branchId, branchName: String
     let current: WarehouseDefaultChoice?
     let proposed: WarehouseDefaultChoice
@@ -66,6 +66,17 @@ struct WarehouseDefaultReview: Decodable, Sendable {
         proposed = try c.decode(WarehouseDefaultChoice.self,forKey:.proposed)
         reviewToken = try c.decode(String?.self,forKey:.reviewToken)
     }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(branchId, forKey: .branchId)
+        try c.encode(branchName, forKey: .branchName)
+        try c.encode(current, forKey: .current)
+        try c.encode(proposed, forKey: .proposed)
+        try c.encode(reviewToken, forKey: .reviewToken)
+    }
+
+    var selection: WarehouseDefaultSelection { .init(branchId: branchId, warehouseId: proposed.id) }
 
     func matches(_ selection: WarehouseDefaultSelection) -> Bool {
         guard selection.valid, branchId == selection.branchId, !branchName.isEmpty, proposed.valid,

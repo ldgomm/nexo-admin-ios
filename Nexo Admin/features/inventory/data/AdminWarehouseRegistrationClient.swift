@@ -16,7 +16,7 @@ struct WarehouseRegistrationDraft: Codable, Equatable, Sendable {
     }
 }
 
-struct WarehouseRegistrationPreview: Decodable, Sendable {
+struct WarehouseRegistrationPreview: Codable, Equatable, Sendable {
     let branchId, branchName, timezoneId, code, name: String
     let available: Bool
     let reviewToken: String?
@@ -32,6 +32,19 @@ struct WarehouseRegistrationPreview: Decodable, Sendable {
         available = try c.decode(Bool.self,forKey:.available)
         reviewToken = try c.decode(String?.self,forKey:.reviewToken)
     }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(branchId, forKey: .branchId)
+        try c.encode(branchName, forKey: .branchName)
+        try c.encode(timezoneId, forKey: .timezoneId)
+        try c.encode(code, forKey: .code)
+        try c.encode(name, forKey: .name)
+        try c.encode(available, forKey: .available)
+        try c.encode(reviewToken, forKey: .reviewToken)
+    }
+
+    var draft: WarehouseRegistrationDraft { .init(branchId: branchId, code: code, name: name) }
 
     func matches(_ draft: WarehouseRegistrationDraft) -> Bool {
         guard draft.valid, draft.branchId == branchId, draft.code == code, draft.name == name,

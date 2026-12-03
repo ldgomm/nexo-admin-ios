@@ -26,13 +26,13 @@ struct AdminWarehouseRegistrationView: View {
                         LabeledContent("Código",value:receipt.code)
                     }
                 } else if let intent = model.intent {
-                    Section("Confirmar alta") {
+                    Section(model.uncertain ? "Alta pendiente de recibo" : "Confirmar alta") {
                         LabeledContent("Sucursal",value:intent.preview.branchName)
                         LabeledContent("Nombre",value:intent.draft.name)
                         LabeledContent("Código",value:intent.draft.code)
                         LabeledContent("Zona horaria",value:intent.preview.timezoneId)
-                        Text("Se registrará como bodega activa, con inventario vacío.")
-                        Button(model.uncertain ? "Recuperar recibo" : "Registrar bodega") {
+                        if !model.uncertain { Text("Se registrará como bodega activa, con inventario vacío.") }
+                        Button(model.uncertain ? "Reintentar alta" : "Registrar bodega") {
                             Task {
                                 await model.confirm(client:client,origin:origin)
                                 if model.receipt != nil { await registered() }
@@ -56,6 +56,7 @@ struct AdminWarehouseRegistrationView: View {
                 if let message = model.message { Text(message) }
             }
         }
+        .onAppear { model.restore(branchId: branchId, client: client, origin: origin) }
         .navigationTitle("Nueva bodega")
         .privacySensitive()
     }

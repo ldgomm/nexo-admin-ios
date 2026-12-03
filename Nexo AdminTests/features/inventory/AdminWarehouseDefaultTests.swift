@@ -2,8 +2,9 @@ import Foundation
 import XCTest
 @testable import Nexo_Admin
 
-private final class BranchDefaultHTTP: APIClient, APIReadContextProviding, @unchecked Sendable {
-    let origin = APICommandContext(organizationId:"org",userId:"user",sessionId:"session")
+final class BranchDefaultHTTP: APIClient, APIInventoryContextProviding, @unchecked Sendable {
+    var inventoryServerURL = URL(string: "https://pilot.example.invalid")!
+    var origin = APICommandContext(organizationId:"org",userId:"user",sessionId:"session")
     let token = String(repeating:"3",count:64)
     let before: [String:Any] = ["id":"wh_existing","code":"MAIN","name":"Principal","version":3]
     let after: [String:Any] = ["id":"cocina_legacy","code":"COC","name":"Cocina","version":5]
@@ -40,10 +41,14 @@ private final class BranchDefaultHTTP: APIClient, APIReadContextProviding, @unch
 }
 
 @MainActor final class AdminWarehouseDefaultTests: XCTestCase {
+    private func makeModel() -> AdminWarehouseDefaultModel {
+        AdminWarehouseDefaultModel(journal: WarehouseCommandJournal(directory: warehouseTestDirectory()))
+    }
+
     private let selection = WarehouseDefaultSelection(branchId:"br",warehouseId:"cocina_legacy")
 
     func testBranchDefaultReviewsFirstAssignmentAndTheAlreadySelectedWarehouse() async throws {
-        let http=BranchDefaultHTTP(),model=AdminWarehouseDefaultModel(),client=AdminWarehouseDefaultClient(apiClient:http)
+        let http=BranchDefaultHTTP(),model=makeModel(),client=AdminWarehouseDefaultClient(apiClient:http)
         http.current=nil
         await model.select(selection,client:client,origin:http.origin)
         let review=try XCTUnwrap(model.review)
@@ -53,7 +58,7 @@ private final class BranchDefaultHTTP: APIClient, APIReadContextProviding, @unch
         await model.confirm(client:client,origin:http.origin)
         let receipt=try XCTUnwrap(model.receipt)
         XCTAssertNil(receipt.previousWarehouseId);XCTAssertEqual(receipt.warehouseVersion,6)
-        let same=AdminWarehouseDefaultModel();http.current=http.after
+        let same=makeModel();http.current=http.after
         await same.select(selection,client:client,origin:http.origin)
         XCTAssertNil(try XCTUnwrap(same.review).result.reviewToken)
         let count=http.sent.count;await same.confirm(client:client,origin:http.origin)
@@ -83,7 +88,7 @@ private final class BranchDefaultHTTP: APIClient, APIReadContextProviding, @unch
     }
 
     func testBranchDefaultInsistsOnTheSameConfirmationAfterLosingAReceipt() async throws {
-        let http=BranchDefaultHTTP(),model=AdminWarehouseDefaultModel(),client=AdminWarehouseDefaultClient(apiClient:http)
+        let http=BranchDefaultHTTP(),model=makeModel(),client=AdminWarehouseDefaultClient(apiClient:http)
         await model.select(selection,client:client,origin:http.origin)
         let intent=try XCTUnwrap(model.review);http.loseReceipt=true
         await model.confirm(client:client,origin:http.origin)
@@ -110,7 +115,7 @@ private final class BranchDefaultHTTP: APIClient, APIReadContextProviding, @unch
         http.current=nil;http.receiptOverride=[:];http.omitReceipt="previousWarehouseId"
         let first=try await client.preview(selection,origin:http.origin)
         do { _=try await client.confirm(first,selection:selection,key:key,origin:http.origin);XCTFail() } catch {}
-        let model=AdminWarehouseDefaultModel()
+        let model=makeModel()
         await model.select(selection,client:client,origin:http.origin);http.conflict=true
         await model.confirm(client:client,origin:http.origin)
         XCTAssertNil(model.review);XCTAssertFalse(model.uncertain);XCTAssertNil(model.receipt)

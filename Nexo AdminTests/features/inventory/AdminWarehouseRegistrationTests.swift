@@ -2,10 +2,12 @@ import Foundation
 import XCTest
 @testable import Nexo_Admin
 
-private final class WarehouseRegistrationHTTP: APIClient, APIReadContextProviding, @unchecked Sendable {
-    let scope = APICommandContext(organizationId:"org",userId:"user",sessionId:"session")
+final class WarehouseRegistrationHTTP: APIClient, APIInventoryContextProviding, @unchecked Sendable {
+    var inventoryServerURL = URL(string: "https://pilot.example.invalid")!
+    var scope = APICommandContext(organizationId:"org",userId:"user",sessionId:"session")
     let token = String(repeating:"b",count:64)
     let warehouse = "wh_12345678-1234-4234-a234-123456789abc"
+    var denied: AppError?
     var switched = false, changeAfter = false, lost = false, reject = false
     var previewFields: [String:Any] = [:], receiptFields: [String:Any] = [:]
     var sent = [(APIEndpoint,[String:Any])]()
@@ -22,6 +24,7 @@ private final class WarehouseRegistrationHTTP: APIClient, APIReadContextProvidin
             response["branchName"]="Matriz"; response["available"]=true
             response.merge(previewFields) { _,v in v }
         } else {
+            if let denied { throw denied }
             if lost { lost=false; throw AppError.transport("Lost receipt") }
             if reject { throw WarehouseCommandFailure.conflict }
             response["requestId"]=ep.idempotencyKey; response["isDefault"]=false; response["warehouseId"]=warehouse
@@ -33,6 +36,10 @@ private final class WarehouseRegistrationHTTP: APIClient, APIReadContextProvidin
 }
 
 @MainActor final class AdminWarehouseRegistrationTests: XCTestCase {
+    private func makeModel() -> AdminWarehouseRegistrationModel {
+        AdminWarehouseRegistrationModel(journal: WarehouseCommandJournal(directory: warehouseTestDirectory()))
+    }
+
     private let draft = WarehouseRegistrationDraft(branchId:"br_pilot",code:"ALM-02",name:"Almacén de café")
 
     func testWarehouseDraftRequiresAnActiveFormWithACanonicalCodeAndName() throws {
@@ -50,7 +57,7 @@ private final class WarehouseRegistrationHTTP: APIClient, APIReadContextProvidin
     }
 
     func testWarehousePreviewBlocksReservedCodesAndChecksTheOriginAfterTheResponse() async throws {
-        let http=WarehouseRegistrationHTTP(), model=AdminWarehouseRegistrationModel()
+        let http=WarehouseRegistrationHTTP(), model=makeModel()
         let client=AdminWarehouseRegistrationClient(apiClient:http)
         http.previewFields=["available":false,"reviewToken":NSNull()]
         await model.review(draft,client:client,origin:http.scope)
@@ -67,7 +74,7 @@ private final class WarehouseRegistrationHTTP: APIClient, APIReadContextProvidin
     }
 
     func testWarehouseRegistrationRetriesExactlyTheConfirmedRequestAfterALostReceipt() async throws {
-        let http=WarehouseRegistrationHTTP(), model=AdminWarehouseRegistrationModel()
+        let http=WarehouseRegistrationHTTP(), model=makeModel()
         let client=AdminWarehouseRegistrationClient(apiClient:http)
         await model.review(draft,client:client,origin:http.scope)
         let intent=try XCTUnwrap(model.intent)
@@ -100,7 +107,7 @@ private final class WarehouseRegistrationHTTP: APIClient, APIReadContextProvidin
             do { _ = try await client.register(preview,draft:draft,key:key,origin:http.scope); XCTFail() }
             catch { XCTAssertTrue(error is AppError) }
         }
-        let model=AdminWarehouseRegistrationModel()
+        let model=makeModel()
         await model.review(draft,client:client,origin:http.scope);http.reject=true
         await model.confirm(client:client,origin:http.scope)
         XCTAssertNil(model.intent);XCTAssertNil(model.receipt);XCTAssertFalse(model.uncertain)
