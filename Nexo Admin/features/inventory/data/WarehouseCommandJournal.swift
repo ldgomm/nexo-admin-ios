@@ -1,7 +1,7 @@
 import Foundation
 
 enum WarehouseAction: String, Codable, Hashable, Sendable {
-    case register, branchDefault, physicalLocation
+    case register, branchDefault, physicalLocation, handling
 }
 
 struct WarehouseCommandScope: Codable, Hashable, Sendable {
@@ -24,12 +24,15 @@ enum WarehouseReviewedCommand: Equatable, Codable, Sendable {
     case register(WarehouseRegistrationPreview)
     case branchDefault(WarehouseDefaultReview)
     case physicalLocation(WarehousePhysicalReview)
+    case handling(WarehouseHandlingReview)
 
     func matches(_ scope: WarehouseCommandScope) -> Bool {
         switch self {
         case .register(let preview):
             return scope.action == .register && preview.branchId == scope.branch &&
                 preview.available && preview.matches(preview.draft)
+        case .handling(let review):
+            return scope.action == .handling && scope.branch == review.branchId && review.reason == .ready && review.matches(review.draft)
         case .physicalLocation(let review):
             return scope.action == .physicalLocation && scope.branch == review.current.branchId &&
                 review.reviewToken != nil && review.matches(review.current.selection, address: review.proposed)

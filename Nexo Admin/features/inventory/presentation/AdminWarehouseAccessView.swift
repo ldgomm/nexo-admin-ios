@@ -68,6 +68,10 @@ private struct AdminWarehouseAccessDetail: View {
     var body: some View {
         List {
             if authorized {
+                NavigationLink("Administrar permisos de colaboradores") {
+                    AdminWarehouseHandlingView(inventory: inventory, selection: selection,
+                        client: AdminWarehouseHandlingClient(apiClient: client.apiClient), origin: origin)
+                }
                 switch model.state {
                 case .loading: ProgressView("Consultando permisos…")
                 case .failed(let message):

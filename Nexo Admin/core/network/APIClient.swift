@@ -471,7 +471,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
         
         if !endpoint.queryItems.isEmpty {
             components.queryItems = endpoint.queryItems
-            if isWarehouseRead(endpoint.path) || isSupplierDirectory(endpoint.path) || isPurchaseRecordRead(endpoint.path) || AdminCustomerDirectoryClient.isCustomerRoute(endpoint.path) {
+            if isWarehouseRead(endpoint.path) || endpoint.path == AdminWarehouseHandlingClient.teamPath || isSupplierDirectory(endpoint.path) || isPurchaseRecordRead(endpoint.path) || AdminCustomerDirectoryClient.isCustomerRoute(endpoint.path) {
                 components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
             }
         }
@@ -621,7 +621,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
         print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
         print("➡️ API REQUEST")
         print("METHOD:", request.httpMethod ?? "")
-        if isWarehouseResource(path) || isPurchaseRecordRead(path) || AdminCustomerDirectoryClient.isCustomerRoute(path) { return }
+        if path == AdminWarehouseHandlingClient.teamPath || isWarehouseResource(path) || isPurchaseRecordRead(path) || AdminCustomerDirectoryClient.isCustomerRoute(path) { return }
         if isSupplierDirectory(path) {
             print("Recurso: proveedores")
             return
@@ -646,7 +646,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
     private func debugPrintResponse(data: Data, httpResponse: HTTPURLResponse, urlRequest: URLRequest, path: String) {
         print("⬅️ API RESPONSE")
         print("STATUS:", httpResponse.statusCode)
-        if isWarehouseResource(path) || isPurchaseRecordRead(path) || AdminCustomerDirectoryClient.isCustomerRoute(path) { return }
+        if path == AdminWarehouseHandlingClient.teamPath || isWarehouseResource(path) || isPurchaseRecordRead(path) || AdminCustomerDirectoryClient.isCustomerRoute(path) { return }
         if isSupplierDirectory(path) {
             print("Recurso: proveedores", "BYTES:", data.count)
             return
