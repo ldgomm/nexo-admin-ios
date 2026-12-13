@@ -193,6 +193,8 @@ struct AdminPurchaseReceipt: Identifiable, Equatable, Sendable {
     let cancellationReason: String?
     let version: Int64
 
+    var orderTolerance: ReceiptOrderTolerance? = nil
+
     var highLevelEffectTitle: String {
         switch status {
         case .draft, .cancelled: return "Sin efecto de inventario"

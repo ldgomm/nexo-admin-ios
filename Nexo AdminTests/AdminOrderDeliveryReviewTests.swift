@@ -174,3 +174,80 @@ final class AdminOrderDeliveryReviewTests: XCTestCase {
         XCTAssertEqual(repository.purchaseReceiptListQueries.count, calls)
     }
 }
+
+extension AdminOrderDeliveryReviewTests {
+    private func toleranceData(_ changes: Row=[:],group: Row=[:]) throws -> ReceiptOrderTolerance {
+        let quantities: Row=["orderLine":"line_a","unit":"EA","ordered":"10","previous":"7",
+            "delivered":"6","accepted":"4","rejected":"2","outstanding":"3","excess":"1","remaining":"0"]
+        let source: Row=["order":"po_one","orderVersion":2,"receipt":"receipt_a","receiptVersion":1,
+            "state":"EXCESS","allowedExcess":"0","lines":[quantities.merging(group) { _,v in v }]]
+        return try JSONDecoder().decode(ReceiptOrderTolerance.self,from:JSONSerialization.data(withJSONObject:source.merging(changes) { _,v in v }))
+    }
+
+    private func draftReceipt(branch: String="branch",supplier: String="supplier",version: Int=1,status: String="DRAFT") throws -> AdminPurchaseReceipt {
+        try receipt("receipt_a",[received("line_a",delivered:"6",accepted:"4",rejected:"2")],
+            branch:branch,supplier:supplier,status:status,version:version)
+    }
+
+    func testPurchaseToleranceAppliesPriorReceiptsAndExcludesRejectionsFromTheExcess() throws {
+        let draft=try draftReceipt(),check=try toleranceData(),purchase=try order([line()])
+        XCTAssertTrue(check.matches(draft,purchase))
+        XCTAssertEqual(check.lines.first?.excess,"1")
+        let limit=try toleranceData(["state":"WITHIN_LIMIT"],group:["previous":"6","outstanding":"4","excess":"0"])
+        XCTAssertTrue(try limit.matches(draft,order([line(accepted:"6")])))
+        XCTAssertFalse(limit.matches(draft,purchase))
+        let exact=try toleranceData(["state":"WITHIN_LIMIT"],group:["previous":"5.999999999999","outstanding":"4.000000000001",
+            "remaining":"0.000000000001","excess":"0"])
+        XCTAssertTrue(try exact.matches(draft,order([line(accepted:"5.999999999999")])))
+    }
+
+    func testPurchaseToleranceRejectsNewOrderVersionsSwitchedBranchesAndFinalReceipts() throws {
+        let draft=try draftReceipt(),check=try toleranceData(),purchase=try order([line()])
+        XCTAssertFalse(try check.matches(draft,order([line()],version:3)))
+        XCTAssertFalse(try check.matches(draft,order([line(unit:"BOX")])))
+        XCTAssertFalse(try check.matches(draft,order([line()],status:"CLOSED")))
+        XCTAssertFalse(try check.matches(draftReceipt(branch:"other"),purchase))
+        XCTAssertFalse(try check.matches(draftReceipt(supplier:"other"),purchase))
+        XCTAssertFalse(try check.matches(draftReceipt(version:2),purchase))
+        XCTAssertFalse(try check.matches(draftReceipt(status:"CONFIRMED"),purchase))
+        let closed=try toleranceData(["state":"ORDER_NOT_OPEN"])
+        XCTAssertTrue(try closed.matches(draft,order([line()],status:"CLOSED")))
+    }
+
+    func testPurchaseToleranceRejectsFabricatedAllowancesTotalsUnitsAndDuplicateGroups() throws {
+        let draft=try draftReceipt()
+        for change: Row in [["receipt":"other"],["order":"other"],["allowedExcess":"1"],["state":"WITHIN_LIMIT"],
+            ["lines":[]],["orderVersion":0],["receiptVersion":2]] {
+            XCTAssertFalse(try toleranceData(change).matches(draft))
+        }
+        for change: Row in [["ordered":"10.0"],["previous":"0"],["outstanding":"4"],["accepted":"3"],
+            ["delivered":"2"],["rejected":"3"],["excess":"2"],["remaining":"1"],["unit":"KG"],["orderLine":"line_b"]] {
+            XCTAssertFalse(try toleranceData(group:change).matches(draft))
+        }
+        let check=try toleranceData(),row=try XCTUnwrap(check.lines.first)
+        let duplicate=ReceiptOrderTolerance(receipt:check.receipt,order:check.order,allowedExcess:"0",receiptVersion:1,
+            orderVersion:2,state:.excess,lines:[row,row])
+        XCTAssertFalse(duplicate.matches(draft))
+        let repeated=try receipt("receipt_a",[received("line_a",delivered:"4",accepted:"3",rejected:"1"),
+            received("line_a",delivered:"2",accepted:"1",rejected:"1",id:"r_second")],status:"DRAFT")
+        XCTAssertFalse(check.matches(repeated))
+        XCTAssertTrue(try toleranceData(["state":"REVIEW","lines":[]]).matches(draft))
+    }
+
+    func testPurchaseToleranceDecoderBindsTheOptionalReportToItsOwnDraft() throws {
+        var body: Row=["id":"receipt_a","branchId":"branch","supplierId":"supplier","purchaseOrderId":"po_one",
+            "receiptNumber":"REC-1","status":"DRAFT","warehouseId":"warehouse","receivedAt":"2026-01-01T00:00:00Z",
+            "lines":[received("line_a")],"attachmentIds":[],"inventoryMovementIds":[],"createdBy":"reader","updatedBy":"reader",
+            "version":1,"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"]
+        func read() throws -> AdminPurchaseReceipt {
+            try JSONDecoder().decode(AdminPurchaseReceiptDTO.self,from:JSONSerialization.data(withJSONObject:body)).toDomain()
+        }
+        XCTAssertNil(try read().orderTolerance)
+        body["orderTolerance"]=["order":"po_one","orderVersion":2,"receipt":"receipt_a","receiptVersion":1,
+           "state":"EXCESS","allowedExcess":"0","lines":[["orderLine":"line_a","unit":"EA",
+           "ordered":"10","previous":"7","delivered":"5","accepted":"4","rejected":"1","outstanding":"3","remaining":"0","excess":"1"] as Row]] as Row
+        XCTAssertEqual(try read().orderTolerance?.state,.excess)
+        body["version"]=2
+        XCTAssertThrowsError(try read())
+    }
+}

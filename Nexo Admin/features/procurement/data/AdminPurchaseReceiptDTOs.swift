@@ -44,6 +44,7 @@ struct AdminPurchaseReceiptLineDTO: Decodable, Sendable {
 }
 
 struct AdminPurchaseReceiptDTO: Decodable, Sendable {
+    var orderTolerance: ReceiptOrderTolerance? = nil
     let id: String
     let branchId: String
     let supplierId: String

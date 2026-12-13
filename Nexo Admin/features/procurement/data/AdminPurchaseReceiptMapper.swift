@@ -57,7 +57,7 @@ extension AdminPurchaseReceiptDTO {
             throw AppError.decoding("El estado de la recepción no permite evidencia de inventario persistida.")
         }
 
-        return AdminPurchaseReceipt(
+        var receipt = AdminPurchaseReceipt(
             id: id,
             branchId: branchId,
             supplierId: supplierId,
@@ -81,6 +81,13 @@ extension AdminPurchaseReceiptDTO {
             cancellationReason: cancellationReason,
             version: version
         )
+        if let orderTolerance {
+            guard orderTolerance.matches(receipt) else {
+                throw AppError.decoding("El control de cantidades no coincide con la recepción.")
+            }
+            receipt.orderTolerance = orderTolerance
+        }
+        return receipt
     }
 }
 

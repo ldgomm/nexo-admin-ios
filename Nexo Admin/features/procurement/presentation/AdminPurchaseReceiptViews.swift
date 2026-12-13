@@ -197,6 +197,9 @@ struct AdminPurchaseReceiptDetailView: View {
 
             identitySection(receipt)
             orderSection(receipt)
+            if receipt.status == .draft, let order = viewModel.linkedPurchaseOrder(receiptId: receipt.id) {
+                ReceiptOrderToleranceSection(receipt: receipt, order: order)
+            }
             quantitySection(receipt)
             inventoryEffectSection(receipt)
             trackingAndEvidenceSection(receipt)
