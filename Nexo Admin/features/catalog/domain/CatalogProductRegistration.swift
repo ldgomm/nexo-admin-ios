@@ -54,6 +54,8 @@ struct CatalogImportResult: Codable, Sendable {
     let initialVisibility: String?
     let revisionId: String?
     let auditId: String?
+    let canReverse: Bool?
+    let reversal: CatalogProductReversal?
 
     static func validID(_ value: String) -> Bool {
         AdminCatalogControlWire.id(value) && !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
@@ -76,9 +78,13 @@ struct CatalogImportResult: Codable, Sendable {
                   Set([revisionId, auditId, batchId]).count == 3, Set(ids).count == rows.count,
                   ids.allSatisfy({ Self.validID($0) && AdminCatalogQuantityWire.matches($0, "^item_[0-9a-f]{32}$") }),
                   rows.allSatisfy({ $0.issues.isEmpty }) else { throw AdminCatalogControlError.invalidResponse }
+            if let reversal {
+                guard canReverse == false, reversal.state == .reversed else { throw AdminCatalogControlError.invalidResponse }
+                try reversal.validate(original: self, membership: membership, request: .receipt, expectedReason: nil)
+            }
             return
         }
-        guard request == .preview, initialStatus == nil, initialVisibility == nil, revisionId == nil, auditId == nil,
+        guard request == .preview, canReverse == nil, reversal == nil, initialStatus == nil, initialVisibility == nil, revisionId == nil, auditId == nil,
               rows.allSatisfy({ $0.itemId == nil && $0.issues.count == Set($0.issues).count &&
                   $0.issues.allSatisfy { CatalogProductReview.Issue(rawValue: $0) != nil } }) else {
             throw AdminCatalogControlError.invalidResponse
@@ -108,7 +114,8 @@ struct CatalogImportResult: Codable, Sendable {
 }
 
 enum CatalogImportRequest: String, Sendable {
-    case options, preview, register, receipt
+    case options, preview, register, receipt, reverse
+    case reversalPreview = "reversal-preview"
 }
 
 @MainActor protocol AdminProductImportRepository {

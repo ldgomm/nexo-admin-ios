@@ -5,6 +5,7 @@ struct CatalogProductRegistrationSection: View {
     let input: CatalogProductRegistrationModel.Input
     let export: (Data) -> Void
     @ObservedObject var model: CatalogProductRegistrationModel
+    @ObservedObject var reversal: CatalogProductReversalModel
     @State private var confirm = false
     @State private var task: Task<Void, Never>?
     @Environment(\.scenePhase) private var phase
@@ -12,7 +13,7 @@ struct CatalogProductRegistrationSection: View {
     var body: some View {
         Section("Registro de productos") {
             if let receipt = model.result, receipt.state == .registered {
-                Label("Registro verificado", systemImage: "checkmark.seal.fill").foregroundStyle(.green)
+                Label("Registro original verificado", systemImage: "checkmark.seal.fill").foregroundStyle(.green)
                 Text("Se crearon \(receipt.rows.count) borradores privados. La importación no publica productos ni cambia existencias.")
                 LabeledContent("Sucursal", value: model.options?.branches.first { $0.id == receipt.branchId }?.name ?? receipt.branchId)
                 LabeledContent("Perfil fiscal", value: model.options?.taxProfiles.first { $0.id == receipt.taxProfileId }?.name ?? receipt.taxProfileId)
@@ -28,7 +29,12 @@ struct CatalogProductRegistrationSection: View {
                 if options.canRegister {
                     if input.review.flagged.isEmpty {
                         if options.branches.isEmpty || options.taxProfiles.isEmpty {
-                            Text("Necesitas una sucursal y un perfil fiscal vigentes para registrar productos.")
+                            if options.branches.isEmpty {
+                                Text("No hay una sucursal vigente para este registro.")
+                            }
+                            if options.taxProfiles.isEmpty {
+                                Text("No hay un perfil fiscal elegible. Revisa el perfil habilitado, la tarifa y el estado del paquete fiscal del país. Un paquete pendiente de revisión impide el registro.")
+                            }
                         } else {
                             targetPickers(options)
                             if let result = model.result, result.state == .ready {
@@ -79,7 +85,10 @@ struct CatalogProductRegistrationSection: View {
             Text("Sucursal \(branch) · Perfil \(profile) · \(input.review.baseCurrency). Se guardará el archivo original con sus líneas de origen.")
         }
         .onChange(of: phase) { _, current in
-            if current == .background { confirm = false; task?.cancel(); model.clear() }
+            if current == .background { confirm = false; task?.cancel(); model.clear(); reversal.clear() }
+        }
+        if let receipt = model.result, receipt.state == .registered {
+            CatalogProductReversalView(original: receipt, input: input, repository: repository, model: reversal)
         }
     }
 

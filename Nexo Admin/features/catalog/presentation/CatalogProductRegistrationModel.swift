@@ -58,6 +58,7 @@ final class CatalogProductRegistrationModel: ObservableObject {
             var body: [String: String]?
             var key: String?
             switch action {
+            case .reversalPreview, .reverse: return
             case .options:
                 guard !uncertain else { return }
                 result = nil

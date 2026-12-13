@@ -3304,3 +3304,173 @@ extension AdminCatalogProductImportTests {
         XCTAssertEqual(calls,1)
     }
 }
+
+extension AdminCatalogProductImportTests {
+    private var reversalCommand: String { "aa000000-0000-3000-8000-000000000004" }
+    private func originalForReversal(_ eligible: Bool = true) throws -> CatalogImportResult {
+        try JSONDecoder().decode(CatalogImportResult.self,from:importWire("REGISTERED",["canReverse":eligible]))
+    }
+
+    private func reversalWire(_ state: String, _ edits: [String:Any] = [:]) throws -> Data {
+        let original = try originalForReversal()
+        var d: [String:Any] = [
+            "schemaVersion":1, "organizationId":"org", "actorMembershipId":"member",
+            "batchId":importBatch, "registrationAuditId":try XCTUnwrap(original.auditId),
+            "sourceSHA256":original.sourceSHA256, "state":state, "commandId":reversalCommand, "reason":"INCORRECT_FILE"
+        ]
+        var row: [String:Any] = ["line":2, "itemId":try XCTUnwrap(original.rows.first?.itemId)]
+        if state == "ELIGIBLE" {
+            d["reviewToken"] = String(repeating:"e",count:64)
+            d["reviewedAt"] = "1800000000"
+            row["status"] = "ELIGIBLE"
+        } else if state == "BLOCKED" {
+            row["status"] = "IN_USE"
+        } else {
+            d["auditId"] = "aa000000-0000-4000-8000-000000000005"
+            row["status"] = "ARCHIVED"
+            row["revisionId"] = "aa000000-0000-4000-8000-000000000006"
+            row["archiveAuditId"] = "aa000000-0000-4000-8000-000000000007"
+        }
+        d["rows"] = [row]
+        for (k,v) in edits { d[k]=v }
+        return try JSONSerialization.data(withJSONObject:d)
+    }
+
+    private func reversalFixture() async throws -> (CatalogProductReversalModel,ProductCommandTestRepository,CatalogImportResult,CatalogProductRegistrationModel.Input) {
+        let model = CatalogProductReversalModel()
+        let repo = ProductCommandTestRepository()
+        let original = try originalForReversal()
+        let input = try importFixture()
+        model.select(.incorrectFile)
+        repo.data = try reversalWire("ELIGIBLE")
+        await model.perform(.reversalPreview,original:original,input:input,repository:repo)
+        XCTAssertEqual(model.result?.state,.eligible)
+        return (model,repo,original,input)
+    }
+
+    func testProductReversalRequiresArchiveCapabilityReasonAndReviewedSource() async throws {
+        let model = CatalogProductReversalModel()
+        let repo = ProductCommandTestRepository()
+        let original = try originalForReversal()
+        let input = try importFixture()
+        await model.perform(.reversalPreview,original:original,input:input,repository:repo)
+        model.select(.incorrectFile)
+        await model.perform(.reversalPreview,original:try originalForReversal(false),input:input,repository:repo)
+        await model.perform(.reverse,original:original,input:input,repository:repo)
+        XCTAssertTrue(repo.calls.isEmpty)
+        repo.data = try reversalWire("ELIGIBLE")
+        await model.perform(.reversalPreview,original:original,input:input,repository:repo)
+        XCTAssertEqual(repo.calls.first?.body,["batchId":importBatch,"sourceSHA256":input.review.digest,"reason":"INCORRECT_FILE"])
+        XCTAssertNil(repo.calls.first?.key)
+        model.select(.incorrectValues)
+        XCTAssertNil(model.result)
+        await model.perform(.reverse,original:original,input:input,repository:repo)
+        XCTAssertEqual(repo.calls.count,1)
+    }
+
+    func testProductReversalRejectsMismatchedConfirmationAndIncompleteLineProofs() throws {
+        let original = try originalForReversal()
+        let row: [String:Any] = ["line":2,"itemId":try XCTUnwrap(original.rows.first?.itemId),"status":"ARCHIVED"]
+        let cases: [[String:Any]] = [["actorMembershipId":"other"],["organizationId":"other"],["reason":"INCORRECT_VALUES"],
+            ["registrationAuditId":importBatch],["commandId":importBatch],["sourceSHA256":String(repeating:"a",count:64)],
+            ["rows":[row]],["rows":[]],["auditId":reversalCommand],["reviewedAt":"1"],["state":"UNKNOWN"]]
+        for changes in cases {
+            let data = try reversalWire("REVERSED",changes)
+            XCTAssertThrowsError(try JSONDecoder().decode(CatalogProductReversal.self,from:data)
+                .validate(original: original,membership:"member",request:.reverse,expectedReason:.incorrectFile))
+        }
+    }
+
+    func testProductReversalBlockedLineDisablesTheWholeCommand() async throws {
+        let (model,repo,original,input) = try await reversalFixture()
+        repo.data = try reversalWire("BLOCKED")
+        await model.perform(.reversalPreview,original:original,input:input,repository:repo)
+        XCTAssertEqual(model.result?.state,.blocked)
+        XCTAssertEqual(model.result?.rows.first?.status,.inUse)
+        await model.perform(.reverse,original:original,input:input,repository:repo)
+        XCTAssertEqual(repo.calls.count,2)
+        let tainted = try JSONDecoder().decode(CatalogProductReversal.self,from:reversalWire("BLOCKED",["reviewToken":"stale"]))
+        XCTAssertThrowsError(try tainted.validate(original:original,membership:"member",request:.reversalPreview,expectedReason:.incorrectFile))
+    }
+
+    func testProductReversalRetriesOnlyTheSameConfirmedArchiveAfterTimeout() async throws {
+        let (model,repo,original,input) = try await reversalFixture()
+        repo.failure = .unavailable
+        await model.perform(.reverse,original:original,input:input,repository:repo)
+        XCTAssertTrue(model.uncertain)
+        let first = try XCTUnwrap(repo.calls.last)
+        XCTAssertEqual(first.key,reversalCommand)
+        XCTAssertEqual(first.body?["confirmation"],"ARCHIVE_UNCHANGED_DRAFTS")
+        XCTAssertNil(first.body?["contentBase64"])
+        model.select(.incorrectDestination)
+        XCTAssertEqual(model.reason,.incorrectFile)
+        await model.perform(.reversalPreview,original:original,input:input,repository:repo)
+        XCTAssertEqual(repo.calls.count,2)
+        repo.failure = nil
+        repo.data = try reversalWire("REVERSED")
+        await model.perform(.reverse,original:original,input:input,repository:repo)
+        XCTAssertEqual(first.body,repo.calls.last?.body)
+        XCTAssertEqual(first.key,repo.calls.last?.key)
+        XCTAssertFalse(model.uncertain)
+        XCTAssertEqual(model.result?.state,.reversed)
+        await model.perform(.reverse,original:original,input:input,repository:repo)
+        XCTAssertEqual(repo.calls.count,3)
+    }
+
+    func testProductReversalCanRecoverBothReceiptsWithJustTheDigest() async throws {
+        let (model,repo,original,input) = try await reversalFixture()
+        repo.failure = .unavailable
+        await model.perform(.reverse,original:original,input:input,repository:repo)
+        repo.failure = nil
+        repo.data = try importWire("REGISTERED",["canReverse":true])
+        await model.perform(.receipt,original:original,input:input,repository:repo)
+        XCTAssertTrue(model.uncertain)
+        let evidence = try JSONSerialization.jsonObject(with:reversalWire("REVERSED",["actorMembershipId":"other-member"]))
+        repo.data = try importWire("REGISTERED",["canReverse":false,"reversal":evidence])
+        await model.perform(.receipt,original:original,input:input,repository:repo)
+        XCTAssertEqual(model.result?.state,.reversed)
+        XCTAssertFalse(model.uncertain)
+        XCTAssertEqual(repo.calls.last?.body,["sourceSHA256":input.review.digest])
+        XCTAssertNil(repo.calls.last?.key)
+        let inconsistent = try JSONDecoder().decode(CatalogImportResult.self,
+            from:importWire("REGISTERED",["canReverse":true,"reversal":evidence]))
+        XCTAssertThrowsError(try inconsistent.validate(organization:"org",membership:"member",review:input.review,
+                                                       branch:nil,profile:nil,request:.receipt))
+    }
+
+    func testProductReversalExpiresOnConflictAndClearsAfterContextChange() async throws {
+        for kind in [403,409,0] {
+            let (model,repo,original,input) = try await reversalFixture()
+            if kind==0 {
+                repo.data = try reversalWire("REVERSED")
+                repo.after = "different"
+            } else { repo.failure = .rejected(kind) }
+            await model.perform(.reverse,original:original,input:input,repository:repo)
+            XCTAssertNil(model.result)
+            XCTAssertNotNil(model.message)
+            XCTAssertFalse(model.busy)
+            XCTAssertFalse(model.uncertain)
+            if kind != 409 { XCTAssertNil(model.reason) }
+            await model.perform(.reverse,original:original,input:input,repository:repo)
+            XCTAssertEqual(repo.calls.count,2)
+        }
+    }
+
+    func testProductReversalClientUsesSeparatePreviewAndIdempotentArchiveRoutes() async throws {
+        let client = referenceClient()
+        defer { PriceTestURLProtocol.handler = nil }
+        for action: CatalogImportRequest in [.reversalPreview,.reverse] {
+            let key = action == .reverse ? reversalCommand : nil
+            let suffix = action == .reverse ? "reverse" : "reversal-preview"
+            PriceTestURLProtocol.handler = { request in
+                XCTAssertEqual(request.url?.path,"/api/v1/admin/catalog/control/product-import/" + suffix)
+                XCTAssertEqual(request.httpMethod,"POST")
+                XCTAssertEqual(request.value(forHTTPHeaderField:"Idempotency-Key"),key)
+                XCTAssertEqual(request.value(forHTTPHeaderField:"X-Organization-Id"),"org")
+                XCTAssertNil(request.value(forHTTPHeaderField:"X-Branch-Id"))
+                return (200,Data("{}".utf8),["Content-Type":"application/json","Cache-Control":"private, no-store"])
+            }
+            _ = try await client.importRequest(organization:"org",action:action,body:["reason":"INCORRECT_FILE"],key:key)
+        }
+    }
+}

@@ -99,6 +99,7 @@ struct AdminCatalogProductImportView: View {
     @Environment(\.scenePhase) private var phase
     @StateObject private var model = CatalogProductReviewModel()
     @StateObject private var registration = CatalogProductRegistrationModel()
+    @StateObject private var reversal = CatalogProductReversalModel()
     @State private var showingDirectory = false
     @State private var choosing = false
     @State private var selectionContext: String?
@@ -134,7 +135,7 @@ struct AdminCatalogProductImportView: View {
                     selectionContext = session
                     choosing = true
                 }
-                .disabled(reading || model.busy || registration.busy)
+                .disabled(reading || model.busy || registration.busy || reversal.busy)
                 if reading || model.busy {
                     ProgressView(reading ? "Leyendo archivo…" : "Comparando productos y unidades…")
                     Button("Cancelar revisión", role: .cancel) { clear() }
@@ -148,7 +149,7 @@ struct AdminCatalogProductImportView: View {
                     CatalogProductRegistrationSection(repository: commands, input: input, export: { report in
                         guard model.valid(context) else { return }
                         save(report, as: "errores_servidor_productos")
-                    }, model: registration).id(input.review.digest)
+                    }, model: registration, reversal: reversal).id(input.review.digest)
                 }
                 Section("Filas del archivo") {
                     ForEach(errorsOnly ? review.flagged : review.rows) { row in
@@ -193,7 +194,7 @@ struct AdminCatalogProductImportView: View {
         .onDisappear { if !choosing && !exporting && !showingDirectory { clear() } }
         .onChange(of: organizationId) { _, _ in clear() }
         .onChange(of: model.registrationInput?.review.digest) { _, digest in
-            if digest == nil { registration.clear() }
+            if digest == nil { registration.clear(); reversal.clear() }
         }
         .onChange(of: phase) { _, value in
             if value == .background { clear() }
@@ -225,7 +226,7 @@ struct AdminCatalogProductImportView: View {
                 Text("El informe incluye la huella del archivo, el número de línea y el código de cada alerta.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
-            Button("Descartar revisión", role: .destructive) { clear() }.disabled(registration.busy)
+            Button("Descartar revisión", role: .destructive) { clear() }.disabled(registration.busy || reversal.busy)
         }
     }
 
@@ -245,6 +246,7 @@ struct AdminCatalogProductImportView: View {
         document = nil
         notice = nil
         registration.clear()
+        reversal.clear()
         model.clear()
     }
 

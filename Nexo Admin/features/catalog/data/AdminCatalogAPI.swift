@@ -796,7 +796,7 @@ extension RemoteAdminCatalogControlRepository: AdminProductImportRepository {
               origin.user == nil, origin.password == nil, origin.query == nil, origin.fragment == nil,
               origin.scheme == "https" || (origin.scheme == "http" && ["localhost","127.0.0.1","::1","[::1]"].contains(origin.host ?? "")),
               let tokens = try tokenStore.readTokens(), (action == .options) == (body == nil),
-              (action == .register) == (key != nil),
+              (action == .register || action == .reverse) == (key != nil),
               key.map({ $0.utf8.count == 36 && AdminCatalogPriceWire.uuid($0) }) ?? true else {
             throw AdminCatalogControlError.invalidResponse
         }
