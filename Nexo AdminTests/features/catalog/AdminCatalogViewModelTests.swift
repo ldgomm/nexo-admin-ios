@@ -2745,27 +2745,53 @@ final class AdminCatalogDiscoveryHistoryTests: XCTestCase {
     }
 }
 
+private func importReferenceSample(count: Int = 1, more: Bool = false, start: Int = 1,
+                                   currency: String = "USD", member: String = "member") -> Data {
+    let rows: [[String: Any]] = (start..<(start + count)).map { n in
+        let code = String(format: "unit_%03d", n)
+        return ["id": "ref_\(n)", "code": code, "name": "Unidad \(n)", "version": 1, "type": "COUNT",
+                "validFrom": "2026-01-01T00:00:00.000000Z", "validUntil": NSNull()]
+    }
+    return try! JSONSerialization.data(withJSONObject: [
+        "schemaVersion": 1, "organizationId": "org", "actorMembershipId": member, "currency": currency,
+        "kind": "CATALOG_UNITS", "readOnly": true, "canMutate": false, "units": rows,
+        "hasMore": more, "nextCursor": more ? (rows.last?["code"] ?? NSNull()) : NSNull(),
+        "asOf": "2026-11-10T00:00:00.000000Z"
+    ])
+}
+
+@MainActor private final class ProductReferenceTestRepository: AdminCatalogProductReferenceRepository {
+    var current = "org|user|session"
+    var data = importReferenceSample()
+    var failure: AdminCatalogControlError?
+    func context(organizationId: String) throws -> String { current }
+    func productReference(organizationId: String, after: String?) async throws -> CatalogProductReferencePage {
+        if let failure { throw failure }
+        return try JSONDecoder().decode(CatalogProductReferencePage.self, from: data)
+    }
+}
+
 @MainActor final class AdminCatalogProductImportTests: XCTestCase {
     private let header = "sku,nombre,unidad,precio,moneda"
-    private let one = "X1,Café,UNIT_1,3.50,USD"
+    private let one = "X1,Café,UNIT_001,3.50,USD"
 
     private func csv(_ body: String) -> Data { Data((header + "\n" + body).utf8) }
     private func items(_ data: Data) throws -> AdminCatalogControlPage {
         try JSONDecoder().decode(AdminCatalogControlPage.self, from: data)
     }
-    private func units(_ data: Data) throws -> AdminCatalogQuantityPage {
-        try JSONDecoder().decode(AdminCatalogQuantityPage.self, from: data)
+    private func units(_ data: Data) throws -> CatalogProductReferencePage {
+        try JSONDecoder().decode(CatalogProductReferencePage.self, from: data)
     }
     private func preview(_ data: Data, catalog: Data? = nil, unitData: Data? = nil) throws -> CatalogProductReview {
         var snapshot = CatalogProductSnapshot(organization: "org")
         let products = try catalog ?? catalogSample()
         try snapshot.receive(items(products))
-        try snapshot.receive(units(unitData ?? quantitySample()))
+        try snapshot.receive(units(unitData ?? importReferenceSample()))
         return try CatalogProductReview(file: CatalogProductCSV(data), snapshot: snapshot)
     }
 
     func testProductCSVReadsBOMQuotedNamesAndExactDecimals() throws {
-        let data = Data(("\u{FEFF}" + header + "\r\nB2,\"Café, \"\"especial\"\"\",UNIT_1,12345678901234567890123456789012.123456,USD\r\n").utf8)
+        let data = Data(("\u{FEFF}" + header + "\r\nB2,\"Café, \"\"especial\"\"\",UNIT_001,12345678901234567890123456789012.123456,USD\r\n").utf8)
         let review = try preview(data)
         XCTAssertEqual(review.rows.count, 1)
         XCTAssertEqual(review.rows.first?.name, "Café, \"especial\"")
@@ -2774,7 +2800,7 @@ final class AdminCatalogDiscoveryHistoryTests: XCTestCase {
     }
 
     func testProductCSVTracksSourceBytesAndPhysicalLines() throws {
-        let review = try preview(csv("X0,\"Nombre\npartido\",UNIT_1,1,USD\n\n" + one))
+        let review = try preview(csv("X0,\"Nombre\npartido\",UNIT_001,1,USD\n\n" + one))
         XCTAssertEqual(review.rows.map(\.id), [2, 4, 5])
         XCTAssertEqual(review.rows[0].issues, [.name])
         XCTAssertEqual(review.rows[1].issues, [.columns])
@@ -2784,7 +2810,7 @@ final class AdminCatalogDiscoveryHistoryTests: XCTestCase {
     }
 
     func testProductCSVRejectsMalformedQuotesWithoutPartialResult() {
-        for tail in ["X,\"Pan", "X,Pa\"n,UNIT_1,1,USD", "X,\"Pan\"x,UNIT_1,1,USD", "X,Pan\rX"] {
+        for tail in ["X,\"Pan", "X,Pa\"n,UNIT_001,1,USD", "X,\"Pan\"x,UNIT_001,1,USD", "X,Pan\rX"] {
             XCTAssertThrowsError(try CatalogProductCSV(csv(one + "\n" + tail)))
         }
     }
@@ -2806,7 +2832,7 @@ final class AdminCatalogDiscoveryHistoryTests: XCTestCase {
     }
 
     func testProductCSVMarksBothSidesOfDuplicateKeys() throws {
-        let result = try preview(csv(one + "\n x1 , CAFE ,UNIT_1,12,USD"))
+        let result = try preview(csv(one + "\n x1 , CAFE ,UNIT_001,12,USD"))
         XCTAssertEqual(result.flagged.count, 2)
         for row in result.rows { XCTAssertEqual(row.issues, [.repeatedSKU, .repeatedName]) }
     }
@@ -2818,13 +2844,13 @@ final class AdminCatalogDiscoveryHistoryTests: XCTestCase {
         products[0]["status"] = "ARCHIVED"
         products[0]["sku"] = "x1"
         page["items"] = products
-        let result = try preview(csv(one + "\nQ2,Producto    1,UNIT_1,1,USD"), catalog: JSONSerialization.data(withJSONObject: page))
+        let result = try preview(csv(one + "\nQ2,Producto    1,UNIT_001,1,USD"), catalog: JSONSerialization.data(withJSONObject: page))
         XCTAssertEqual(result.rows[0].issues, [.knownSKU, .knownName])
         XCTAssertEqual(result.rows[1].issues, [.knownName])
     }
 
     func testProductCSVRejectsUnsafeCellsAndRedactsAllSourceValues() throws {
-        let result = try preview(csv("PRIVATE999,=SECRET(),UNIT_1,88.99,USD\n@SKU,\tDato,UNIT_1,-1,usd"))
+        let result = try preview(csv("PRIVATE999,=SECRET(),UNIT_001,88.99,USD\n@SKU,\tDato,UNIT_001,-1,usd"))
         XCTAssertEqual(result.rows[0].issues, [.name])
         XCTAssertNil(result.rows[0].name)
         XCTAssertEqual(result.rows[1].issues, [.sku, .name, .amount, .currency])
@@ -2836,25 +2862,24 @@ final class AdminCatalogDiscoveryHistoryTests: XCTestCase {
     }
 
     func testProductCSVRejectsInactiveAmbiguousAndUnknownUnits() throws {
-        XCTAssertEqual(try preview(csv(one), unitData: quantitySample(count: 0)).flagged.first?.issues, [.unit])
-        var page = try XCTUnwrap(JSONSerialization.jsonObject(with: quantitySample(count: 2)) as? [String: Any])
+        XCTAssertEqual(try preview(csv(one), unitData: importReferenceSample(count: 0)).flagged.first?.issues, [.unit])
+        var page = try XCTUnwrap(JSONSerialization.jsonObject(with: importReferenceSample(count: 2)) as? [String: Any])
         var rows = try XCTUnwrap(page["units"] as? [[String: Any]])
-        rows[1]["code"] = "UNIT_1"
+        rows[1]["code"] = "unit_001"
         page["units"] = rows
-        XCTAssertEqual(try preview(csv(one), unitData: JSONSerialization.data(withJSONObject: page)).flagged.first?.issues, [.unit])
-        rows[0]["status"] = "INACTIVE"
-        rows[0]["effectiveNow"] = false
+        XCTAssertThrowsError(try preview(csv(one), unitData: JSONSerialization.data(withJSONObject: page)))
+        rows[0]["validUntil"] = "2026-11-01T00:00:00.000000Z"
         page["units"] = [rows[0]]
-        XCTAssertEqual(try preview(csv(one), unitData: JSONSerialization.data(withJSONObject: page)).flagged.first?.issues, [.unit])
+        XCTAssertThrowsError(try preview(csv(one), unitData: JSONSerialization.data(withJSONObject: page)))
     }
 
     func testProductCSVHonorsSixPlacesAndZeroWithoutRounding() throws {
         for bad in ["-1", "1e3", "NaN", "\"3,50\"", "1.1234567", String(repeating: "9", count: 33), ""] {
-            let row = try preview(csv("M,Té,UNIT_1,\(bad),USD")).rows[0]
+            let row = try preview(csv("M,Té,UNIT_001,\(bad),USD")).rows[0]
             XCTAssertEqual(row.issues, [.amount])
             XCTAssertNil(row.price)
         }
-        XCTAssertEqual(try preview(csv("M,Té,UNIT_1,0,USD")).rows.first?.price, "0.000000")
+        XCTAssertEqual(try preview(csv("M,Té,UNIT_001,0,USD")).rows.first?.price, "0.000000")
     }
 
     func testProductCSVRequiresBothCompleteDirectories() throws {
@@ -2863,16 +2888,16 @@ final class AdminCatalogDiscoveryHistoryTests: XCTestCase {
         let first = try items(catalogSample(count: 25, more: true))
         try snapshot.receive(first)
         XCTAssertThrowsError(try snapshot.receive(first))
-        XCTAssertThrowsError(try snapshot.receive(units(quantitySample())))
+        XCTAssertThrowsError(try snapshot.receive(units(importReferenceSample())))
         XCTAssertThrowsError(try CatalogProductReview(file: file, snapshot: snapshot))
         try snapshot.receive(items(catalogSample(start: 26)))
-        try snapshot.receive(units(quantitySample(count: 25, more: true)))
+        try snapshot.receive(units(importReferenceSample(count: 25, more: true)))
         XCTAssertThrowsError(try CatalogProductReview(file: file, snapshot: snapshot))
-        try snapshot.receive(units(quantitySample(start: 26)))
+        try snapshot.receive(units(importReferenceSample(start: 26)))
         XCTAssertEqual(snapshot.items.count, 26)
         XCTAssertEqual(snapshot.units.count, 26)
         XCTAssertTrue(try CatalogProductReview(file: file, snapshot: snapshot).flagged.isEmpty)
-        XCTAssertThrowsError(try snapshot.receive(units(quantitySample(start: 27))))
+        XCTAssertThrowsError(try snapshot.receive(units(importReferenceSample(start: 27))))
     }
 
     func testProductCSVRejectsCrossOrganizationAndMembershipDrift() throws {
@@ -2880,15 +2905,15 @@ final class AdminCatalogDiscoveryHistoryTests: XCTestCase {
         XCTAssertThrowsError(try snapshot.receive(items(catalogSample())))
         snapshot = CatalogProductSnapshot(organization: "org")
         try snapshot.receive(items(catalogSample()))
-        var page = try XCTUnwrap(JSONSerialization.jsonObject(with: quantitySample()) as? [String: Any])
+        var page = try XCTUnwrap(JSONSerialization.jsonObject(with: importReferenceSample()) as? [String: Any])
         page["actorMembershipId"] = "changed"
         XCTAssertThrowsError(try snapshot.receive(units(JSONSerialization.data(withJSONObject: page))))
     }
 
     func testProductCSVRechecksSessionBeforeExport() async {
-        let catalog = CatalogTestRepository(), quantities = QuantityTestRepository()
+        let catalog = CatalogTestRepository(), references = ProductReferenceTestRepository()
         let model = CatalogProductReviewModel()
-        await model.review(self.csv(self.one), organization: "org", session: catalog.current, catalog: catalog, quantities: quantities)
+        await model.review(self.csv(self.one), organization: "org", session: catalog.current, catalog: catalog, references: references)
         XCTAssertNotNil(model.result)
         XCTAssertTrue(model.valid(catalog.current))
         XCTAssertFalse(model.valid("org|user|replacement"))
@@ -2896,24 +2921,24 @@ final class AdminCatalogDiscoveryHistoryTests: XCTestCase {
     }
 
     func testProductCSVPermissionDenialClearsOlderResults() async {
-        let catalog = CatalogTestRepository(), quantities = QuantityTestRepository()
+        let catalog = CatalogTestRepository(), references = ProductReferenceTestRepository()
         let model = CatalogProductReviewModel()
-        await model.review(self.csv(self.one), organization: "org", session: catalog.current, catalog: catalog, quantities: quantities)
+        await model.review(self.csv(self.one), organization: "org", session: catalog.current, catalog: catalog, references: references)
         XCTAssertNotNil(model.result)
-        quantities.failure = .rejected(403)
-        await model.review(self.csv(self.one), organization: "org", session: catalog.current, catalog: catalog, quantities: quantities)
+        references.failure = .rejected(403)
+        await model.review(self.csv(self.one), organization: "org", session: catalog.current, catalog: catalog, references: references)
         XCTAssertNil(model.result)
         XCTAssertNotNil(model.message)
         XCTAssertFalse(model.busy)
     }
 
     func testProductCSVDiscardIgnoresLateResponse() async throws {
-        let catalog = CatalogTestRepository(), quantities = QuantityTestRepository()
+        let catalog = CatalogTestRepository(), references = ProductReferenceTestRepository()
         catalog.delayed = true
         let model = CatalogProductReviewModel()
         let page = try items(catalog.data)
         let task = Task { @MainActor in
-            await model.review(self.csv(self.one), organization: "org", session: catalog.current, catalog: catalog, quantities: quantities)
+            await model.review(self.csv(self.one), organization: "org", session: catalog.current, catalog: catalog, references: references)
         }
         for _ in 0..<1000 where catalog.pending.isEmpty { await Task.yield() }
         let pending = try XCTUnwrap(catalog.pending.first)
@@ -2927,13 +2952,13 @@ final class AdminCatalogDiscoveryHistoryTests: XCTestCase {
     }
 
     func testProductCSVDetectsChangesBetweenReads() async throws {
-        let catalog = CatalogTestRepository(), quantities = QuantityTestRepository()
+        let catalog = CatalogTestRepository(), references = ProductReferenceTestRepository()
         let initial = try items(catalog.data)
         catalog.data = try catalogSample(start: 2)
         catalog.delayed = true
         let model = CatalogProductReviewModel()
         let task = Task { @MainActor in
-            await model.review(self.csv(self.one), organization: "org", session: catalog.current, catalog: catalog, quantities: quantities)
+            await model.review(self.csv(self.one), organization: "org", session: catalog.current, catalog: catalog, references: references)
         }
         for _ in 0..<1000 where catalog.pending.isEmpty { await Task.yield() }
         let pending = try XCTUnwrap(catalog.pending.first)
@@ -2942,5 +2967,114 @@ final class AdminCatalogDiscoveryHistoryTests: XCTestCase {
         await task.value
         XCTAssertNil(model.result)
         XCTAssertEqual(model.message, CatalogProductFileError.changed.localizedDescription)
+    }
+
+    func testProductReferenceDistinguishesBaseCurrencyAndMalformedCurrency() throws {
+        let result = try preview(csv("X,Pan,unit_001,12.75,EUR\nY,Té,UNIT_001,3,eur\nZ,Sal,Unit_001,1,USD"))
+        XCTAssertEqual(result.baseCurrency, "USD")
+        XCTAssertEqual(result.rows[0].issues, [.foreignCurrency])
+        XCTAssertEqual(result.rows[1].issues, [.currency])
+        XCTAssertTrue(result.rows[2].issues.isEmpty)
+        XCTAssertEqual(result.rows[2].unit, "unit_001")
+        XCTAssertTrue(String(decoding: result.report, as: UTF8.self).contains(",2,MONEDA_DEL_NEGOCIO_DIFIERE\r\n"))
+        let other = try preview(csv("Z,Sal,unit_001,1,EUR"), unitData: importReferenceSample(currency: "EUR"))
+        XCTAssertTrue(other.flagged.isEmpty)
+    }
+
+    func testProductReferenceDeclinesPackagingAndOtherBusinessData() throws {
+        XCTAssertThrowsError(try units(quantitySample()))
+        let data = importReferenceSample()
+        let changes: [(String, Any)] = [("kind", "UNITS"), ("organizationId", "different"), ("readOnly", false),
+                             ("canMutate", true), ("actorMembershipId", ""), ("currency", "usd"), ("hasMore", true)]
+        for (key, value) in changes {
+            var object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            object[key] = value
+            XCTAssertThrowsError(try preview(csv(one), unitData: JSONSerialization.data(withJSONObject: object)))
+        }
+    }
+
+    func testProductReferenceChecksTimeWindowAndCatalogIdentity() throws {
+        var page = try XCTUnwrap(JSONSerialization.jsonObject(with: importReferenceSample()) as? [String: Any])
+        let original = try XCTUnwrap(page["units"] as? [[String: Any]])
+        let cases: [(String, Any)] = [("code","UNIT_001"), ("type","MASS"), ("code","0abc"), ("id","a b"), ("version",0),
+                                      ("validFrom","2026-11-11T00:00:00.000000Z"), ("validUntil","2026-11-10T00:00:00.000000Z")]
+        for (field, value) in cases {
+            var changed = original
+            changed[0][field] = value
+            page["units"] = changed
+            XCTAssertThrowsError(try preview(csv(one), unitData: JSONSerialization.data(withJSONObject: page)))
+        }
+    }
+
+    func testProductReferenceRefusesChangesBetweenCursors() throws {
+        var dir = CatalogProductDirectory(organization: "org")
+        try dir.receive(units(importReferenceSample(count: 25, more: true)))
+        XCTAssertEqual(dir.cursor, "unit_025")
+        XCTAssertThrowsError(try dir.receive(units(importReferenceSample(start: 25))))
+        XCTAssertThrowsError(try dir.receive(units(importReferenceSample(start: 26, currency: "EUR"))))
+        XCTAssertThrowsError(try dir.receive(units(importReferenceSample(start: 26, member: "other"))))
+        var page = try XCTUnwrap(JSONSerialization.jsonObject(with: importReferenceSample(start: 26)) as? [String: Any])
+        var rows = try XCTUnwrap(page["units"] as? [[String: Any]])
+        rows[0]["id"] = "ref_2"
+        page["units"] = rows
+        XCTAssertThrowsError(try dir.receive(units(JSONSerialization.data(withJSONObject: page))))
+        XCTAssertFalse(dir.complete)
+        XCTAssertEqual(dir.units.count, 25)
+        try dir.receive(units(importReferenceSample(start: 26)))
+        XCTAssertTrue(dir.complete)
+    }
+
+    func testProductReferenceMatchesOnlyAsciiCatalogCodes() throws {
+        for code in ["UNIT_001", "  unit_001  ", "uNiT_001"] {
+            XCTAssertTrue(try preview(csv("A,Pan,\(code),1,USD")).flagged.isEmpty)
+        }
+        for code in ["", "UNIT 001", "ＵＮＩＴ_001", "kg", "\tunit_001", "unit_001\u{200B}"] {
+            XCTAssertEqual(try preview(csv("A,Pan,\(code),1,USD")).rows[0].issues, [.unit])
+        }
+    }
+
+    private func referenceClient() -> RemoteAdminCatalogControlRepository {
+        let end = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600))
+        let token = SessionTokens(accessToken: UUID().uuidString, accessTokenExpiresAt: end,
+                                  refreshToken: UUID().uuidString, refreshTokenExpiresAt: end,
+                                  sessionId: "session", userId: "actor", mustChangePassword: false)
+        return RemoteAdminCatalogControlRepository(baseURL: URL(string:"https://nexo.example.invalid")!,
+            tokenStore: InMemoryAuthTokenStore(tokens: token),
+            organizationStore: InMemoryOrganizationSelectionStore(selectedOrganizationId: "org"),
+            protocolClasses: [PriceTestURLProtocol.self])
+    }
+
+    func testProductReferenceClientReadsOnlyScopedCodes() async throws {
+        let client = referenceClient()
+        defer { PriceTestURLProtocol.handler = nil }
+        PriceTestURLProtocol.handler = { request in
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertEqual(request.url?.path, "/api/v1/admin/catalog/control/product-import-reference")
+            XCTAssertEqual(request.url?.query, "after=kg")
+            XCTAssertEqual(request.value(forHTTPHeaderField:"X-Organization-Id"),"org")
+            XCTAssertNil(request.value(forHTTPHeaderField:"X-Branch-Id"))
+            XCTAssertNil(request.httpBody)
+            XCTAssertNotNil(request.value(forHTTPHeaderField:"Authorization"))
+            return (200, importReferenceSample(), ["Content-Type":"application/json","Cache-Control":"private, no-store"])
+        }
+        let page = try await client.productReference(organizationId: "org", after: "kg")
+        XCTAssertEqual(page.units.first?.code, "unit_001")
+    }
+
+    func testProductReferenceClientRejectsCacheablePagesAndInvalidCursor() async {
+        let client = referenceClient()
+        var calls = 0
+        defer { PriceTestURLProtocol.handler = nil }
+        PriceTestURLProtocol.handler = { _ in
+            calls += 1
+            return (200, importReferenceSample(), ["Content-Type":"application/json","Cache-Control":"x-no-store"])
+        }
+        for cursor in ["kg", "kg&x=1", "KG"] {
+            do {
+                _ = try await client.productReference(organizationId: "org", after: cursor)
+                XCTFail("Unexpected reference")
+            } catch { }
+        }
+        XCTAssertEqual(calls, 1)
     }
 }

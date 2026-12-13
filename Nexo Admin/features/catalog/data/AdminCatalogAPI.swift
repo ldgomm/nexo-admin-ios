@@ -745,3 +745,46 @@ extension RemoteAdminCatalogControlRepository: AdminCatalogDiscoveryHistoryRepos
         return page
     }
 }
+
+extension RemoteAdminCatalogControlRepository: AdminCatalogProductReferenceRepository {
+    func productReference(organizationId: String, after: String?) async throws -> CatalogProductReferencePage {
+        let frozen = try context(organizationId: organizationId)
+        guard let origin = URLComponents(url: baseURL, resolvingAgainstBaseURL: false),
+              origin.user == nil, origin.password == nil, origin.query == nil, origin.fragment == nil,
+              origin.scheme == "https" || (origin.scheme == "http" && ["localhost","127.0.0.1","::1","[::1]"].contains(origin.host ?? "")),
+              let tokens = try tokenStore.readTokens(), after.map(CatalogProductUnit.codeIsValid) ?? true else {
+            throw AdminCatalogControlError.invalidResponse
+        }
+        let path = "/api/v1/admin/catalog/control/product-import-reference"
+        guard var parts = URLComponents(url: baseURL.appendingNexoPath(path), resolvingAgainstBaseURL: false) else {
+            throw AdminCatalogControlError.invalidResponse
+        }
+        if let after { parts.queryItems = [URLQueryItem(name: "after", value: after)] }
+        guard let url = parts.url else { throw AdminCatalogControlError.invalidResponse }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        request.httpMethod = "GET"
+        request.httpShouldHandleCookies = false
+        request.setValue("Bearer " + tokens.accessToken, forHTTPHeaderField: "Authorization")
+        request.setValue(organizationId, forHTTPHeaderField: "X-Organization-Id")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        let data: Data
+        let response: URLResponse
+        do { (data, response) = try await session.data(for: request, delegate: APICommandRedirectPolicy()) }
+        catch {
+            guard try context(organizationId: organizationId) == frozen else { throw AdminCatalogControlError.contextChanged }
+            throw AdminCatalogControlError.unavailable
+        }
+        guard try context(organizationId: organizationId) == frozen, !Task.isCancelled else { throw AdminCatalogControlError.contextChanged }
+        guard let http = response as? HTTPURLResponse else { throw AdminCatalogControlError.invalidResponse }
+        guard http.statusCode == 200 else { throw AdminCatalogControlError.rejected(http.statusCode) }
+        let policies = http.value(forHTTPHeaderField: "Cache-Control")?.lowercased().split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) } ?? []
+        guard policies.contains("no-store"), data.count <= 262144, http.mimeType == "application/json",
+              let page = try? JSONDecoder().decode(CatalogProductReferencePage.self, from: data) else {
+            throw AdminCatalogControlError.invalidResponse
+        }
+        try page.validate(organization: organizationId, after: after)
+        return page
+    }
+}

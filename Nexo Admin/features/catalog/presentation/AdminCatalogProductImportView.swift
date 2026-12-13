@@ -28,7 +28,7 @@ final class CatalogProductReviewModel: ObservableObject {
     }
 
     func review(_ data: Data, organization: String, session: String, catalog: any AdminCatalogControlRepository,
-                quantities: any AdminCatalogQuantityRepository) async {
+                references: any AdminCatalogProductReferenceRepository) async {
         clear()
         let request = generation
         self.session = session
@@ -38,7 +38,7 @@ final class CatalogProductReviewModel: ObservableObject {
             try Task.checkCancellation()
             guard request == generation,
                   try catalog.context(organizationId: organization) == session,
-                  try quantities.context(organizationId: organization) == session else {
+                  try references.context(organizationId: organization) == session else {
                 throw AdminCatalogControlError.contextChanged
             }
         }
@@ -52,7 +52,7 @@ final class CatalogProductReviewModel: ObservableObject {
             }
             while !state.unitsDone {
                 try checkSession()
-                let page = try await quantities.read(organizationId: organization, mode: .units, query: "", after: state.unitCursor)
+                let page = try await references.productReference(organizationId: organization, after: state.unitCursor)
                 try checkSession()
                 try state.receive(page)
             }
@@ -89,10 +89,11 @@ private struct CatalogProductCSVDocument: FileDocument {
 
 struct AdminCatalogProductImportView: View {
     let repository: any AdminCatalogControlRepository
-    let quantities: any AdminCatalogQuantityRepository
+    let references: any AdminCatalogProductReferenceRepository
     let organizationId: String
     @Environment(\.scenePhase) private var phase
     @StateObject private var model = CatalogProductReviewModel()
+    @State private var showingDirectory = false
     @State private var choosing = false
     @State private var selectionContext: String?
     @State private var request: Task<Void, Never>?
@@ -105,7 +106,7 @@ struct AdminCatalogProductImportView: View {
 
     private var context: String? {
         guard let id = try? repository.context(organizationId: organizationId),
-              id == (try? quantities.context(organizationId: organizationId)) else { return nil }
+              id == (try? references.context(organizationId: organizationId)) else { return nil }
         return id
     }
 
@@ -116,6 +117,8 @@ struct AdminCatalogProductImportView: View {
                 Text(CatalogProductCSV.header).font(.body.monospaced()).textSelection(.enabled)
                 Text("CSV en UTF-8, separado por comas. Hasta 500 filas y 256 KiB. Usa un punto para los decimales y códigos de unidad vigentes.")
                     .font(.footnote).foregroundStyle(.secondary)
+                Button("Consultar moneda y unidades") { showingDirectory = true }
+                    .disabled(model.busy || reading)
                 Button("Guardar plantilla CSV") {
                     save(Data((CatalogProductCSV.header + "\r\n").utf8), as: "plantilla_productos")
                 }
@@ -154,6 +157,17 @@ struct AdminCatalogProductImportView: View {
             }
         }
         .navigationTitle("Revisar productos")
+        .sheet(isPresented: $showingDirectory) {
+            NavigationStack {
+                CatalogProductDirectoryView(references: references, organizationId: organizationId)
+                    .id(organizationId)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Listo") { showingDirectory = false }
+                        }
+                    }
+            }
+        }
         .fileImporter(isPresented: $choosing, allowedContentTypes: [.commaSeparatedText, .plainText]) { outcome in
             guard let session = selectionContext, session == context else { clear(); return }
             selectionContext = nil
@@ -164,7 +178,7 @@ struct AdminCatalogProductImportView: View {
             document = nil
             if case .failure = result { notice = "No se pudo guardar el CSV. Inténtalo de nuevo." }
         }
-        .onDisappear { if !choosing && !exporting { clear() } }
+        .onDisappear { if !choosing && !exporting && !showingDirectory { clear() } }
         .onChange(of: organizationId) { _, _ in clear() }
         .onChange(of: phase) { _, value in
             if value == .background { clear() }
@@ -174,10 +188,15 @@ struct AdminCatalogProductImportView: View {
 
     private func summary(_ review: CatalogProductReview) -> some View {
         Section("Resultado") {
+            LabeledContent("Moneda del negocio", value: review.baseCurrency)
+            LabeledContent("Unidades vigentes", value: String(review.availableUnitCount))
+            if review.availableUnitCount == 0 {
+                Text("El catálogo no tiene unidades vigentes. Revisa la configuración antes de corregir el archivo.").foregroundStyle(.orange)
+            }
             LabeledContent("Filas revisadas", value: String(review.rows.count))
             LabeledContent("Sin alertas", value: String(review.rows.count - review.flagged.count))
             LabeledContent("Para revisar", value: String(review.flagged.count))
-            Text("Comprueba el formato, las unidades y las coincidencias por SKU o nombre. La moneda se revisa solo por formato. Aquí no se crean productos.")
+            Text("Se revisaron el formato, la moneda, las unidades del catálogo y las coincidencias por SKU o nombre. No se han creado productos.")
                 .font(.footnote).foregroundStyle(.secondary)
             DisclosureGroup("Huella SHA-256 del archivo") {
                 Text(verbatim: review.digest).font(.caption.monospaced()).textSelection(.enabled)
@@ -238,12 +257,82 @@ struct AdminCatalogProductImportView: View {
                 guard !Task.isCancelled else { return }
                 reading = false
                 guard session == context else { model.clear(AdminCatalogControlError.contextChanged.localizedDescription); return }
-                await model.review(data, organization: organizationId, session: session, catalog: repository, quantities: quantities)
+                await model.review(data, organization: organizationId, session: session, catalog: repository, references: references)
             } catch {
                 guard !Task.isCancelled else { return }
                 reading = false
                 model.clear(((error as? CatalogProductFileError) ?? .inaccessible).localizedDescription)
             }
+        }
+    }
+}
+
+private struct CatalogProductDirectoryView: View {
+    let references: any AdminCatalogProductReferenceRepository
+    let organizationId: String
+    @Environment(\.scenePhase) private var phase
+    @State private var directory: CatalogProductDirectory?
+    @State private var term = ""
+    @State private var message: String?
+    @State private var refresh = UUID()
+
+    var body: some View {
+        List {
+            if let directory, let currency = directory.currency {
+                Section("Moneda del negocio") {
+                    LabeledContent("Usa este código en moneda", value: currency)
+                }
+                Section("Unidades del catálogo") {
+                    Text("En la columna unidad escribe el código que aparece debajo del nombre. Puedes seleccionarlo para copiarlo.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    if directory.units.isEmpty {
+                        Text("No hay unidades vigentes en el catálogo. La revisión marcará la unidad de cada producto.")
+                    } else {
+                        let visible = directory.units.filter {
+                            term.isEmpty || $0.name.localizedCaseInsensitiveContains(term) || $0.code.localizedCaseInsensitiveContains(term)
+                        }
+                        if visible.isEmpty { Text("No se encontraron unidades con ese nombre o código.") }
+                        ForEach(visible) { unit in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(verbatim: unit.name)
+                                Text(verbatim: unit.code).font(.body.monospaced()).textSelection(.enabled).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            } else if let message {
+                Text(message)
+                Button("Reintentar") { refresh = UUID() }
+            } else { ProgressView("Consultando unidades…") }
+        }
+        .navigationTitle("Moneda y unidades")
+        .searchable(text: $term, prompt: "Nombre o código")
+        .task(id: refresh) {
+            message = nil
+            directory = nil
+            guard phase == .active else { return }
+            do {
+                let frozen = try references.context(organizationId: organizationId)
+                var value = CatalogProductDirectory(organization: organizationId)
+                while !value.complete {
+                    try Task.checkCancellation()
+                    let page = try await references.productReference(organizationId: organizationId, after: value.cursor)
+                    guard try references.context(organizationId: organizationId) == frozen else {
+                        throw AdminCatalogControlError.contextChanged
+                    }
+                    try value.receive(page)
+                }
+                guard !Task.isCancelled, phase == .active else { return }
+                directory = value
+            } catch {
+                guard !Task.isCancelled else { return }
+                message = (error as? AdminCatalogControlError)?.localizedDescription ?? CatalogProductFileError.incomplete.localizedDescription
+            }
+        }
+        .onChange(of: phase) { _, _ in
+            term = ""
+            directory = nil
+            refresh = UUID()
         }
     }
 }
