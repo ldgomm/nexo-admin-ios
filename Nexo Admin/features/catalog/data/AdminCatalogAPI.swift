@@ -613,3 +613,55 @@ import Foundation
         return page
     }
 }
+
+// E390 shares the selected account, transport and redirect policy with the catalogue reader.
+extension RemoteAdminCatalogControlRepository: AdminCatalogSubmissionRepository {
+    func submissionContext(organizationId: String) throws -> String {
+        do { return try context(organizationId: organizationId) }
+        catch { throw AdminCatalogSubmissionError.contextChanged }
+    }
+
+    func submissionAccess(organizationId: String) async throws -> Bool {
+        let data = try await send(organization: organizationId, item: nil,
+                                  suffix: "discovery-submission-access", body: nil, key: nil)
+        let access = try JSONDecoder().decode(AdminCatalogSubmissionAccess.self, from: data)
+        return try access.checked(for: organizationId)
+    }
+
+    func preview(organizationId:String,item:AdminCatalogControlItem,proposal:AdminCatalogSubmissionProposal) async throws -> AdminCatalogSubmissionPreview {
+        try proposal.validate()
+        let data=try await send(organization:organizationId,item:item.id,suffix:"discovery-submission-previews",body:JSONEncoder().encode(proposal),key:nil)
+        guard let value=try? JSONDecoder().decode(AdminCatalogSubmissionPreview.self,from:data) else { throw AdminCatalogSubmissionError.invalidResponse }
+        try value.validate(organization:organizationId,item:item,proposal:proposal);return value
+    }
+    func confirm(organizationId:String,itemId:String,preview:AdminCatalogSubmissionPreview,key:String) async throws -> AdminCatalogSubmissionReceipt {
+        guard AdminCatalogPriceWire.uuid(key),preview.organizationId==organizationId,preview.candidate.itemId==itemId else { throw AdminCatalogSubmissionError.invalidProposal }
+        let body=try JSONSerialization.data(withJSONObject:["previewId":preview.previewId,"previewHash":preview.previewHash])
+        let data=try await send(organization:organizationId,item:itemId,suffix:"discovery-submission-confirmations",body:body,key:key)
+        guard let value=try? JSONDecoder().decode(AdminCatalogSubmissionReceipt.self,from:data) else { throw AdminCatalogSubmissionError.invalidResponse }
+        try value.validate(organization:organizationId,preview:preview,key:key);return value
+    }
+    private func send(organization:String,item:String?,suffix:String,body:Data?,key:String?) async throws -> Data {
+        let frozen=try submissionContext(organizationId:organization)
+        guard let parts=URLComponents(url:baseURL,resolvingAgainstBaseURL:false),parts.user==nil,parts.password==nil,parts.query==nil,parts.fragment==nil,
+              parts.scheme=="https" || (parts.scheme=="http" && ["localhost","127.0.0.1","::1","[::1]"].contains(parts.host ?? "")),
+              item.map(AdminCatalogControlWire.id) ?? true,let tokens=try tokenStore.readTokens() else { throw AdminCatalogSubmissionError.contextChanged }
+        let url=baseURL.appendingNexoPath("/api/v1/admin/catalog/control/"+(item.map { "items/"+$0+"/" } ?? "")+suffix)
+        var request=URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:20)
+        request.httpMethod = body == nil ? "GET" : "POST"
+        request.httpBody=body;request.httpShouldHandleCookies=false
+        request.setValue("Bearer "+tokens.accessToken,forHTTPHeaderField:"Authorization")
+        request.setValue(organization,forHTTPHeaderField:"X-Organization-Id")
+        request.setValue("application/json",forHTTPHeaderField:"Accept");request.setValue("application/json",forHTTPHeaderField:"Content-Type")
+        request.setValue("no-store",forHTTPHeaderField:"Cache-Control")
+        if let key { request.setValue(key,forHTTPHeaderField:"Idempotency-Key") }
+        let data:Data;let response:URLResponse
+        do { (data,response)=try await session.data(for:request,delegate:APICommandRedirectPolicy()) }
+        catch { guard try submissionContext(organizationId:organization)==frozen else { throw AdminCatalogSubmissionError.contextChanged };throw AdminCatalogSubmissionError.unavailable }
+        guard try submissionContext(organizationId:organization)==frozen,!Task.isCancelled else { throw AdminCatalogSubmissionError.contextChanged }
+        guard let http=response as? HTTPURLResponse else { throw AdminCatalogSubmissionError.invalidResponse }
+        guard http.statusCode==200 else { throw AdminCatalogSubmissionError.rejected(http.statusCode) }
+        guard data.count<=65536,http.mimeType=="application/json",http.value(forHTTPHeaderField:"Cache-Control")?.lowercased().contains("no-store")==true else { throw AdminCatalogSubmissionError.invalidResponse }
+        return data
+    }
+}

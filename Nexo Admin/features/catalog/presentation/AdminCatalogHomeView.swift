@@ -340,6 +340,12 @@ struct AdminCatalogControlView: View {
                         if canArchive,archiveRepository != nil,AdminCatalogArchiveWire.canReview(item) {
                             Button("Retirar del catálogo",role:.destructive) { archiveItem=item }
                         }
+                        if AdminCatalogSubmissionWire.canReview(item),
+                           let submission = repository as? any AdminCatalogSubmissionRepository {
+                            AdminCatalogSubmissionAction(repository: submission, organization: organizationId,
+                                                         item: item, reload: { reload() })
+                                .id(organizationId + "|" + item.id + "|" + String(item.version))
+                        }
                         LabeledContent("Estado",value:item.statusTitle)
                         if let visibility = AdminCatalogDiscoveryStatus(rawValue: item.visibility) {
                             LabeledContent("Visibilidad externa", value: visibility.title)

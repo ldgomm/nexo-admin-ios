@@ -1903,3 +1903,190 @@ private final class QuantityTestURLProtocol:URLProtocol,@unchecked Sendable {
     }
     override func stopLoading() {}
 }
+
+// E390. A request for moderation is independent of product availability.
+private func submissionPreviewFixture(expiry: String? = nil) -> AdminCatalogSubmissionPreview {
+    .init(schemaVersion: 1, organizationId: "org", previewId: archiveTestKey,
+          previewHash: String(repeating: "a", count: 64), expiresAt: expiry ?? archiveTestTime(),
+          candidate: .init(itemId: "item_001", name: "Producto 1", displayName: "Producto 1",
+                           expectedVersion: 1, nextVersion: 2, branchId: "branch", branchName: "Sucursal",
+                           activityId: "activity", amount: "7.250000", currency: "USD", reason: "Producto revisado",
+                           previousVisibility: "PRIVATE", visible: false, searchable: false,
+                           previousStatus: "ACTIVE", status: "ACTIVE", visibility: "PUBLIC_PENDING_REVIEW",
+                           effectiveMode: "ON_CONFIRMATION", sourceHash: String(repeating: "b", count: 64),
+                           scopeHash: String(repeating: "c", count: 64)), submitted: false)
+}
+
+private func submissionReceiptFixture(_ preview: AdminCatalogSubmissionPreview, key: String) -> AdminCatalogSubmissionReceipt {
+    .init(schemaVersion: 1, organizationId: "org", itemId: preview.candidate.itemId,
+          previewId: preview.previewId, previewHash: preview.previewHash, requestKey: key,
+          commandId: archiveTestKey, auditId: archiveTestKey,
+          catalogRevision: "submission:1:" + archiveTestKey.replacingOccurrences(of: "-", with: ""),
+          catalogRevisionId: archiveTestKey, previousVersion: 1, version: 2,
+          candidate: preview.candidate, effectiveAt: archiveTestTime(-1), submitted: true)
+}
+
+@MainActor
+private final class SubmissionTestRepository: AdminCatalogSubmissionRepository {
+    var current = "org|operator|session"
+    var allowed = true
+    var prepared = 0
+    var keys: [String] = []
+    var lostResponse = false
+    func submissionContext(organizationId: String) throws -> String { current }
+    func submissionAccess(organizationId: String) async throws -> Bool { allowed }
+    func preview(organizationId: String, item: AdminCatalogControlItem,
+                 proposal: AdminCatalogSubmissionProposal) async throws -> AdminCatalogSubmissionPreview {
+        prepared += 1
+        return submissionPreviewFixture()
+    }
+    func confirm(organizationId: String, itemId: String, preview: AdminCatalogSubmissionPreview,
+                 key: String) async throws -> AdminCatalogSubmissionReceipt {
+        keys.append(key)
+        if lostResponse { throw AdminCatalogSubmissionError.unavailable }
+        return submissionReceiptFixture(preview, key: key)
+    }
+}
+
+@MainActor
+final class AdminCatalogSubmissionTests: XCTestCase {
+    private func changed<T: Codable>(_ value: T, _ key: String, _ field: Any) throws -> T {
+        var dict = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(value)) as? [String: Any])
+        dict[key] = field
+        return try JSONDecoder().decode(T.self, from: JSONSerialization.data(withJSONObject: dict))
+    }
+
+    func testSubmissionOnlyOffersPrivateActiveCurrentProducts() throws {
+        XCTAssertTrue(AdminCatalogSubmissionWire.canReview(try archiveTestItem(type: "PRODUCT")))
+        XCTAssertFalse(AdminCatalogSubmissionWire.canReview(try archiveTestItem()))
+        XCTAssertFalse(AdminCatalogSubmissionWire.canReview(try archiveTestItem(effective: false, type: "PRODUCT")))
+        for state in ["DRAFT", "PAUSED", "OUT_OF_STOCK", "ARCHIVED", "REMOVED_FROM_ACCOUNT"] {
+            XCTAssertFalse(AdminCatalogSubmissionWire.canReview(try archiveTestItem(status: state, type: "PRODUCT")))
+        }
+        for state in ["PUBLIC_PENDING_REVIEW","PUBLIC","HIDDEN_TEMPORARILY","SUSPENDED_BY_PLATFORM","ARCHIVED"] {
+            var object = try XCTUnwrap(JSONSerialization.jsonObject(with: catalogSample()) as? [String: Any])
+            var rows = try XCTUnwrap(object["items"] as? [[String:Any]])
+            rows[0]["visibility"] = state
+            object["items"] = rows
+            let page = try JSONDecoder().decode(AdminCatalogControlPage.self, from: JSONSerialization.data(withJSONObject: object))
+            XCTAssertFalse(AdminCatalogSubmissionWire.canReview(page.items[0]))
+        }
+    }
+
+    func testSubmissionAccessFailsClosedForForeignOrPublicationRights() throws {
+        let reader = AdminCatalogSubmissionAccess(organizationId: "org", permission: "catalog.discovery.submit",
+                                                  canSubmit: false, canPublish: false)
+        XCTAssertFalse(try reader.checked(for: "org"))
+        XCTAssertThrowsError(try reader.checked(for: "other"))
+        let wrong = AdminCatalogSubmissionAccess(organizationId: "org", permission: "catalog.discovery.submit",
+                                                 canSubmit: true, canPublish: true)
+        XCTAssertThrowsError(try wrong.checked(for: "org"))
+    }
+
+    func testSubmissionPreviewRejectsPublicFlagsExpiredAndPriceDrift() throws {
+        let preview = submissionPreviewFixture()
+        let item = try archiveTestItem(type: "PRODUCT")
+        let draft = AdminCatalogSubmissionProposal(expectedVersion: 1, reason: "Producto revisado")
+        try preview.validate(organization: "org", item: item, proposal: draft)
+        for flag in ["visible","searchable"] {
+            XCTAssertThrowsError(try changed(preview.candidate, flag, true).validate())
+        }
+        XCTAssertThrowsError(try changed(preview.candidate, "visibility", "PUBLIC").validate())
+        XCTAssertThrowsError(try changed(preview.candidate, "status", "PAUSED").validate())
+        let changedPrice = try changed(preview.candidate, "amount", "9.000000")
+        let payload = try JSONSerialization.jsonObject(with: JSONEncoder().encode(changedPrice))
+        XCTAssertThrowsError(try changed(preview, "candidate", payload).validate(organization: "org", item: item, proposal: draft))
+        let expired = submissionPreviewFixture(expiry: archiveTestTime(-10))
+        XCTAssertThrowsError(try expired.validate(organization: "org", item: item, proposal: draft))
+    }
+
+    func testSubmissionReceiptRejectsUnrelatedVersionAndRequestKey() throws {
+        let preview = submissionPreviewFixture()
+        let receipt = submissionReceiptFixture(preview, key: archiveTestKey)
+        try receipt.validate(organization: "org", preview: preview, key: archiveTestKey)
+        XCTAssertThrowsError(try changed(receipt, "version", 3).validate(organization: "org", preview: preview, key: archiveTestKey))
+        XCTAssertThrowsError(try changed(receipt, "submitted", false).validate(organization: "org", preview: preview, key: archiveTestKey))
+        XCTAssertThrowsError(try receipt.validate(organization: "org", preview: preview, key: UUID().uuidString.lowercased()))
+    }
+
+    func testSubmissionReaderAndChangedSessionCannotConfirm() async throws {
+        let repo = SubmissionTestRepository()
+        let model = AdminCatalogSubmissionViewModel(repository: repo, attempts: AdminCatalogSubmissionAttempts())
+        let item = try archiveTestItem(type: "PRODUCT")
+        repo.allowed = false
+        await model.prepare(organization: "org", item: item, reason: "Producto revisado")
+        XCTAssertEqual(repo.prepared, 0)
+        repo.allowed = true
+        await model.prepare(organization: "org", item: item, reason: "Producto revisado")
+        XCTAssertEqual(model.phase, .review)
+        repo.current = "org|operator|later"
+        await model.confirm(organization: "org", item: item)
+        XCTAssertTrue(repo.keys.isEmpty)
+        XCTAssertEqual(model.phase, .blocked)
+    }
+
+    func testSubmissionLostResponseReusesOriginalAttempt() async throws {
+        let repo = SubmissionTestRepository()
+        let attempts = AdminCatalogSubmissionAttempts()
+        let model = AdminCatalogSubmissionViewModel(repository: repo, attempts: attempts)
+        let item = try archiveTestItem(type: "PRODUCT")
+        await model.prepare(organization: "org", item: item, reason: "Producto revisado")
+        XCTAssertTrue(repo.keys.isEmpty)
+        repo.lostResponse = true
+        await model.confirm(organization: "org", item: item)
+        XCTAssertEqual(model.phase, .uncertain)
+        repo.lostResponse = false
+        let restored = AdminCatalogSubmissionViewModel(repository: repo, attempts: attempts)
+        restored.restore(organization: "org", item: item)
+        await restored.confirm(organization: "org", item: item)
+        XCTAssertEqual(restored.phase, .receipt)
+        XCTAssertEqual(repo.keys.count, 2)
+        XCTAssertEqual(Set(repo.keys).count, 1)
+        XCTAssertEqual(repo.prepared, 1)
+        XCTAssertTrue(attempts.values.isEmpty)
+    }
+
+    func testSubmissionNetworkSeparatesAccessReviewAndConfirmation() async throws {
+        let end = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600))
+        let tokens = SessionTokens(accessToken: UUID().uuidString, accessTokenExpiresAt: end,
+                                   refreshToken: UUID().uuidString, refreshTokenExpiresAt: end,
+                                   sessionId: "session", userId: "actor", mustChangePassword: false)
+        let store = InMemoryAuthTokenStore(tokens: tokens)
+        let org = InMemoryOrganizationSelectionStore(selectedOrganizationId: "org")
+        let remote = RemoteAdminCatalogControlRepository(baseURL: try XCTUnwrap(URL(string: "https://nexo.example.invalid")),
+            tokenStore: store, organizationStore: org, protocolClasses: [ArchiveTestURLProtocol.self])
+        let preview = submissionPreviewFixture()
+        let item = try archiveTestItem(type: "PRODUCT")
+        var paths: [String] = []
+        defer { ArchiveTestURLProtocol.handler = nil }
+        ArchiveTestURLProtocol.handler = { request in
+            let path = try XCTUnwrap(request.url?.path)
+            paths.append(path)
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Organization-Id"), "org")
+            XCTAssertNil(request.value(forHTTPHeaderField: "X-Branch-Id"))
+            XCTAssertFalse(request.httpShouldHandleCookies)
+            let headers = ["Content-Type":"application/json","Cache-Control":"no-store"]
+            let key = request.value(forHTTPHeaderField: "Idempotency-Key")
+            if path.hasSuffix("submission-access") {
+                XCTAssertEqual(request.httpMethod, "GET")
+                XCTAssertNil(key)
+                return (200,Data(#"{"organizationId":"org","permission":"catalog.discovery.submit","canSubmit":true,"canPublish":false}"#.utf8),headers)
+            }
+            XCTAssertEqual(request.httpMethod, "POST")
+            if path.hasSuffix("submission-previews") {
+                XCTAssertNil(key)
+                return (200,try JSONEncoder().encode(preview),headers)
+            }
+            XCTAssertEqual(key, archiveTestKey)
+            return (200,try JSONEncoder().encode(submissionReceiptFixture(preview, key: archiveTestKey)),headers)
+        }
+        let allowed = try await remote.submissionAccess(organizationId: "org")
+        XCTAssertTrue(allowed)
+        let result = try await remote.preview(organizationId: "org", item: item,
+                                              proposal: .init(expectedVersion: 1, reason: "Producto revisado"))
+        _ = try await remote.confirm(organizationId: "org", itemId: item.id, preview: result, key: archiveTestKey)
+        XCTAssertEqual(paths, ["/api/v1/admin/catalog/control/discovery-submission-access",
+            "/api/v1/admin/catalog/control/items/item_001/discovery-submission-previews",
+            "/api/v1/admin/catalog/control/items/item_001/discovery-submission-confirmations"])
+    }
+}
