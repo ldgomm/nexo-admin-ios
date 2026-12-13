@@ -337,14 +337,14 @@ struct AdminCatalogControlView: View {
                         if canChangePrices,priceRepository != nil,item.effectiveNow,
                            ["DRAFT","ACTIVE","PAUSED","OUT_OF_STOCK"].contains(item.status) {
                             Button("Cambiar precio") { priceItem=item }
-                            if let future = priceRepository as? any AdminFuturePriceRepository,
-                               let membership = model.page?.actorMembershipId {
-                                Button("Revisar precio futuro") {
+                        }
+                        if canChangePrices, let future = priceRepository as? any AdminFuturePriceRepository,
+                           let membership = model.page?.actorMembershipId {
+                                Button("Precios programados") {
                                     guard let frozen = try? future.context(organizationId:organizationId),
                                           frozen == (try? repository.context(organizationId:organizationId)) else { reload(); return }
                                     futureTarget = .init(organization:organizationId,membership:membership,session:frozen,item:item)
                                 }
-                            }
                         }
                         if canPublish,publicationRepository != nil,item.effectiveNow,item.status=="DRAFT",item.sourceType=="ADOPTED",item.visibility=="PRIVATE" {
                             Button("Activar en catálogo") { publicationItem=item }

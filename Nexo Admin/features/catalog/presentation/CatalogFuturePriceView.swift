@@ -55,6 +55,7 @@ struct CatalogFuturePriceView: View {
     let target: CatalogFuturePriceTarget
     let repository: any AdminFuturePriceRepository
     @StateObject private var model = CatalogFuturePriceModel()
+    @StateObject private var plans = CatalogPriceScheduleModel()
     @State private var operation: Task<Void,Never>?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
@@ -62,6 +63,14 @@ struct CatalogFuturePriceView: View {
     var body: some View {
         NavigationStack {
             Form {
+                if let repository = repository as? any CatalogPricePlanRepository,
+                   plans.history?.open != nil || plans.applied || plans.uncertain != nil {
+                    Section("Artículo") {
+                        Text(verbatim:target.item.name).font(.headline)
+                        if !plans.applied { LabeledContent("Precio al consultar",value:target.item.priceText) }
+                    }
+                    CatalogPriceScheduleView(target:target,repository:repository,plans:plans,forecast:model)
+                } else {
                 Section("Precio y vigencia") {
                     Text(verbatim:target.item.name).font(.headline)
                     LabeledContent("Precio actual",value:target.item.priceText)
@@ -79,18 +88,29 @@ struct CatalogFuturePriceView: View {
                     if model.busy { ProgressView("Consultando vigencias…") }
                     if let message = model.message { Text(message).foregroundStyle(.orange) }
                 }
+                .disabled(plans.busy)
                 if let projection = model.projection { report(projection) }
+                if let repo = repository as? any CatalogPricePlanRepository {
+                    CatalogPriceScheduleView(target:target,repository:repo,plans:plans,forecast:model)
+                }
+                }
             }
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Precio futuro")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement:.confirmationAction) { Button("Listo") { dismiss() } } }
+            .toolbar { ToolbarItem(placement:.confirmationAction) { Button("Listo") { dismiss() }.disabled(plans.busy) } }
         }
         .privacySensitive()
-        .onDisappear { operation?.cancel(); model.invalidate() }
+        .interactiveDismissDisabled(plans.busy)
+        .task {
+            if let repo = repository as? any CatalogPricePlanRepository {
+                await plans.refresh(target,repository:repo)
+            }
+        }
+        .onDisappear { operation?.cancel(); model.invalidate(); plans.clear() }
         .onChange(of:phase) { _, next in
             if next != .active { operation?.cancel(); model.invalidate() }
-            if next == .background { model.amount = ""; dismiss() }
+            if next == .background { model.amount = ""; plans.clear(); dismiss() }
         }
     }
 

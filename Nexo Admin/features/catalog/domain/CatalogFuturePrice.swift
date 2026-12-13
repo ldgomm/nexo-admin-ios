@@ -40,7 +40,7 @@ struct CatalogFuturePrice: Codable, Sendable {
             }
         }
     }
-    struct Impact: Codable, Sendable {
+    struct Impact: Codable, Sendable, Equatable {
         let organizationId: String
         let itemId: String
         let activityId: String
@@ -70,12 +70,14 @@ struct CatalogFuturePrice: Codable, Sendable {
     let readOnly: Bool
     let priceApplied: Bool
     let scheduleCreated: Bool
+    let reviewToken: String?
 
     func validate(organization: String, membership: String, item: AdminCatalogControlItem,
                   input: CatalogFuturePriceInput, now: Date = Date()) throws {
         let x = impact
         try item.validate()
         guard schemaVersion == 1, readOnly, !priceApplied, !scheduleCreated,
+              reviewToken.map({ state == "PROJECTED" && $0.utf8.count == 64 && AdminCatalogPriceWire.hash($0) }) ?? true,
               actorMembershipId == membership, !membership.isEmpty, AdminCatalogControlWire.id(membership),
               !organization.isEmpty, x.organizationId == organization, x.itemId == item.id,
               x.activityId == item.activityId, x.branchId == item.branchId,

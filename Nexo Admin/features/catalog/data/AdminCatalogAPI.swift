@@ -229,7 +229,7 @@ import Foundation
         guard try context(organizationId:organization)==frozen,!Task.isCancelled else { throw AdminCatalogPriceError.contextChanged }
         guard let http=response as? HTTPURLResponse else { throw AdminCatalogPriceError.invalidResponse }
         guard http.statusCode==200 else { throw AdminCatalogPriceError.rejected(http.statusCode) }
-        guard data.count<=65536,http.mimeType=="application/json",http.value(forHTTPHeaderField:"Cache-Control")?
+        guard data.count <= (suffix == "future-price-plans" ? 524288 : 65536),http.mimeType=="application/json",http.value(forHTTPHeaderField:"Cache-Control")?
             .lowercased().split(separator:",").map({ $0.trimmingCharacters(in:.whitespaces) }).contains("no-store")==true else { throw AdminCatalogPriceError.invalidResponse }
         return data
     }
@@ -851,5 +851,28 @@ extension RemoteAdminCatalogControlRepository: AdminProductImportRepository {
         }
         guard http.statusCode == 200 else { throw AdminCatalogControlError.rejected(http.statusCode) }
         return data
+    }
+}
+
+extension RemoteAdminCatalogPriceRepository: CatalogPricePlanRepository {
+    func plans(_ target: CatalogFuturePriceTarget) async throws -> CatalogPricePlanHistory {
+        guard try context(organizationId:target.organization)==target.session else { throw AdminCatalogPriceError.contextChanged }
+        let body=try JSONEncoder().encode(["limit":"10"])
+        let data=try await send(organization:target.organization,item:target.id,suffix:"future-price-plans",body:body,key:nil)
+        let result=try JSONDecoder().decode(CatalogPricePlanHistory.self,from:data)
+        try result.validate(target)
+        return result
+    }
+    func perform(_ target: CatalogFuturePriceTarget,command: CatalogPricePlanCommand) async throws -> CatalogPricePlan {
+        guard try context(organizationId:target.organization)==target.session,
+              command.organization==target.organization, command.item==target.id,
+              command.session==target.session, command.membership==target.membership else { throw AdminCatalogPriceError.contextChanged }
+        let encoder=JSONEncoder()
+        encoder.outputFormatting=[.sortedKeys,.withoutEscapingSlashes]
+        let data=try await send(organization:target.organization,item:target.id,suffix:command.action.path,
+                                body:encoder.encode(command.body),key:command.key)
+        let receipt=try JSONDecoder().decode(CatalogPricePlan.self,from:data)
+        try command.check(receipt)
+        return receipt
     }
 }

@@ -3617,3 +3617,178 @@ extension AdminCatalogPriceTests {
         XCTAssertEqual(calls,2)
     }
 }
+
+@MainActor private final class PricePlanStub: CatalogPricePlanRepository {
+    var scope="scope"
+    var keys=[String]()
+    var report: CatalogPricePlanHistory?
+    var reply: CatalogPricePlan?
+    var failure: AdminCatalogPriceError?
+    var after: (() -> Void)?
+    func context(organizationId:String) throws -> String { scope }
+    func projectPrice(organization:String,itemId:String,input:CatalogFuturePriceInput) async throws -> CatalogFuturePrice {
+        throw AdminCatalogPriceError.invalidProposal
+    }
+    func plans(_ target:CatalogFuturePriceTarget) async throws -> CatalogPricePlanHistory { try XCTUnwrap(report) }
+    func perform(_ target:CatalogFuturePriceTarget,command:CatalogPricePlanCommand) async throws -> CatalogPricePlan {
+        keys.append(command.key); after?()
+        if let failure { throw failure }
+        return try XCTUnwrap(reply)
+    }
+}
+
+extension AdminCatalogPriceTests {
+    private func planSample(_ session:String="scope") throws -> (CatalogFuturePriceTarget,CatalogPricePlanCommand,CatalogPricePlan) {
+        let item=try priceTestItem()
+        let target=CatalogFuturePriceTarget(organization:"org",membership:"member",session:session,item:item)
+        let request=try CatalogFuturePriceInput.make(item:item,amount:"7.25",date:Date(timeIntervalSinceNow:5000))
+        let raw=try futurePriceSample(item,request,top:["reviewToken":String(repeating:"b",count:64)])
+        let cmd=try CatalogPricePlanCommand(target,proposal:request,preview:raw,reason:"Nueva temporada")
+        let plan=CatalogPricePlan(schemaVersion:1,organizationId:"org",itemId:item.id,actorMembershipId:"member",
+            auditId:priceTestKey,requestKey:cmd.key,recordedAt:priceTestTime(-100),state:.scheduled,priceApplied:false,
+            planId:priceTestKey,scheduledAt:priceTestTime(-101),scheduledBy:"member",impactHash:raw.impactHash,impact:raw.impact,
+            reason:cmd.reason,cancelReason:nil,priceReceipt:nil)
+        return (target,cmd,plan)
+    }
+
+    private func planHistory(_ target:CatalogFuturePriceTarget,_ rows:[CatalogPricePlan]) -> CatalogPricePlanHistory {
+        .init(schemaVersion:1,organizationId:"org",actorMembershipId:"member",itemId:target.id,asOf:priceTestTime(0),
+              events:rows,hasMore:false,readOnly:true)
+    }
+
+    func testPriceScheduleRequiresSignedFreshReviewAndSendsExactProposal() throws {
+        let (target,cmd,p)=try planSample()
+        try cmd.check(p)
+        XCTAssertEqual(cmd.body["confirmation"],"SCHEDULE")
+        XCTAssertEqual(cmd.body.count,9)
+        XCTAssertEqual(cmd.body["newAmount"],"7.250000")
+        XCTAssertEqual(cmd.body["reasonBase64"],Data("Nueva temporada".utf8).base64EncodedString())
+        let req=try CatalogFuturePriceInput.make(item:target.item,amount:"7.25",date:Date(timeIntervalSinceNow:4000))
+        let unsigned=try futurePriceSample(target.item,req)
+        XCTAssertThrowsError(try CatalogPricePlanCommand(target,proposal:req,preview:unsigned,reason:"Prueba"))
+        let signed=try altered(unsigned,"reviewToken",String(repeating:"c",count:64))
+        for bad in ["ab"," con espacio","a\nb",String(repeating:"s",count:2049)] {
+            XCTAssertThrowsError(try CatalogPricePlanCommand(target,proposal:req,preview:signed,reason:bad))
+        }
+        XCTAssertThrowsError(try CatalogPricePlanCommand(target,proposal:req,preview:signed,reason:"Prueba",now:Date(timeIntervalSinceNow:305)))
+    }
+
+    func testPriceScheduleBindsReceiptKeyActorImpactAndStateAndChecksOrdering() throws {
+        let (target,cmd,p)=try planSample()
+        let cases:[(String,Any)]=[("requestKey",priceTestKey),("priceApplied",true),("planId",UUID().uuidString.lowercased()),
+            ("reason","Otro motivo"),("organizationId","other"),("itemId","other"),("actorMembershipId","other"),
+            ("schemaVersion",2),("impactHash",String(repeating:"a",count:64)),("cancelReason","Otra promoción"),
+            ("recordedAt",priceTestTime(-120))]
+        for (key,value) in cases { XCTAssertThrowsError(try cmd.check(altered(p,key,value)),key) }
+        let h=planHistory(target,[p]); try h.validate(target)
+        XCTAssertFalse(h.due)
+        XCTAssertThrowsError(try CatalogPricePlanCommand(target,history:h,action:.activate))
+        XCTAssertThrowsError(try CatalogPricePlanCommand(target,history:h,action:.cancel,reason:""))
+        XCTAssertThrowsError(try planHistory(target,[p,p]).validate(target))
+        XCTAssertThrowsError(try altered(h,"actorMembershipId","other").validate(target))
+        XCTAssertThrowsError(try altered(h,"readOnly",false).validate(target))
+    }
+
+    func testPriceScheduleCancelKeepsTheReviewedProposalAndClosesItOnce() throws {
+        let (target,_,p)=try planSample()
+        let cmd=try CatalogPricePlanCommand(target,history:planHistory(target,[p]),action:.cancel,reason:"Cambio de fecha")
+        XCTAssertEqual(Set(cmd.body.keys),["confirmation","reasonBase64","impactHash","planId"])
+        let closed=CatalogPricePlan(schemaVersion:1,organizationId:"org",itemId:target.id,actorMembershipId:"member",
+            auditId:UUID().uuidString.lowercased(),requestKey:cmd.key,recordedAt:priceTestTime(-10),state:.cancelled,priceApplied:false,
+            planId:p.planId,scheduledAt:p.scheduledAt,scheduledBy:p.scheduledBy,impactHash:p.impactHash,impact:p.impact,
+            reason:p.reason,cancelReason:cmd.reason,priceReceipt:nil)
+        try cmd.check(closed)
+        let history=planHistory(target,[closed,p])
+        try history.validate(target)
+        XCTAssertNil(history.open)
+        XCTAssertThrowsError(try CatalogPricePlanCommand(target,history:history,action:.cancel,reason:"Otro cambio"))
+        XCTAssertThrowsError(try cmd.check(altered(closed,"cancelReason","Diferente")))
+        XCTAssertThrowsError(try planHistory(target,[closed]).validate(target))
+    }
+
+    func testPriceScheduleActivationChecksDueTimeAndTheCanonicalPriceReceipt() throws {
+        let (target,_,p)=try planSample()
+        let when=CatalogFuturePriceInput.stamp(Date(timeIntervalSinceNow:-35))
+        let open=try altered(p,"impact",JSONSerialization.jsonObject(with:JSONEncoder().encode(altered(p.impact,"effectiveAt",when))))
+        let history=planHistory(target,[open])
+        XCTAssertTrue(history.due)
+        let cmd=try CatalogPricePlanCommand(target,history:history,action:.activate)
+        XCTAssertEqual(Set(cmd.body.keys),["confirmation","impactHash","planId"])
+        let audit=UUID().uuidString.lowercased()
+        let receipt=AdminCatalogPriceReceipt(schemaVersion:1,organizationId:"org",itemId:target.id,previewId:priceTestKey,
+            previewHash:String(repeating:"b",count:64),requestKey:audit,commandId:priceTestKey,auditId:priceTestKey,
+            priceHistoryId:"price_"+String(repeating:"a",count:32),
+            catalogRevision:"price:3:"+priceTestKey.replacingOccurrences(of:"-",with:""),catalogRevisionId:priceTestKey,
+            previousVersion:1,version:2,oldAmount:"0.000000",newAmount:"7.250000",currency:"USD",reason:p.reason,
+            effectiveMode:"ON_CONFIRMATION",effectiveAt:priceTestTime(-10),priceApplied:true)
+        let final=CatalogPricePlan(schemaVersion:1,organizationId:"org",itemId:target.id,actorMembershipId:"member",auditId:audit,
+            requestKey:cmd.key,recordedAt:priceTestTime(-5),state:.applied,priceApplied:true,planId:p.planId,
+            scheduledAt:p.scheduledAt,scheduledBy:p.scheduledBy,impactHash:p.impactHash,impact:open.impact,
+            reason:p.reason,cancelReason:nil,priceReceipt:receipt)
+        try cmd.check(final)
+        try planHistory(target,[final,open]).validate(target)
+        XCTAssertThrowsError(try cmd.check(altered(final,"priceReceipt",NSNull())))
+        for (name,value) in [("effectiveAt",priceTestTime(-40)),("requestKey",priceTestKey),("newAmount","7.250001")] {
+            let corrupt=try altered(receipt,name,value)
+            let data=try JSONSerialization.jsonObject(with:JSONEncoder().encode(corrupt))
+            XCTAssertThrowsError(try cmd.check(altered(final,"priceReceipt",data)))
+        }
+    }
+
+    func testPriceScheduleRecoversAnUncertainReceiptWithoutSendingAgain() async throws {
+        let (target,cmd,p)=try planSample()
+        let repo=PricePlanStub(); repo.failure = .unavailable
+        let model=CatalogPriceScheduleModel()
+        await model.send(cmd,target:target,repository:repo)
+        XCTAssertEqual(model.uncertain?.key,cmd.key)
+        let (_,other,_)=try planSample()
+        await model.send(other,target:target,repository:repo)
+        XCTAssertEqual(repo.keys,[cmd.key])
+        repo.report=planHistory(target,[p])
+        await model.refresh(target,repository:repo)
+        XCTAssertEqual(model.history?.open,p); XCTAssertNil(model.uncertain); XCTAssertEqual(repo.keys,[cmd.key])
+    }
+
+    func testPriceScheduleRetriesOneKeyAndDiscardsResultsWhenTheSessionChanges() async throws {
+        let (target,cmd,p)=try planSample()
+        let repo=PricePlanStub(); let model=CatalogPriceScheduleModel()
+        repo.failure = .unavailable
+        await model.send(cmd,target:target,repository:repo)
+        repo.failure=nil; repo.reply=p; repo.report=planHistory(target,[p])
+        await model.send(try XCTUnwrap(model.uncertain),target:target,repository:repo)
+        XCTAssertEqual(repo.keys,[cmd.key,cmd.key])
+        XCTAssertEqual(model.history?.open,p); XCTAssertNil(model.uncertain)
+        repo.after={ [weak repo] in repo?.scope="changed" }
+        await model.send(cmd,target:target,repository:repo)
+        XCTAssertNil(model.history); XCTAssertNil(model.uncertain)
+        await model.send(cmd,target:target,repository:repo)
+        XCTAssertEqual(repo.keys.count,3)
+        XCTAssertFalse(model.busy)
+    }
+
+    func testPriceScheduleTransportSeparatesHistoryAndMutationAndRequiresNoStore() async throws {
+        let client=remote(InMemoryAuthTokenStore(tokens:tokens()),InMemoryOrganizationSelectionStore(selectedOrganizationId:"org"))
+        let (target,cmd,p)=try planSample(client.context(organizationId:"org"))
+        let page=try JSONEncoder().encode(planHistory(target,[p]))
+        let scheduled=try JSONEncoder().encode(p)
+        defer { PriceTestURLProtocol.handler=nil }
+        var calls=0
+        PriceTestURLProtocol.handler={ request in
+            calls+=1
+            let read=calls==1
+            let suffix=read ? "future-price-plans" : "future-price-schedules"
+            XCTAssertEqual(request.url?.path,"/api/v1/admin/catalog/control/items/"+target.id+"/"+suffix)
+            XCTAssertEqual(request.httpMethod,"POST")
+            XCTAssertEqual(request.value(forHTTPHeaderField:"Idempotency-Key"),read ? nil : cmd.key)
+            XCTAssertNil(request.value(forHTTPHeaderField:"X-Branch-Id"))
+            XCTAssertFalse(request.httpShouldHandleCookies)
+            return (200,read ? page : scheduled,["Content-Type":"application/json","Cache-Control":calls==3 ? "x-no-store":"no-store"])
+        }
+        let list=try await client.plans(target)
+        XCTAssertEqual(list.open,p)
+        let result=try await client.perform(target,command:cmd)
+        XCTAssertEqual(result,p)
+        do { _=try await client.perform(target,command:cmd); XCTFail() } catch {}
+        XCTAssertEqual(calls,3)
+    }
+}
