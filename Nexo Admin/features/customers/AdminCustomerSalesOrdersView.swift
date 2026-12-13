@@ -169,6 +169,13 @@ struct CustomerOrderLinesView: View {
             if value.services>0 { LabeledContent("Servicios realizados",value:String(value.services)) }
             if value.handoffIssues>0 { LabeledContent("Entregas por revisar",value:String(value.handoffIssues)).foregroundStyle(.orange) }
             if [.confirmed,.partial].contains(order.status), value.remaining != "0", value.kind != .fee {
+                if value.kind == .product {
+                    NavigationLink("Registrar envío ya entregado") {
+                        CustomerFulfilmentView(reference:reference,order:order,line:value,origin:origin,client:client,shipment:true)
+                            .id([origin.organizationId,origin.userId,origin.sessionId,order.id.uuidString,value.id.uuidString,
+                                 String(order.version),String(value.version),"shipment"])
+                    }
+                }
                 NavigationLink(value.kind == .product ? "Registrar retiro" : "Registrar servicio realizado") {
                     CustomerFulfilmentView(reference:reference,order:order,line:value,origin:origin,client:client)
                         .id([origin.organizationId,origin.userId,origin.sessionId,order.id.uuidString,value.id.uuidString,

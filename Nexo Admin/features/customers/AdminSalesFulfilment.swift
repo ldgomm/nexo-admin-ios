@@ -1,10 +1,22 @@
 import Foundation
 import Combine
 
+struct VerifiedShipmentProof: Decodable, Equatable, Sendable {
+    let line: UUID
+    let lineVersion: Int
+    let shipment,delivery,deliveredAt,revision: String
+    func matches(_ item: CustomerSalesLine) -> Bool {
+        item.kind == .product && line==item.id && lineVersion==item.version && creditHistoryDate(deliveredAt) != nil &&
+            AdminCustomerDirectoryClient.validMatchToken(revision) &&
+            [shipment,delivery].allSatisfy { !$0.trimmingCharacters(in:.whitespaces).isEmpty && $0.rangeOfCharacter(from:.controlCharacters)==nil }
+    }
+}
+
 struct SalesOrderProof: Decodable, Identifiable, Equatable, Sendable {
     let id: UUID
     let checksum,media,attachedAt: String
     let size: Int
+    let shipment: VerifiedShipmentProof?
     var valid: Bool {
         AdminCustomerDirectoryClient.validMatchToken(checksum) && creditHistoryDate(attachedAt) != nil &&
             (1...104857600).contains(size) &&
@@ -18,11 +30,16 @@ struct SalesProofPage: Decodable, Sendable {
     let order: CustomerSalesOrder
     let cursor,nextCursor: UUID?
     let proofs: [SalesOrderProof]
-    func valid(_ ref: String,_ expected: CustomerSalesOrder,_ after: UUID?) -> Bool {
+    let line: UUID?
+    let lineVersion: Int?
+    func valid(_ ref: String,_ expected: CustomerSalesOrder,_ after: UUID?,shipment item: CustomerSalesLine?=nil) -> Bool {
+        guard line==item?.id,lineVersion==item?.version else { return false }
         guard readOnly,customer==ref,expected==order,order.valid,cursor==after,proofs.count<=20,
               nextCursor==nil || (proofs.count==20 && proofs.last?.id==nextCursor) else { return false }
         var last=after?.uuidString
         for proof in proofs {
+            if let item { guard proof.shipment?.matches(item)==true else { return false } }
+            else if proof.shipment != nil { return false }
             if !proof.valid || (last.map { $0>=proof.id.uuidString } ?? false) { return false }
             last=proof.id.uuidString
         }
@@ -36,12 +53,18 @@ struct SalesDeliverySelection: Equatable,Sendable {
     let line: CustomerSalesLine
     let proof: SalesOrderProof
     let quantity: String
-    var method: String { line.kind == .product ? "PICKUP" : "SERVICE" }
+    var method: String {
+        if proof.shipment != nil { return "SHIPMENT" }
+        return line.kind == .product ? "PICKUP" : "SERVICE"
+    }
+    var handoff: String { method=="SHIPMENT" ? "X_F_LOGISTICS" : (method=="SERVICE" ? "SERVICE_EXECUTION" : "CUSTOMER_PICKUP") }
+    var handoffStatus: String { method=="SHIPMENT" ? "REQUESTED" : "DELIVERED" }
     var eligible: Bool {
         guard AdminCustomerDirectoryClient.validRef(customer),order.valid,line.valid,proof.valid,
               [.confirmed,.partial].contains(order.status),order.version<Int.max,line.version<Int.max,line.kind != .fee,
               line.documented==line.fulfilled,line.handoffIssues==0,
               let q=CountWire.unsigned(quantity),let open=CountWire.unsigned(line.remaining) else { return false }
+        if let shipment=proof.shipment,!shipment.matches(line) { return false }
         return q>0 && q<=open
     }
     var fields: [String:String] {
@@ -64,7 +87,7 @@ struct SalesDeliveryProposal: Decodable,Equatable,Sendable {
         let item=input.line
         guard line==item.id,lineVersion==item.version,number==item.number,unit==item.baseUnit,proof==input.proof,
               method==input.method,quantity==input.quantity,before==item.remaining,fulfilledBefore==item.fulfilled,
-              handoff==(method=="SERVICE" ? "SERVICE_EXECUTION" : "CUSTOMER_PICKUP"),handoffStatus=="DELIVERED",
+              handoff==input.handoff,handoffStatus==input.handoffStatus,
               var initial=CountWire.unsigned(before),var q=CountWire.unsigned(quantity,scale:precision),
               var done=CountWire.unsigned(fulfilledBefore),let after=CountWire.unsigned(remaining),
               let expected=CountWire.unsigned(fulfilledAfter),open>0 else { return false }
@@ -139,20 +162,27 @@ struct SalesDeliveryReceipt: Decodable, Sendable {
 }
 
 extension AdminCustomerDirectoryClient {
+    static let shipmentProofPath=path+"/sales-order-shipment-evidence"
     static let salesEvidencePath=path+"/sales-order-evidence"
     static let fulfilmentPath=path+"/sales-order-fulfilment"
 
-    func orderProofs(_ customer: String,_ order: CustomerSalesOrder,_ after: UUID?,_ origin: APICommandContext) async throws -> SalesProofPage {
+    func orderProofs(_ customer: String,_ order: CustomerSalesOrder,_ after: UUID?,_ origin: APICommandContext,shipment item: CustomerSalesLine?=nil) async throws -> SalesProofPage {
         try matchContext(origin)
         guard Self.validRef(customer),order.valid else { throw APICommandError.invalidRequest }
         var query=[URLQueryItem(name:"customer",value:customer),.init(name:"order",value:order.id.uuidString.lowercased()),
                    .init(name:"version",value:String(order.version))]
+        if let item {
+            guard item.valid,item.kind == .product,item.remaining != "0",[.confirmed,.partial].contains(order.status)
+            else { throw APICommandError.invalidRequest }
+            query.append(.init(name:"line",value:item.id.uuidString.lowercased()))
+            query.append(.init(name:"lineVersion",value:String(item.version)))
+        }
         if let after { query.append(.init(name:"after",value:after.uuidString.lowercased())) }
-        var ep=APIEndpoint(path:Self.salesEvidencePath,method:.get,queryItems:query,requiresOrganization:true)
+        var ep=APIEndpoint(path:item==nil ? Self.salesEvidencePath : Self.shipmentProofPath,method:.get,queryItems:query,requiresOrganization:true)
         ep.readContext=origin
         let page: SalesProofPage=try await apiClient.send(ep)
         try matchContext(origin)
-        guard page.valid(customer,order,after) else { throw AppError.decoding("No coinciden los comprobantes de este pedido.") }
+        guard page.valid(customer,order,after,shipment:item) else { throw AppError.decoding("No coinciden los comprobantes de este pedido.") }
         return page
     }
 
@@ -191,13 +221,13 @@ extension AdminCustomerDirectoryClient {
     }
 
     func load(_ customer: String,_ order: CustomerSalesOrder,_ after: UUID?,_ origin: APICommandContext,
-              _ client: AdminCustomerDirectoryClient) async {
+              _ client: AdminCustomerDirectoryClient,shipment item: CustomerSalesLine?=nil) async {
         guard pending==nil,receipt==nil else { return }
         clear(); busy=true
         let id=generation
         defer { if generation==id { busy=false } }
         do {
-            let response=try await client.orderProofs(customer,order,after,origin)
+            let response=try await client.orderProofs(customer,order,after,origin,shipment:item)
             guard generation==id,!Task.isCancelled else { return }
             page=response; account=origin
         } catch {

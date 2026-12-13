@@ -1277,3 +1277,104 @@ extension AdminCustomerCreditTests {
     }
     #endif
 }
+
+extension AdminCustomerCreditTests {
+    private func verifiedDoc(_ changes: [String:Any]=[:]) -> [String:Any] {
+        let row: [String:Any]=["line":"20000000-0000-0000-0000-000000000002","lineVersion":4,
+            "shipment":"SH-43","delivery":"DL-2","deliveredAt":"2026-12-01T12:00:00.000001Z",
+            "revision":String(repeating:"d",count:64)]
+        return proofFixture(["shipment":row.merging(changes) { _,v in v }])
+    }
+
+    private func shippedChoice(_ changes: [String:Any]=[:]) throws -> SalesDeliverySelection {
+        let value=try deliverySelection()
+        let data=try JSONSerialization.data(withJSONObject:verifiedDoc(changes))
+        let proof=try JSONDecoder().decode(SalesOrderProof.self,from:data)
+        return .init(customer:value.customer,order:value.order,line:value.line,proof:proof,quantity:value.quantity)
+    }
+    private func shippedPage(_ changes: [String:Any]=[:]) throws -> Data {
+        let page: [String:Any]=["customer":"a+b","readOnly":true,"order":saleHeader(),"proofs":[verifiedDoc()],
+            "line":"20000000-0000-0000-0000-000000000002","lineVersion":4]
+        return try JSONSerialization.data(withJSONObject:page.merging(changes) { _,v in v })
+    }
+
+    private func shippedResponse(_ changes: [String:Any]=[:],key: UUID?=nil) throws -> Data {
+        let proposal: [String:Any]=["proof":verifiedDoc(),"method":"SHIPMENT","handoff":"X_F_LOGISTICS","handoffStatus":"REQUESTED"]
+        return try deliveryData(proposal:proposal.merging(changes) { _,v in v },key:key)
+    }
+
+    func testDeliveredShipmentUsesTheRecordedProofWithoutLettingTheCallerSelectAnExternalId() throws {
+        let input=try shippedChoice()
+        XCTAssertTrue(input.eligible)
+        XCTAssertEqual(input.method,"SHIPMENT")
+        XCTAssertEqual(input.fields["method"],"SHIPMENT")
+        XCTAssertEqual(input.fields["evidence"],input.proof.id.uuidString.lowercased())
+        XCTAssertNil(input.fields["delivery"]);XCTAssertNil(input.fields["shipment"])
+        XCTAssertEqual(try deliverySelection().method,"PICKUP")
+        for change: [String:Any] in [["line":UUID().uuidString],["lineVersion":3],["shipment":""],["delivery":"\n"],
+            ["deliveredAt":"today"],["revision":"missing"]] {
+            XCTAssertFalse(try shippedChoice(change).eligible)
+        }
+    }
+
+    func testShipmentEvidenceCannotBeMixedWithOrderAttachmentsOrAnotherLine() throws {
+        let input=try shippedChoice()
+        func valid(_ changes: [String:Any], shipment: Bool=true) throws -> Bool {
+            try JSONDecoder().decode(SalesProofPage.self,from:shippedPage(changes))
+                .valid(input.customer,input.order,nil,shipment:shipment ? input.line : nil)
+        }
+        XCTAssertTrue(try valid([:]));XCTAssertTrue(try valid(["proofs":[]]))
+        XCTAssertFalse(try valid([:],shipment:false))
+        for changes: [String:Any] in [["line":UUID().uuidString],["lineVersion":5],["proofs":[proofFixture()]],
+            ["proofs":[verifiedDoc(["lineVersion":6])]],["proofs":[verifiedDoc(),verifiedDoc()]],["customer":"other"]] {
+            XCTAssertFalse(try valid(changes))
+        }
+    }
+
+    func testShipmentReviewRejectsAPretendHandoffOrChangedDeliveryAndBindsTheReceipt() throws {
+        let input=try shippedChoice(),origin=CreditHTTP().scope,key=UUID()
+        func read(_ changes: [String:Any]) throws -> SalesDeliveryReview {
+            try JSONDecoder().decode(SalesDeliveryReview.self,from:shippedResponse(changes))
+        }
+        let review=try read([:])
+        XCTAssertTrue(review.valid(input,origin))
+        for change: [String:Any] in [["handoffStatus":"DELIVERED"],["method":"PICKUP"],["handoff":"CUSTOMER_PICKUP"],
+            ["proof":verifiedDoc(["delivery":"DL-9"])],["proof":verifiedDoc(["revision":String(repeating:"f",count:64)])]] {
+            XCTAssertFalse(try read(change).valid(input,origin))
+        }
+        let command=SalesDeliveryIntent(origin:origin,selection:input,review:review,key:key,reason:"Retiro confirmado")
+        XCTAssertTrue(try JSONDecoder().decode(SalesDeliveryReceipt.self,from:shippedResponse(key:key)).valid(command))
+        XCTAssertFalse(try JSONDecoder().decode(SalesDeliveryReceipt.self,from:deliveryData(key:key)).valid(command))
+    }
+
+    #if canImport(UIKit)
+    func testShipmentEvidenceTransportUsesTheSelectedLineAndDropsAnObsoleteAccount() async throws {
+        let (host,session,network)=try policyConnection()
+        defer { RegistrationURLProtocol.install(host,nil); session.invalidateAndCancel() }
+        let input=try shippedChoice(), origin=try network.currentReadContext()
+        let client=AdminCustomerDirectoryClient(apiClient:network),model=SalesDeliveryModel()
+        let docs=try shippedPage(),route=AdminCustomerDirectoryClient.shipmentProofPath
+        RegistrationURLProtocol.install(host) { req in
+            XCTAssertEqual(req.httpMethod,"GET");XCTAssertEqual(req.url?.path,route)
+            XCTAssertEqual(req.url?.query,"customer=a%2Bb&order=10000000-0000-0000-0000-000000000001&version=5&line=20000000-0000-0000-0000-000000000002&lineVersion=4")
+            XCTAssertNil(req.value(forHTTPHeaderField:"Idempotency-Key"))
+            XCTAssertEqual(req.value(forHTTPHeaderField:"X-Organization-Id"),"org")
+            XCTAssertEqual(req.cachePolicy,.reloadIgnoringLocalCacheData)
+            return (200,docs)
+        }
+        await model.load(input.customer,input.order,nil,origin,client,shipment:input.line)
+        XCTAssertEqual(model.page?.proofs.first,input.proof)
+        let preview=try shippedResponse()
+        RegistrationURLProtocol.install(host) { _ in (200,preview) }
+        await model.preview(input,origin,client)
+        XCTAssertEqual(model.review?.impact.proposal.handoffStatus,"REQUESTED")
+        let http=CreditHTTP()
+        http.data=docs;http.switchAfter=true
+        do {
+            _=try await AdminCustomerDirectoryClient(apiClient:http).orderProofs(input.customer,input.order,nil,http.scope,shipment:input.line)
+            XCTFail()
+        } catch { XCTAssertTrue(error is APICommandError) }
+        XCTAssertEqual(http.calls.count,1)
+    }
+    #endif
+}

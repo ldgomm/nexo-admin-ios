@@ -358,11 +358,11 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             default: throw APICommandError.invalidRequest
             }
         }
-        if [AdminCustomerDirectoryClient.salesOrdersPath,AdminCustomerDirectoryClient.salesLinesPath,AdminCustomerDirectoryClient.salesEvidencePath,AdminCustomerDirectoryClient.salesShipmentsPath].contains(endpoint.path) {
+        if [AdminCustomerDirectoryClient.salesOrdersPath,AdminCustomerDirectoryClient.salesLinesPath,AdminCustomerDirectoryClient.salesEvidencePath,AdminCustomerDirectoryClient.salesShipmentsPath,AdminCustomerDirectoryClient.shipmentProofPath].contains(endpoint.path) {
             let lines=endpoint.path != AdminCustomerDirectoryClient.salesOrdersPath
             let parameters=endpoint.queryItems
             let names=parameters.map(\.name)
-            let shipment=endpoint.path==AdminCustomerDirectoryClient.salesShipmentsPath
+            let shipment=[AdminCustomerDirectoryClient.salesShipmentsPath,AdminCustomerDirectoryClient.shipmentProofPath].contains(endpoint.path)
             let required=shipment ? ["customer","order","version","line","lineVersion"] : (lines ? ["customer","order","version"] : ["customer"])
             guard endpoint.method == .get, body==nil, endpoint.requiresAuth, endpoint.requiresOrganization,
                   endpoint.readContext != nil, endpoint.customerMatchContext==nil, endpoint.branchId==nil,
