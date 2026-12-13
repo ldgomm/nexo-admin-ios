@@ -2289,3 +2289,197 @@ final class AdminCatalogModerationTests: XCTestCase {
         XCTAssertEqual(paths, [base, base + "-previews", base + "-confirmations"])
     }
 }
+
+// E392. The endpoint decides which operations are available to this user.
+private func visibilityTestState(reviewer: Bool = true) -> CatalogVisibilityState {
+    .init(schemaVersion: 1, organizationId: "org", itemId: "item_001", version: 2,
+          visibility: "PUBLIC_PENDING_REVIEW", stage: "APPROVED",
+          operations: reviewer ? [.publish, .withdraw] : [], approvalId: reviewer ? archiveTestKey : nil,
+          visible: false, searchable: false, card: nil)
+}
+
+private func visibilityTestDraft(_ choice: CatalogVisibilityOperation = .publish) -> CatalogVisibilityProposal {
+    .init(expectedVersion: 2, approvalId: choice == .publish ? archiveTestKey : nil, operation: choice, reason: "Revisión conforme")
+}
+
+private func visibilityTestPreview(_ choice: CatalogVisibilityOperation = .publish) -> CatalogVisibilityPreview {
+    .init(schemaVersion: 1, organizationId: "org", previewId: archiveTestKey, previewHash: String(repeating: "a", count: 64),
+          expiresAt: archiveTestTime(), candidate: .init(itemId: "item_001", name: "Producto 1", expectedVersion: 2,
+          nextVersion: 3, approvalId: choice == .publish ? archiveTestKey : nil, operation: choice, reason: "Revisión conforme",
+          amount: "7.250000", currency: "USD", status: "ACTIVE", previousVisibility: "PUBLIC_PENDING_REVIEW",
+          visibility: choice.visibility, visible: choice == .publish, searchable: false,
+          sourceHash: String(repeating: "b", count: 64), scopeHash: String(repeating: "c", count: 64)), applied: false)
+}
+
+private func visibilityTestReceipt(_ p: CatalogVisibilityPreview, _ key: String) -> CatalogVisibilityReceipt {
+    .init(schemaVersion: 1, organizationId: "org", itemId: "item_001", previewId: p.previewId, previewHash: p.previewHash,
+          requestKey: key, commandId: archiveTestKey, auditId: archiveTestKey, eventId: archiveTestKey,
+          version: p.candidate.nextVersion, candidate: p.candidate, effectiveAt: archiveTestTime(-1), applied: true)
+}
+
+@MainActor
+private final class VisibilityFixture: AdminCatalogVisibilityRepository {
+    var identity = "org|reviewer|session"
+    var reviewer = true
+    var previews = 0
+    var keys: [String] = []
+    var lost = false
+    func submissionContext(organizationId: String) throws -> String { identity }
+    func visibility(org: String, item: AdminCatalogControlItem) async throws -> CatalogVisibilityState {
+        visibilityTestState(reviewer: reviewer)
+    }
+    func previewVisibility(org: String, item: AdminCatalogControlItem, state: CatalogVisibilityState,
+                         proposal: CatalogVisibilityProposal) async throws -> CatalogVisibilityPreview {
+        previews += 1
+        return visibilityTestPreview(proposal.operation)
+    }
+    func confirmVisibility(org: String, preview: CatalogVisibilityPreview, key: String) async throws -> CatalogVisibilityReceipt {
+        keys.append(key)
+        if lost { throw AdminCatalogSubmissionError.unavailable }
+        return visibilityTestReceipt(preview, key)
+    }
+}
+
+@MainActor
+final class AdminCatalogVisibilityTests: XCTestCase {
+    private func changed<T: Codable>(_ value: T, _ key: String, _ field: Any) throws -> T {
+        var dict = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(value)) as? [String: Any])
+        dict[key] = field
+        return try JSONDecoder().decode(T.self, from: JSONSerialization.data(withJSONObject: dict))
+    }
+
+    func testVisibilityReaderHasNoApprovalAndRejectsForeignContexts() throws {
+        let item = try moderationTestItem()
+        let view = visibilityTestState(reviewer: false)
+        try view.validate(org: "org", item: item)
+        XCTAssertThrowsError(try view.validate(org: "other", item: item))
+        XCTAssertThrowsError(try changed(view, "approvalId", archiveTestKey).validate(org: "org", item: item))
+        XCTAssertThrowsError(try changed(view, "visible", true).validate(org: "org", item: item))
+        XCTAssertThrowsError(try changed(view, "version", 3).validate(org: "org", item: item))
+        XCTAssertThrowsError(try visibilityTestDraft().validate(state: view))
+    }
+
+    func testVisibilityAuthorizationExpiresWhenTheReviewChanges() throws {
+        let item = try moderationTestItem()
+        let state = visibilityTestState()
+        try state.validate(org: "org", item: item)
+        for stage in ["CHANGED", "PENDING", "OBSOLETE", "UNVERIFIED"] {
+            let changedState = try changed(state, "stage", stage)
+            XCTAssertThrowsError(try changedState.validate(org: "org", item: item))
+            XCTAssertThrowsError(try visibilityTestDraft().validate(state: changedState))
+        }
+        try visibilityTestDraft(.withdraw).validate(state: state)
+        XCTAssertThrowsError(try changed(visibilityTestDraft(), "approvalId", UUID().uuidString.lowercased()).validate(state: state))
+        XCTAssertThrowsError(try changed(visibilityTestDraft(.withdraw), "approvalId", archiveTestKey).validate(state: state))
+        XCTAssertThrowsError(try visibilityTestDraft(.suspend).validate(state: state))
+        XCTAssertThrowsError(try visibilityTestDraft(.release).validate(state: state))
+        XCTAssertEqual(CatalogVisibilityOperation.release.visibility, "PRIVATE")
+    }
+
+    func testVisibilityPreviewBindsVersionAndExcludesSearch() throws {
+        let item = try moderationTestItem()
+        let draft = visibilityTestDraft()
+        let state = visibilityTestState()
+        let p = visibilityTestPreview()
+        try p.validate(org: "org", item: item, state: state, proposal: draft)
+        XCTAssertThrowsError(try p.validate(org: "org", item: item, state: state, proposal: visibilityTestDraft(.withdraw)))
+        XCTAssertThrowsError(try changed(p, "expiresAt", archiveTestTime(-10)).validate(org: "org", item: item, state: state, proposal: draft))
+        for (name, value) in [("visible", false), ("searchable", true)] {
+            let c = try changed(p.candidate, name, value)
+            let raw = try JSONSerialization.jsonObject(with: JSONEncoder().encode(c))
+            XCTAssertThrowsError(try changed(p, "candidate", raw).validate(org: "org", item: item, state: state, proposal: draft))
+        }
+    }
+
+    func testVisibilityReceiptMatchesOriginalKeyAndResult() throws {
+        let p = visibilityTestPreview(.withdraw)
+        let r = visibilityTestReceipt(p, archiveTestKey)
+        try r.validate(org: "org", preview: p, key: archiveTestKey)
+        XCTAssertThrowsError(try changed(r, "applied", false).validate(org: "org", preview: p, key: archiveTestKey))
+        XCTAssertThrowsError(try changed(r, "version", 2).validate(org: "org", preview: p, key: archiveTestKey))
+        XCTAssertThrowsError(try r.validate(org: "org", preview: p, key: UUID().uuidString.lowercased()))
+    }
+
+    func testVisibilityReaderCannotPrepareAndChangedSessionCannotSave() async throws {
+        let client = VisibilityFixture()
+        let item = try moderationTestItem()
+        let attempts = CatalogVisibilityAttempts()
+        client.reviewer = false
+        let reader = AdminCatalogVisibilityModel(repository: client, org: "org", item: item, attempts: attempts)
+        await reader.load()
+        await reader.prepare(.publish, reason: "Revisión conforme")
+        XCTAssertEqual(client.previews, 0)
+        client.reviewer = true
+        let model = AdminCatalogVisibilityModel(repository: client, org: "org", item: item, attempts: attempts)
+        await model.load()
+        await model.prepare(.publish, reason: "Revisión conforme")
+        XCTAssertEqual(model.phase, .review)
+        client.identity += "-changed"
+        await model.confirm()
+        XCTAssertEqual(model.phase, .blocked)
+        XCTAssertTrue(client.keys.isEmpty)
+    }
+
+    func testVisibilityInterruptedResponseReusesOneVisibilityKey() async throws {
+        let client = VisibilityFixture()
+        let item = try moderationTestItem()
+        let attempts = CatalogVisibilityAttempts()
+        let model = AdminCatalogVisibilityModel(repository: client, org: "org", item: item, attempts: attempts)
+        await model.load()
+        await model.prepare(.withdraw, reason: "Revisión conforme")
+        client.lost = true
+        await model.confirm()
+        XCTAssertEqual(model.phase, .uncertain)
+        client.lost = false
+        let next = AdminCatalogVisibilityModel(repository: client, org: "org", item: item, attempts: attempts)
+        await next.load()
+        await next.confirm()
+        XCTAssertEqual(next.phase, .done)
+        XCTAssertEqual(client.keys.count, 2)
+        XCTAssertEqual(Set(client.keys).count, 1)
+        XCTAssertEqual(client.previews, 1)
+        XCTAssertTrue(attempts.pending.isEmpty)
+    }
+
+    func testVisibilityTransportKeepsReviewAndConfirmationSeparate() async throws {
+        let end = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600))
+        let tokens = SessionTokens(accessToken: UUID().uuidString, accessTokenExpiresAt: end,
+                                   refreshToken: UUID().uuidString, refreshTokenExpiresAt: end,
+                                   sessionId: "session", userId: "actor", mustChangePassword: false)
+        let store = InMemoryAuthTokenStore(tokens: tokens)
+        let org = InMemoryOrganizationSelectionStore(selectedOrganizationId: "org")
+        let remote = RemoteAdminCatalogControlRepository(baseURL: try XCTUnwrap(URL(string: "https://nexo.example.invalid")),
+            tokenStore: store, organizationStore: org, protocolClasses: [ArchiveTestURLProtocol.self])
+        let preview = visibilityTestPreview()
+        let item = try moderationTestItem()
+        var paths: [String] = []
+        defer { ArchiveTestURLProtocol.handler = nil }
+        ArchiveTestURLProtocol.handler = { request in
+            let path = try XCTUnwrap(request.url?.path)
+            paths.append(path)
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Organization-Id"), "org")
+            XCTAssertNil(request.value(forHTTPHeaderField: "X-Branch-Id"))
+            XCTAssertFalse(request.httpShouldHandleCookies)
+            let headers = ["Content-Type":"application/json","Cache-Control":"no-store"]
+            let key = request.value(forHTTPHeaderField: "Idempotency-Key")
+            if path.hasSuffix("visibility") {
+                XCTAssertEqual(request.httpMethod, "GET")
+                XCTAssertNil(key)
+                return (200,try JSONEncoder().encode(visibilityTestState()),headers)
+            }
+            XCTAssertEqual(request.httpMethod, "POST")
+            if path.hasSuffix("visibility-previews") {
+                XCTAssertNil(key)
+                return (200,try JSONEncoder().encode(preview),headers)
+            }
+            XCTAssertEqual(key, archiveTestKey)
+            return (200,try JSONEncoder().encode(visibilityTestReceipt(preview, archiveTestKey)),headers)
+        }
+        let state = try await remote.visibility(org: "org", item: item)
+        XCTAssertTrue(state.operations.contains(.publish))
+        let value = try await remote.previewVisibility(org: "org", item: item, state: state, proposal: visibilityTestDraft())
+        _ = try await remote.confirmVisibility(org: "org", preview: value, key: archiveTestKey)
+        let base = "/api/v1/admin/catalog/control/items/item_001/discovery-visibility"
+        XCTAssertEqual(paths, [base, base + "-previews", base + "-confirmations"])
+    }
+}

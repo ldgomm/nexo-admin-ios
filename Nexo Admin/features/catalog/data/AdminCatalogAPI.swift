@@ -699,3 +699,38 @@ extension RemoteAdminCatalogControlRepository: AdminCatalogModerationRepository 
         return receipt
     }
 }
+
+// E392 reuses the authenticated session and redirect policy of the selected catalogue.
+extension RemoteAdminCatalogControlRepository: AdminCatalogVisibilityRepository {
+    func visibility(org: String, item: AdminCatalogControlItem) async throws -> CatalogVisibilityState {
+        let data = try await send(organization: org, item: item.id, suffix: "discovery-visibility", body: nil, key: nil)
+        let state = try JSONDecoder().decode(CatalogVisibilityState.self, from: data)
+        try state.validate(org: org, item: item)
+        return state
+    }
+
+    func previewVisibility(org: String, item: AdminCatalogControlItem, state: CatalogVisibilityState,
+                         proposal: CatalogVisibilityProposal) async throws -> CatalogVisibilityPreview {
+        try state.validate(org: org, item: item)
+        try proposal.validate(state: state)
+        let data = try await send(organization: org, item: item.id, suffix: "discovery-visibility-previews",
+                                  body: JSONEncoder().encode(proposal), key: nil)
+        let preview = try JSONDecoder().decode(CatalogVisibilityPreview.self, from: data)
+        try preview.validate(org: org, item: item, state: state, proposal: proposal)
+        return preview
+    }
+
+    func confirmVisibility(org: String, preview: CatalogVisibilityPreview, key: String) async throws -> CatalogVisibilityReceipt {
+        guard preview.organizationId == org, !preview.applied, AdminCatalogPriceWire.uuid(key),
+              AdminCatalogPriceWire.uuid(preview.previewId), AdminCatalogPriceWire.hash(preview.previewHash),
+              preview.candidate.visible == (preview.candidate.operation == .publish),
+              preview.candidate.visibility == preview.candidate.operation.visibility, !preview.candidate.searchable
+        else { throw AdminCatalogSubmissionError.invalidProposal }
+        let command = ["previewId": preview.previewId, "previewHash": preview.previewHash]
+        let data = try await send(organization: org, item: preview.candidate.itemId, suffix: "discovery-visibility-confirmations",
+                                  body: JSONEncoder().encode(command), key: key)
+        let receipt = try JSONDecoder().decode(CatalogVisibilityReceipt.self, from: data)
+        try receipt.validate(org: org, preview: preview, key: key)
+        return receipt
+    }
+}

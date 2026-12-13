@@ -28,6 +28,12 @@ struct AdminCatalogDiscoveryReviewView: View {
                         Text(item.branchName ?? item.activityName)
                         Text("Estado en el negocio · " + item.statusTitle)
                             .font(.caption).foregroundStyle(.secondary)
+                        if let control = repository as? any AdminCatalogVisibilityRepository {
+                            AdminCatalogVisibilityLink(repository: control, org: organizationId, item: item) {
+                                Task { await load() }
+                            }
+                            .id("visibility|" + organizationId + "|" + item.id + "|" + String(item.version))
+                        }
                         if let reviewer = repository as? any AdminCatalogModerationRepository {
                             AdminCatalogModerationLink(repository: reviewer, org: organizationId, item: item) {
                                 Task { await load() }

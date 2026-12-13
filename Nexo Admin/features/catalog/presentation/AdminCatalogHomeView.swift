@@ -351,6 +351,11 @@ struct AdminCatalogControlView: View {
                             AdminCatalogModerationLink(repository: reviewer, org: organizationId, item: item) { reload() }
                                 .id("moderation|" + organizationId + "|" + item.id + "|" + String(item.version))
                         }
+                        if ["PUBLIC_PENDING_REVIEW","PUBLIC","HIDDEN_TEMPORARILY","SUSPENDED_BY_PLATFORM"].contains(item.visibility),
+                           let control = repository as? any AdminCatalogVisibilityRepository {
+                            AdminCatalogVisibilityLink(repository: control, org: organizationId, item: item) { reload() }
+                                .id("visibility|" + organizationId + "|" + item.id + "|" + String(item.version))
+                        }
                         LabeledContent("Estado",value:item.statusTitle)
                         if let visibility = AdminCatalogDiscoveryStatus(rawValue: item.visibility) {
                             LabeledContent("Visibilidad externa", value: visibility.title)
