@@ -13,6 +13,7 @@ enum CatalogPolicyPath: String, Codable, Sendable {
     case dependencies = "quantity-dependencies"
     case countContext = "count-context"
     case physicalCount = "physical-count"
+    case importActivation = "import-activation"
 }
 enum CatalogPolicyOperation: String, Sendable {
     case review = "previews", confirm = "confirmations", history

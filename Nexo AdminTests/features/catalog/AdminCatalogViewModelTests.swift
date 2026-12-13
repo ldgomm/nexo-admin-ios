@@ -4236,3 +4236,112 @@ extension AdminCatalogQuantityTests {
         XCTAssertFalse(report.stockChanges)
     }
 }
+
+extension AdminCatalogProductImportTests {
+    private func importActivationReview(session: String="scope", changes: [String:Any]=[:], top: [String:Any]=[:]) throws ->
+        (CatalogPolicyTarget,CatalogPolicyReview<CatalogImportActivation>) {
+        var object=try XCTUnwrap(JSONSerialization.jsonObject(with:catalogSample()) as? [String:Any])
+        var rows=try XCTUnwrap(object["items"] as? [[String:Any]])
+        let amount="12345678901234567890123456789012.123456"
+        let data:[String:Any]=["sourceType":"IMPORTED","status":"DRAFT","sku":"PROD-1","priceAmount":amount,
+                               "branchId":"branch","branchName":"Tienda","unitCode":"each","version":3]
+        for (name,value) in data { rows[0][name]=value }
+        object["items"]=rows
+        let item=try items(JSONSerialization.data(withJSONObject:object)).items[0]
+        let target=CatalogPolicyTarget(organization:"org",membership:"member",session:session,item:item)
+        var value:[String:Any]=["itemId":item.id,"name":item.name,"sku":"PROD-1","itemType":"PRODUCT","sourceType":"IMPORTED",
+            "expectedVersion":3,"branchId":"branch","branchName":"Tienda","activityId":item.activityId,
+            "taxProfileId":"profile","taxProfileName":"Inventario","unitCode":"each","unitName":"Unidad","unitVersion":1,
+            "amount":amount,"currency":"USD","originalAmount":"3.000000","priceChanges":2,"line":2,
+            "batchId":UUID().uuidString.lowercased(),"registrationAuditId":UUID().uuidString.lowercased(),
+            "previousStatus":"DRAFT","status":"ACTIVE","visibility":"PRIVATE","stockChanges":false,
+            "externalPublication":false,"undoBatchAvailableAfterActivation":false,"blockers":[String]()]
+        for (name,field) in changes { value[name]=field }
+        var json:[String:Any]=["schemaVersion":1,"organizationId":"org","actorMembershipId":"member","itemId":item.id,
+            "policy":"import-activation","asOf":priceTestTime(-15),"impact":value,"readOnly":true,"canConfirm":true,
+            "impactHash":String(repeating:"a",count:64),"reviewToken":String(repeating:"e",count:64)]
+        for (name,field) in top { json[name]=field }
+        let review=try JSONDecoder().decode(CatalogPolicyReview<CatalogImportActivation>.self,
+                                            from:JSONSerialization.data(withJSONObject:json))
+        return (target,review)
+    }
+
+    private func importActivationEvent(_ command: CatalogPolicyCommand<CatalogImportActivation>,version: Int=4,
+                                       visibility: String="PRIVATE") -> CatalogPolicyReceipt<CatalogImportActivation> {
+        let review=command.review
+        return .init(schemaVersion:1,organizationId:"org",actorMembershipId:"member",itemId:review.itemId,policy:.importActivation,
+            auditId:priceTestKey,requestKey:command.id,impact:review.impact,impactHash:review.impactHash,reason:command.reason,
+            result:.init(version:version,appliedAt:priceTestTime(-5),revisionId:UUID().uuidString.lowercased(),activated:true,
+                         status:"ACTIVE",visibility:visibility,preservedOtherFields:true))
+    }
+
+    func testImportActivationRequiresPrivateExactItemDomainAndProvenance() throws {
+        let (target,review)=try importActivationReview()
+        XCTAssertTrue(CatalogImportActivation.hasHistoryOrDraft(target.item))
+        XCTAssertFalse(CatalogImportActivation.hasHistoryOrDraft(try priceTestItem()))
+        XCTAssertEqual(review.impact.input,["expectedVersion":"3"])
+        try review.validate(target,input:review.impact.input)
+        let invalid:[String:Any]=["sourceType":"ADOPTED","itemType":"SERVICE","line":1,"expectedVersion":2,
+            "batchId":"wrong","registrationAuditId":"invalid","previousStatus":"ACTIVE","status":"DRAFT","visibility":"PUBLIC",
+            "branchId":"another","branchName":"otra","activityId":"unknown","sku":"ANOTHER","unitCode":"case",
+            "unitVersion":0,"amount":"12345678901234567890123456789012.123455","priceChanges":0,"originalAmount":"-1",
+            "currency":"EUR","externalPublication":true,"stockChanges":true,"undoBatchAvailableAfterActivation":true]
+        for (key,value) in invalid {
+            let (_,wrong)=try importActivationReview(changes:[key:value])
+            XCTAssertThrowsError(try wrong.validate(target,input:review.impact.input),key)
+        }
+    }
+
+    func testImportActivationBlocksConflictsAndDoesNotAcceptHistoryWithAPublicOrExtraVersion() throws {
+        for name in ["DUPLICATE_SKU","DUPLICATE_NAME","PENDING_PRICE","UNIT_DIMENSION"] {
+            let (target,review)=try importActivationReview(changes:["blockers":[name]],top:["canConfirm":false,"reviewToken":NSNull()])
+            try review.validate(target,input:review.impact.input)
+            XCTAssertThrowsError(try CatalogPolicyCommand(target,review:review,input:review.impact.input,reason:"Confirmación"))
+        }
+        let (target,review)=try importActivationReview()
+        let cmd=try CatalogPolicyCommand(target,review:review,input:review.impact.input,reason:"Revisado al importar")
+        try cmd.check(importActivationEvent(cmd),for:target)
+        XCTAssertThrowsError(try cmd.check(importActivationEvent(cmd,version:5),for:target))
+        XCTAssertThrowsError(try cmd.check(importActivationEvent(cmd,visibility:"PUBLIC"),for:target))
+        XCTAssertThrowsError(try CatalogPolicyCommand(target,review:review,input:review.impact.input,reason:"AB"))
+        XCTAssertEqual(cmd.body["confirmation"],"ACTIVATE_PRIVATE_PRODUCT")
+        XCTAssertNil(cmd.body["amount"]); XCTAssertNil(cmd.body["batchId"]); XCTAssertNil(cmd.body["visibility"])
+    }
+
+    func testImportActivationRecoversMissingReplyOnlyFromMatchingHistoryAndClearsOnSessionChange() async throws {
+        let (target,review)=try importActivationReview()
+        let model=CatalogPolicyModel<CatalogImportActivation>()
+        let repo=CatalogPolicyStub(); repo.output[.review]=try JSONEncoder().encode(review)
+        await model.preview(target,repository:repo,input:review.impact.input) { _ in }
+        let cmd=try CatalogPolicyCommand(target,review:XCTUnwrap(model.review),input:review.impact.input,reason:"Revisado en tienda")
+        repo.failure = .unavailable
+        await model.confirm(target,repository:repo,command:cmd)
+        XCTAssertEqual(model.uncertain?.id,cmd.id); XCTAssertNil(model.receipt)
+        let event=importActivationEvent(cmd)
+        let history=CatalogPolicyHistory(schemaVersion:1,organizationId:"org",actorMembershipId:"member",itemId:target.id,
+            policy:.importActivation,readOnly:true,asOf:priceTestTime(-1),hasMore:false,events:[event])
+        repo.failure=nil; repo.output[.history]=try JSONEncoder().encode(history)
+        await model.load(target,repository:repo)
+        XCTAssertEqual(model.receipt,event); XCTAssertNil(model.uncertain); XCTAssertEqual(repo.keys,[cmd.id])
+        repo.session="changed"
+        await model.load(target,repository:repo)
+        XCTAssertNil(model.receipt); XCTAssertNil(model.history)
+    }
+
+    func testImportActivationTransportBindsItemAndOnlySuppliesTheKeyOnConfirmation() async throws {
+        let client=referenceClient()
+        let (target,review)=try importActivationReview(session:client.context(organizationId:"org"))
+        let cmd=try CatalogPolicyCommand(target,review:review,input:review.impact.input,reason:"Revisado en tienda")
+        defer { PriceTestURLProtocol.handler=nil }
+        PriceTestURLProtocol.handler={ request in
+            let key=request.value(forHTTPHeaderField:"Idempotency-Key")
+            let path="/api/v1/admin/catalog/control/items/"+target.id+"/import-activation-"
+            XCTAssertEqual(request.url?.path,path+(key==nil ? "previews" : "confirmations"))
+            if let key { XCTAssertEqual(key,cmd.id) }
+            XCTAssertNil(request.value(forHTTPHeaderField:"X-Branch-Id")); XCTAssertNil(request.url?.query)
+            return (200,Data("{}".utf8),["Content-Type":"application/json","Cache-Control":"no-store"])
+        }
+        _=try await client.catalogPolicy(target,path:.importActivation,operation:.review,body:review.impact.input,key:nil)
+        _=try await client.catalogPolicy(target,path:.importActivation,operation:.confirm,body:cmd.body,key:cmd.id)
+    }
+}

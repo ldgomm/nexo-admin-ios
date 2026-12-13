@@ -276,6 +276,7 @@ struct AdminCatalogControlView: View {
     @Environment(\.adminCatalogPriceRepository) private var priceRepository
     @State private var priceItem: AdminCatalogControlItem?
     @State private var futureTarget: CatalogFuturePriceTarget?
+    @State private var importTarget: CatalogPolicyTarget?
     @State private var countTarget: CatalogPolicyTarget?
     @State private var dependencyTarget: CatalogPolicyTarget?
     @State private var unitTarget: CatalogPolicyTarget?
@@ -336,6 +337,12 @@ struct AdminCatalogControlView: View {
                     Section(item.name) {
                         LabeledContent("Precio registrado",value:item.priceText)
                         if let units=repository as? any CatalogPolicyRepository, let membership=model.page?.actorMembershipId {
+                            if canPublish, CatalogImportActivation.hasHistoryOrDraft(item) {
+                                Button(item.status=="DRAFT" ? "Activar producto importado" : "Historial de activación") {
+                                    guard let session=try? units.context(organizationId:organizationId) else { reload(); return }
+                                    importTarget=CatalogPolicyTarget(organization:organizationId,membership:membership,session:session,item:item)
+                                }
+                            }
                             if ["PRODUCT","PART","KIT"].contains(item.type) {
                                 Button("Conteos con aprobación") {
                                     guard let session=try? units.context(organizationId:organizationId) else { reload(); return }
@@ -457,6 +464,11 @@ struct AdminCatalogControlView: View {
         .sheet(item:$publicationItem,onDismiss: { reload() }) { item in
             if let repository=publicationRepository {
                 AdminCatalogPublicationView(repository:repository,organizationId:organizationId,item:item)
+            }
+        }
+        .sheet(item:$importTarget,onDismiss: { reload() }) { target in
+            if let policies=repository as? any CatalogPolicyRepository {
+                CatalogImportActivationView(target:target,repository:policies)
             }
         }
         .sheet(item:$packagingTarget,onDismiss: { reload() }) { target in
