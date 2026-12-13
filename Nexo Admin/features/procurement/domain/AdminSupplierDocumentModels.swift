@@ -140,6 +140,7 @@ struct AdminSupplierDocumentLine: Identifiable, Equatable, Sendable {
 
 struct AdminSupplierDocument: Identifiable, Equatable, Sendable {
     var orderTerms: SupplierInvoiceTerms? = nil
+    var invoiceTerms: SupplierDocumentTerms? = nil
     let id: String
     let branchId: String
     let supplierId: String

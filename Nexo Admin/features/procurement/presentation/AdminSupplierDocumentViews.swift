@@ -229,7 +229,29 @@ struct AdminSupplierDocumentDetailView: View {
                 LabeledContent("Versión", value: String(document.version))
             }
 
-            if let terms=document.orderTerms {
+            if let recorded = document.invoiceTerms {
+                Section("Condición al crear el documento") {
+                    LabeledContent("Origen", value: recorded.source == .supplier ? "Proveedor" : "Orden de compra")
+                    LabeledContent("Versión de origen", value: String(recorded.version))
+                    if let date = recorded.suggestedDate, let days = recorded.days {
+                        LabeledContent("Plazo original", value: days == 0 ? "Inmediato" : String(days) + " días")
+                        LabeledContent("Fecha sugerida", value: date)
+                        if let actual = document.dueDate, date != actual {
+                            Text("El vencimiento acordado difiere de la sugerencia original.").foregroundStyle(.orange)
+                        }
+                    } else {
+                        Text("Condición personalizada. Si queda saldo, se requiere el vencimiento acordado.")
+                    }
+                    Text("Se conserva el plazo original. La sugerencia usa la fecha de emisión del documento.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            } else {
+                Section("Condición al crear el documento") {
+                    Text("No hay una condición original disponible para esta consulta.").foregroundStyle(.secondary)
+                }
+            }
+
+            if let terms=document.orderTerms, document.invoiceTerms?.version != terms.version {
                 Section("Condición de la orden vinculada") {
                     LabeledContent("Versión de la orden",value:String(terms.version))
                     if let date=terms.suggestedDate,let days=terms.days {

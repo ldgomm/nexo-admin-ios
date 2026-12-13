@@ -56,7 +56,7 @@ extension AdminSupplierDocumentDTO {
         }
 
         guard SupplierInvoiceTerms.date(documentDate) != nil,Set(mappedLines.map(\.id)).count==mappedLines.count,
-              orderTerms?.matches(self) != false else {
+              orderTerms?.matches(self) != false, invoiceTerms?.matches(self) != false else {
             throw AppError.decoding("No se pudieron verificar las líneas y condiciones de la orden.")
         }
         if let dueDate {
@@ -106,6 +106,7 @@ extension AdminSupplierDocumentDTO {
             throw AppError.decoding("Falta el vencimiento de un documento confirmado con saldo.")
         }
         result.orderTerms=orderTerms
+        result.invoiceTerms=invoiceTerms
         return result
     }
 }

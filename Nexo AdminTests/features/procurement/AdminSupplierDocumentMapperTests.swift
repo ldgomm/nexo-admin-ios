@@ -47,7 +47,8 @@ class AdminSupplierDocumentMapperTests: XCTestCase {
         status: String = "CONFIRMED",
         accountingStatus: String = "FUTURE_REVIEW",
         lineCurrency: String = "USD",
-        quantity: String = "10"
+        quantity: String = "10",
+        orderReferences: [String] = ["po_1"]
     ) -> AdminSupplierDocumentDTO {
         let money: (String, String) -> AdminProcurementMoneyDTO = {
             AdminProcurementMoneyDTO(amount: $0, currency: $1)
@@ -104,7 +105,7 @@ class AdminSupplierDocumentMapperTests: XCTestCase {
             documentDate: "2026-07-23",
             dueDate: "2026-08-22",
             currency: "USD",
-            purchaseOrderIds: ["po_1"],
+            purchaseOrderIds: orderReferences,
             purchaseReceiptIds: ["pr_1"],
             lines: [line],
             subtotal: usd("100.00"),
@@ -209,5 +210,58 @@ extension AdminSupplierDocumentMapperTests {
         XCTAssertNotNil(model.detailErrorMessage)
         await model.loadNextPage()
         XCTAssertEqual(repository.supplierDocumentListQueries.count,1)
+    }
+}
+
+extension AdminSupplierDocumentMapperTests {
+    func testOriginalSupplierTermsRemainSeparateFromTheAgreedDateAndPayment() throws {
+        var row=makeDTO(orderReferences:[])
+        XCTAssertNil(try row.toDomain().invoiceTerms)
+        for value in [
+            SupplierDocumentTerms(document:"sdoc_1",supplier:"sup_1",source:.supplier,order:nil,
+                version:1,mode:"NET_DAYS",days:10,suggestedDate:"2026-08-02"),
+            SupplierDocumentTerms(document:"sdoc_1",supplier:"sup_1",source:.supplier,order:nil,
+                version:3,mode:"CUSTOM",days:nil,suggestedDate:nil)
+        ] {
+            row.invoiceTerms=value
+            let document=try row.toDomain()
+            XCTAssertEqual(document.invoiceTerms,value)
+            XCTAssertEqual(document.dueDate,"2026-08-22")
+            XCTAssertEqual(document.payableAmount.amount,80)
+        }
+    }
+
+    func testOrderVersionMayAdvanceWithoutRewritingCapturedTerms() throws {
+        var row=makeDTO()
+        row.orderTerms = .init(order:"po_1",mode:"NET_DAYS",version:6,days:30,suggestedDate:"2026-08-22")
+        row.invoiceTerms = .init(document:"sdoc_1",supplier:"sup_1",source:.purchaseOrder,
+            order:"po_1",version:2,mode:"IMMEDIATE",days:0,suggestedDate:"2026-07-23")
+        let document=try row.toDomain()
+        XCTAssertEqual(document.invoiceTerms?.version,2)
+        XCTAssertEqual(document.invoiceTerms?.days,0)
+        XCTAssertEqual(document.orderTerms?.days,30)
+        XCTAssertEqual(document.dueDate,"2026-08-22")
+        row.orderTerms=nil
+        XCTAssertThrowsError(try row.toDomain())
+    }
+
+    func testOriginalTermsRejectWrongDocumentSupplierOrderVersionAndDate() throws {
+        var row=makeDTO()
+        row.orderTerms = .init(order:"po_1",mode:"NET_DAYS",version:2,days:30,suggestedDate:"2026-08-22")
+        func value(_ doc:String="sdoc_1",_ supplier:String="sup_1",_ order:String="po_1",_ version:Int64=2,
+                   _ days:Int=30,_ date:String="2026-08-22") -> SupplierDocumentTerms {
+            .init(document:doc,supplier:supplier,source:.purchaseOrder,order:order,version:version,
+                mode:"NET_DAYS",days:days,suggestedDate:date)
+        }
+        row.invoiceTerms=value()
+        XCTAssertEqual(try row.toDomain().invoiceTerms,value())
+        for invalid in [value("sdoc_2"),value("sdoc_1","sup_other"),value("sdoc_1","sup_1","po_2"),
+            value("sdoc_1","sup_1","po_1",3),value("sdoc_1","sup_1","po_1",0),
+            value("sdoc_1","sup_1","po_1",2,29,"2026-08-21"),value("sdoc_1","sup_1","po_1",1,31),
+            SupplierDocumentTerms(document:"sdoc_1",supplier:"sup_1",source:.supplier,order:nil,
+                version:1,mode:"IMMEDIATE",days:0,suggestedDate:"2026-07-23")] {
+            row.invoiceTerms=invalid
+            XCTAssertThrowsError(try row.toDomain())
+        }
     }
 }

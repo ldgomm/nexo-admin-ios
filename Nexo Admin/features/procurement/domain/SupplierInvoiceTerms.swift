@@ -20,8 +20,12 @@ struct SupplierInvoiceTerms: Decodable,Equatable,Sendable {
     }
 
     func matches(_ document: AdminSupplierDocumentDTO) -> Bool {
-        guard version>0,document.purchaseOrderIds == [order],!order.isEmpty,
-              let issued=Self.date(document.documentDate) else { return false }
+        guard version>0,document.purchaseOrderIds == [order],!order.isEmpty else { return false }
+        return Self.validSchedule(mode: mode, days: days, suggestedDate: suggestedDate, issuedOn: document.documentDate)
+    }
+
+    static func validSchedule(mode: String, days: Int?, suggestedDate: String?, issuedOn: String) -> Bool {
+        guard let issued=Self.date(issuedOn) else { return false }
         if mode=="CUSTOM" { return days==nil && suggestedDate==nil }
         guard let days,let suggestedDate,let date=Self.date(suggestedDate),
               (mode=="NET_DAYS" && (1...365).contains(days)) || (mode=="IMMEDIATE" && days==0) else { return false }
