@@ -665,3 +665,37 @@ extension RemoteAdminCatalogControlRepository: AdminCatalogSubmissionRepository 
         return data
     }
 }
+
+// E391 reuses the authenticated session and redirect policy of the selected catalogue.
+extension RemoteAdminCatalogControlRepository: AdminCatalogModerationRepository {
+    func moderation(org: String, item: AdminCatalogControlItem) async throws -> CatalogModerationState {
+        let data = try await send(organization: org, item: item.id, suffix: "discovery-moderation", body: nil, key: nil)
+        let state = try JSONDecoder().decode(CatalogModerationState.self, from: data)
+        try state.validate(org: org, item: item)
+        return state
+    }
+
+    func previewDecision(org: String, item: AdminCatalogControlItem, state: CatalogModerationState,
+                         proposal: CatalogModerationProposal) async throws -> CatalogModerationPreview {
+        try state.validate(org: org, item: item)
+        try proposal.validate(state: state)
+        let data = try await send(organization: org, item: item.id, suffix: "discovery-moderation-previews",
+                                  body: JSONEncoder().encode(proposal), key: nil)
+        let preview = try JSONDecoder().decode(CatalogModerationPreview.self, from: data)
+        try preview.validate(org: org, item: item, state: state, proposal: proposal)
+        return preview
+    }
+
+    func confirmDecision(org: String, preview: CatalogModerationPreview, key: String) async throws -> CatalogModerationReceipt {
+        guard preview.organizationId == org, !preview.decided, AdminCatalogPriceWire.uuid(key),
+              AdminCatalogPriceWire.uuid(preview.previewId), AdminCatalogPriceWire.hash(preview.previewHash),
+              !preview.candidate.visible, !preview.candidate.searchable
+        else { throw AdminCatalogSubmissionError.invalidProposal }
+        let command = ["previewId": preview.previewId, "previewHash": preview.previewHash]
+        let data = try await send(organization: org, item: preview.candidate.itemId, suffix: "discovery-moderation-confirmations",
+                                  body: JSONEncoder().encode(command), key: key)
+        let receipt = try JSONDecoder().decode(CatalogModerationReceipt.self, from: data)
+        try receipt.validate(org: org, preview: preview, key: key)
+        return receipt
+    }
+}

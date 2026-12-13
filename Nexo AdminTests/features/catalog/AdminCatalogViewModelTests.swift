@@ -2090,3 +2090,202 @@ final class AdminCatalogSubmissionTests: XCTestCase {
             "/api/v1/admin/catalog/control/items/item_001/discovery-submission-confirmations"])
     }
 }
+
+// E391. Moderation follows a submitted version, never the product name alone.
+private func moderationTestItem() throws -> AdminCatalogControlItem {
+    var page = try XCTUnwrap(JSONSerialization.jsonObject(with: catalogSample()) as? [String: Any])
+    var items = try XCTUnwrap(page["items"] as? [[String: Any]])
+    items[0]["priceAmount"] = "7.250000"
+    items[0]["visibility"] = "PUBLIC_PENDING_REVIEW"
+    items[0]["version"] = 2
+    items[0]["effectiveNow"] = true
+    page["items"] = items
+    return try JSONDecoder().decode(AdminCatalogControlPage.self, from: JSONSerialization.data(withJSONObject: page)).items[0]
+}
+
+private func moderationTestState(_ stage: CatalogModerationStage = .pending, reviewer: Bool = true) -> CatalogModerationState {
+    .init(schemaVersion: 1, organizationId: "org", itemId: "item_001", version: 2, visibility: "PUBLIC_PENDING_REVIEW",
+          permission: "catalog.discovery.moderate", stage: stage, submissionId: archiveTestKey,
+          requestReason: reviewer ? "Producto revisado" : nil, feedback: stage == .approved ? "Revisión conforme" : nil,
+          canModerate: reviewer, canApprove: reviewer && stage == .pending, canPublish: false)
+}
+
+private func moderationTestDraft(_ choice: CatalogModerationChoice = .approve) -> CatalogModerationProposal {
+    .init(expectedVersion: 2, submissionId: archiveTestKey, decision: choice, reason: "Revisión conforme")
+}
+
+private func moderationTestPreview(_ choice: CatalogModerationChoice = .approve) -> CatalogModerationPreview {
+    .init(schemaVersion: 1, organizationId: "org", previewId: archiveTestKey, previewHash: String(repeating: "a", count: 64),
+          expiresAt: archiveTestTime(), candidate: .init(itemId: "item_001", name: "Producto 1", expectedVersion: 2,
+          nextVersion: choice == .approve ? 2 : 3, submissionId: archiveTestKey, decision: choice, reason: "Revisión conforme",
+          amount: "7.250000", currency: "USD", status: "ACTIVE", previousVisibility: "PUBLIC_PENDING_REVIEW",
+          visibility: choice.visibility, visible: false, searchable: false,
+          sourceHash: String(repeating: "b", count: 64), scopeHash: String(repeating: "c", count: 64)), decided: false)
+}
+
+private func moderationTestReceipt(_ p: CatalogModerationPreview, _ key: String) -> CatalogModerationReceipt {
+    .init(schemaVersion: 1, organizationId: "org", itemId: "item_001", previewId: p.previewId, previewHash: p.previewHash,
+          requestKey: key, commandId: archiveTestKey, auditId: archiveTestKey, decisionId: archiveTestKey,
+          version: p.candidate.nextVersion, candidate: p.candidate, effectiveAt: archiveTestTime(-1), decided: true, published: false)
+}
+
+@MainActor
+private final class ModerationFixture: AdminCatalogModerationRepository {
+    var identity = "org|reviewer|session"
+    var reviewer = true
+    var previews = 0
+    var keys: [String] = []
+    var lost = false
+    func submissionContext(organizationId: String) throws -> String { identity }
+    func moderation(org: String, item: AdminCatalogControlItem) async throws -> CatalogModerationState {
+        moderationTestState(reviewer: reviewer)
+    }
+    func previewDecision(org: String, item: AdminCatalogControlItem, state: CatalogModerationState,
+                         proposal: CatalogModerationProposal) async throws -> CatalogModerationPreview {
+        previews += 1
+        return moderationTestPreview(proposal.decision)
+    }
+    func confirmDecision(org: String, preview: CatalogModerationPreview, key: String) async throws -> CatalogModerationReceipt {
+        keys.append(key)
+        if lost { throw AdminCatalogSubmissionError.unavailable }
+        return moderationTestReceipt(preview, key)
+    }
+}
+
+@MainActor
+final class AdminCatalogModerationTests: XCTestCase {
+    private func changed<T: Codable>(_ value: T, _ key: String, _ field: Any) throws -> T {
+        var dict = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(value)) as? [String: Any])
+        dict[key] = field
+        return try JSONDecoder().decode(T.self, from: JSONSerialization.data(withJSONObject: dict))
+    }
+
+    func testModerationReaderRejectsPublicationAndForeignContext() throws {
+        let item = try moderationTestItem()
+        let view = moderationTestState(reviewer: false)
+        try view.validate(org: "org", item: item)
+        XCTAssertThrowsError(try view.validate(org: "other", item: item))
+        XCTAssertThrowsError(try changed(view, "canPublish", true).validate(org: "org", item: item))
+        XCTAssertThrowsError(try changed(view, "requestReason", "Texto reservado").validate(org: "org", item: item))
+        XCTAssertThrowsError(try changed(view, "version", 3).validate(org: "org", item: item))
+        let approved = moderationTestState(.approved, reviewer: false)
+        try approved.validate(org: "org", item: item)
+        XCTAssertFalse(approved.canPublish)
+    }
+
+    func testModerationChangedVersionAllowsOnlyReturn() throws {
+        let state = moderationTestState(.changed)
+        try state.validate(org: "org", item: moderationTestItem())
+        XCTAssertThrowsError(try moderationTestDraft().validate(state: state))
+        try moderationTestDraft(.reject).validate(state: state)
+        XCTAssertThrowsError(try changed(moderationTestDraft(.reject), "reason", " ").validate(state: state))
+        XCTAssertThrowsError(try changed(moderationTestDraft(.reject), "submissionId", UUID().uuidString.lowercased()).validate(state: state))
+    }
+
+    func testModerationPreviewIsBoundToDecisionAndHiddenProduct() throws {
+        let item = try moderationTestItem()
+        let draft = moderationTestDraft()
+        let state = moderationTestState()
+        let p = moderationTestPreview()
+        try p.validate(org: "org", item: item, state: state, proposal: draft)
+        XCTAssertThrowsError(try p.validate(org: "org", item: item, state: state, proposal: moderationTestDraft(.reject)))
+        XCTAssertThrowsError(try changed(p, "expiresAt", archiveTestTime(-10)).validate(org: "org", item: item, state: state, proposal: draft))
+        for name in ["visible","searchable"] {
+            let c = try changed(p.candidate, name, true)
+            let raw = try JSONSerialization.jsonObject(with: JSONEncoder().encode(c))
+            XCTAssertThrowsError(try changed(p, "candidate", raw).validate(org: "org", item: item, state: state, proposal: draft))
+        }
+    }
+
+    func testModerationReceiptMatchesOriginalKeyAndResult() throws {
+        let p = moderationTestPreview(.reject)
+        let r = moderationTestReceipt(p, archiveTestKey)
+        try r.validate(org: "org", preview: p, key: archiveTestKey)
+        XCTAssertThrowsError(try changed(r, "published", true).validate(org: "org", preview: p, key: archiveTestKey))
+        XCTAssertThrowsError(try changed(r, "version", 2).validate(org: "org", preview: p, key: archiveTestKey))
+        XCTAssertThrowsError(try r.validate(org: "org", preview: p, key: UUID().uuidString.lowercased()))
+    }
+
+    func testModerationReaderCannotPrepareAndChangedSessionCannotSave() async throws {
+        let client = ModerationFixture()
+        let item = try moderationTestItem()
+        let attempts = CatalogModerationAttempts()
+        client.reviewer = false
+        let reader = AdminCatalogModerationModel(repository: client, org: "org", item: item, attempts: attempts)
+        await reader.load()
+        await reader.prepare(.approve, reason: "Revisión conforme")
+        XCTAssertEqual(client.previews, 0)
+        client.reviewer = true
+        let model = AdminCatalogModerationModel(repository: client, org: "org", item: item, attempts: attempts)
+        await model.load()
+        await model.prepare(.approve, reason: "Revisión conforme")
+        XCTAssertEqual(model.phase, .review)
+        client.identity += "-changed"
+        await model.confirm()
+        XCTAssertEqual(model.phase, .blocked)
+        XCTAssertTrue(client.keys.isEmpty)
+    }
+
+    func testModerationInterruptedResponseReusesOneDecisionKey() async throws {
+        let client = ModerationFixture()
+        let item = try moderationTestItem()
+        let attempts = CatalogModerationAttempts()
+        let model = AdminCatalogModerationModel(repository: client, org: "org", item: item, attempts: attempts)
+        await model.load()
+        await model.prepare(.reject, reason: "Revisión conforme")
+        client.lost = true
+        await model.confirm()
+        XCTAssertEqual(model.phase, .uncertain)
+        client.lost = false
+        let next = AdminCatalogModerationModel(repository: client, org: "org", item: item, attempts: attempts)
+        await next.load()
+        await next.confirm()
+        XCTAssertEqual(next.phase, .done)
+        XCTAssertEqual(client.keys.count, 2)
+        XCTAssertEqual(Set(client.keys).count, 1)
+        XCTAssertEqual(client.previews, 1)
+        XCTAssertTrue(attempts.pending.isEmpty)
+    }
+
+    func testModerationTransportKeepsReviewAndConfirmationSeparate() async throws {
+        let end = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600))
+        let tokens = SessionTokens(accessToken: UUID().uuidString, accessTokenExpiresAt: end,
+                                   refreshToken: UUID().uuidString, refreshTokenExpiresAt: end,
+                                   sessionId: "session", userId: "actor", mustChangePassword: false)
+        let store = InMemoryAuthTokenStore(tokens: tokens)
+        let org = InMemoryOrganizationSelectionStore(selectedOrganizationId: "org")
+        let remote = RemoteAdminCatalogControlRepository(baseURL: try XCTUnwrap(URL(string: "https://nexo.example.invalid")),
+            tokenStore: store, organizationStore: org, protocolClasses: [ArchiveTestURLProtocol.self])
+        let preview = moderationTestPreview()
+        let item = try moderationTestItem()
+        var paths: [String] = []
+        defer { ArchiveTestURLProtocol.handler = nil }
+        ArchiveTestURLProtocol.handler = { request in
+            let path = try XCTUnwrap(request.url?.path)
+            paths.append(path)
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Organization-Id"), "org")
+            XCTAssertNil(request.value(forHTTPHeaderField: "X-Branch-Id"))
+            XCTAssertFalse(request.httpShouldHandleCookies)
+            let headers = ["Content-Type":"application/json","Cache-Control":"no-store"]
+            let key = request.value(forHTTPHeaderField: "Idempotency-Key")
+            if path.hasSuffix("moderation") {
+                XCTAssertEqual(request.httpMethod, "GET")
+                XCTAssertNil(key)
+                return (200,try JSONEncoder().encode(moderationTestState()),headers)
+            }
+            XCTAssertEqual(request.httpMethod, "POST")
+            if path.hasSuffix("moderation-previews") {
+                XCTAssertNil(key)
+                return (200,try JSONEncoder().encode(preview),headers)
+            }
+            XCTAssertEqual(key, archiveTestKey)
+            return (200,try JSONEncoder().encode(moderationTestReceipt(preview, archiveTestKey)),headers)
+        }
+        let state = try await remote.moderation(org: "org", item: item)
+        XCTAssertTrue(state.canApprove)
+        let value = try await remote.previewDecision(org: "org", item: item, state: state, proposal: moderationTestDraft())
+        _ = try await remote.confirmDecision(org: "org", preview: value, key: archiveTestKey)
+        let base = "/api/v1/admin/catalog/control/items/item_001/discovery-moderation"
+        XCTAssertEqual(paths, [base, base + "-previews", base + "-confirmations"])
+    }
+}
