@@ -92,6 +92,11 @@ struct RemoteAdminInventoryRepository: AdminInventoryRepository {
             }
         } catch {
             try await adjustmentJournal.finish(ticket, resolved: ticket.fresh && definitelyRejected(error))
+            if let failure = error as? AppError, failure == .validation("INVENTORY_ADJUSTMENT_APPROVAL_REQUIRED") {
+                let hint = ticket.fresh ? "Abre el producto en Catálogo y selecciona Conteos con aprobación." :
+                    "Verifica el historial de la bodega antes de iniciar otro conteo. Se conserva la solicitud anterior."
+                throw AppError.validation("Este ajuste requiere aprobación. " + hint)
+            }
             throw error
         }
         try await adjustmentJournal.finish(ticket, resolved: true)
@@ -104,7 +109,8 @@ struct RemoteAdminInventoryRepository: AdminInventoryRepository {
         switch error {
         case .forbidden, .unauthorized, .notFound, .missingSession, .invalidURL: return true
         case .validation(let code):
-            return ["INVENTORY_ADJUSTMENT_NO_CHANGE", "INVENTORY_ADJUSTMENT_TYPE_INVALID",
+            return ["INVENTORY_ADJUSTMENT_APPROVAL_REQUIRED", "INVENTORY_ADJUSTMENT_INVALID",
+                    "INVENTORY_ADJUSTMENT_NO_CHANGE", "INVENTORY_ADJUSTMENT_TYPE_INVALID",
                     "INVENTORY_ADJUSTMENT_QUANTITY_INVALID", "INVENTORY_ADJUSTMENT_REASON_REQUIRED",
                     "INVENTORY_ADJUSTMENT_NOTES_TOO_LONG", "INVENTORY_BALANCE_NOT_FOUND",
                     "INVENTORY_WAREHOUSE_ID_INVALID", "INVENTORY_BALANCE_ID_INVALID"].contains(code)

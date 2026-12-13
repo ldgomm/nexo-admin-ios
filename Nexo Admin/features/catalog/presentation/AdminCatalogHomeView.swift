@@ -276,6 +276,7 @@ struct AdminCatalogControlView: View {
     @Environment(\.adminCatalogPriceRepository) private var priceRepository
     @State private var priceItem: AdminCatalogControlItem?
     @State private var futureTarget: CatalogFuturePriceTarget?
+    @State private var countTarget: CatalogPolicyTarget?
     @State private var dependencyTarget: CatalogPolicyTarget?
     @State private var unitTarget: CatalogPolicyTarget?
     @State private var packagingTarget: CatalogPolicyTarget?
@@ -335,6 +336,12 @@ struct AdminCatalogControlView: View {
                     Section(item.name) {
                         LabeledContent("Precio registrado",value:item.priceText)
                         if let units=repository as? any CatalogPolicyRepository, let membership=model.page?.actorMembershipId {
+                            if ["PRODUCT","PART","KIT"].contains(item.type) {
+                                Button("Conteos con aprobación") {
+                                    guard let session=try? units.context(organizationId:organizationId) else { reload(); return }
+                                    countTarget=CatalogPolicyTarget(organization:organizationId,membership:membership,session:session,item:item)
+                                }
+                            }
                             Menu("Unidad del catálogo") {
                                 Button("Consultar procedencia y uso") {
                                     guard let session=try? units.context(organizationId:organizationId) else { reload(); return }
@@ -455,6 +462,11 @@ struct AdminCatalogControlView: View {
         .sheet(item:$packagingTarget,onDismiss: { reload() }) { target in
             if let policies=repository as? any CatalogPolicyRepository, let quantityRepository {
                 CatalogPackagingView(target:target,repository:policies,quantities:quantityRepository)
+            }
+        }
+        .sheet(item:$countTarget,onDismiss: { reload() }) { target in
+            if let policies=repository as? any CatalogPolicyRepository {
+                InventoryCountView(target:target,repository:policies)
             }
         }
         .sheet(item:$dependencyTarget) { target in

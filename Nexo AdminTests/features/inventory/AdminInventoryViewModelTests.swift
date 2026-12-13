@@ -1564,3 +1564,137 @@ extension AdminInventoryViewModelTests {
         XCTAssertTrue(rows.isEmpty)
     }
 }
+
+extension AdminInventoryViewModelTests {
+    private var countDate: String { "2026-12-13T20:00:00.000000Z" }
+    private var countPending: PendingPhysicalCount {
+        PendingPhysicalCount(sessionId:"10000000-0000-4000-8000-000000000001",requestId:"10000000-0000-4000-8000-000000000002",
+            document:"DOC-04",original:"10",counted:"3.25",reason:"Control de la bodega",
+            submittedAt:"2026-12-13T19:50:00.000000Z",expiresAt:"2027-01-12T19:50:00.000000Z",
+            isRequester:false,canDecide:true,sourceCurrent:true)
+    }
+    private func countBalance(_ pending: PendingPhysicalCount?=nil,
+                              block: PhysicalCountBalance.Block?=nil) -> PhysicalCountBalance {
+        PhysicalCountBalance(balanceId:"20000000-0000-4000-8000-000000000001",branchId:"br_1",branchName:"Centro",
+            warehouseId:"wh_2",warehouseName:"Cocina",unitCode:"kg",balanceVersion:7,unitVersion:1,scale:3,
+            onHand:"10",reserved:"2.25",damaged:"1",blocked:block,occupied:pending != nil,pending:pending)
+    }
+    private func countItem() -> AdminCatalogControlItem {
+        AdminCatalogControlItem(id:"item_1",name:"Café",localName:"Café",sku:"A",
+            type:"PRODUCT",status:"ACTIVE",sourceType:"MANUAL",version:4,priceAmount:"10",currency:"USD",
+            branchId:"br_1",branchName:"Centro",activityId:"act_1",activityName:"Tienda",unitCode:"kg",
+            templateReference:nil,globalCatalogId:nil,visibility:"PRIVATE",validFrom:"2026-01-01",validUntil:nil,
+            effectiveNow:true,updatedAt:countDate)
+    }
+
+    func testCountQuantitiesPreservePrecisionProtectReservationsAndAcceptZero() throws {
+        XCTAssertEqual(CountWire.normalized(" 0,000 ",scale:0),"0")
+        XCTAssertEqual(CountWire.normalized("12,0500",scale:2),"12.05")
+        XCTAssertEqual(CountWire.delta(from:"0.000000000001",to:"0"),"-0.000000000001")
+        XCTAssertEqual(CountWire.delta(from:"-1.25",to:"3"),"4.25")
+        XCTAssertEqual(CountWire.delta(from:"99999999999999999999999999.999999999999",to:"99999999999999999999999999.999999999998"),"-0.000000000001")
+        for value in ["","01","1e2","0.0000000000001","-0","-2","9.1256","1,2.0","1\n2","1 000"] {
+            XCTAssertNil(CountWire.normalized(value,scale:3))
+        }
+        let b=countBalance()
+        XCTAssertTrue(b.accepts("3.25")); XCTAssertFalse(b.accepts("3.249")); XCTAssertFalse(b.accepts("10"))
+        XCTAssertFalse(countBalance(block:.trace).accepts("9"))
+        XCTAssertFalse(countBalance(block:.unit).accepts("9"))
+        XCTAssertNil(b.input(version:4,action:.submit,document:"sin espacios",amount:"9"))
+        let input=try XCTUnwrap(b.input(version:4,action:.submit,document:"C-3/10",amount:"9"))
+        XCTAssertEqual(input["balanceId"],b.id); XCTAssertEqual(input["warehouseId"],"wh_2")
+        XCTAssertEqual(input["branchId"],"br_1"); XCTAssertEqual(input["requestId"],"")
+        XCTAssertEqual(input["balanceVersion"],"7")
+    }
+
+    func testCountContextRefusesWrongBranchCursorScopeAndDuplicateRows() throws {
+        let b=countBalance(countPending)
+        let now=try XCTUnwrap(AdminCatalogControlWire.timestamp(countDate))
+        let page=PhysicalCountPage(itemId:"item_1",after:"",expectedVersion:4,approvalPolicy:.defined,approvalVersion:1,balances:[b],next:nil)
+        let data=try JSONEncoder().encode(page)
+        try JSONDecoder().decode(PhysicalCountPage.self,from:data).validate(item:countItem(),cursor:"",at:now)
+        XCTAssertThrowsError(try page.validate(item:countItem(),cursor:b.id,at:now))
+        XCTAssertThrowsError(try b.validate(branch:"br_2",at:now,policy:.defined))
+        XCTAssertThrowsError(try b.validate(branch:"br_1",at:now,policy:.missing))
+        XCTAssertThrowsError(try b.validate(branch:"br_1",at:now.addingTimeInterval(32*86400),policy:.defined))
+        let duplicate=PhysicalCountPage(itemId:"item_1",after:"",expectedVersion:4,approvalPolicy:.defined,
+            approvalVersion:1,balances:[b,b],next:nil)
+        XCTAssertThrowsError(try duplicate.validate(item:countItem(),cursor:"",at:now))
+        let mismatched=PhysicalCountPage(itemId:"item_1",after:"",expectedVersion:4,approvalPolicy:.ambiguous,
+            approvalVersion:1,balances:[],next:nil)
+        XCTAssertThrowsError(try mismatched.validate(item:countItem(),cursor:"",at:now))
+    }
+
+    func testCountDelegatedDecisionRequiresExactOriginalDocumentDirectionAndFinalMovement() throws {
+        let b=countBalance(countPending)
+        let now=try XCTUnwrap(AdminCatalogControlWire.timestamp(countDate))
+        let effect=PhysicalCount(itemId:"item_1",document:"DOC-04",original:"10",counted:"3.25",variance:"-6.75",
+            movement:"COUNT_LOSS",operation:.approve,expectedVersion:4,balance:b,approvalPolicy:.defined,approvalVersion:1)
+        try effect.validate(item:countItem(),at:now)
+        XCTAssertNil(b.input(version:4,action:.withdraw,document:"DOC-04",amount:"3.25"))
+        XCTAssertNil(b.input(version:4,action:.submit,document:"DOC-05",amount:"3.25"))
+        XCTAssertNil(b.input(version:4,action:.approve,document:"DOC-04",amount:"4"))
+        XCTAssertNil(b.input(version:4,action:.approve,document:"DOC-05",amount:"3.25"))
+        XCTAssertEqual(effect.input["requestId"],countPending.requestId)
+        let wrong=PhysicalCount(itemId:"item_1",document:"DOC-04",original:"10",counted:"3.25",variance:"6.75",
+            movement:"COUNT_GAIN",operation:.approve,expectedVersion:4,balance:b,approvalPolicy:.defined,approvalVersion:1)
+        XCTAssertThrowsError(try wrong.validate(item:countItem(),at:now))
+        func outcome(_ status: String="APPLIED",_ movement: String?=UUID().uuidString.lowercased(),_ balance: String="3.25") -> PhysicalCount.Outcome {
+            PhysicalCount.Outcome(status:status,sessionId:countPending.sessionId,lineId:UUID().uuidString.lowercased(),
+                requestId:countPending.requestId,balanceAfter:balance,recordedAt:countDate,
+                decisionId:UUID().uuidString.lowercased(),movementId:movement)
+        }
+        XCTAssertEqual(try effect.validate(outcome:outcome()),now)
+        XCTAssertThrowsError(try effect.validate(outcome:outcome("APPLIED",nil)))
+        XCTAssertThrowsError(try effect.validate(outcome:outcome("APPLIED",countPending.requestId)))
+        XCTAssertThrowsError(try effect.validate(outcome:outcome("APPLIED",UUID().uuidString.lowercased(),"10")))
+        XCTAssertThrowsError(try effect.validate(outcome:outcome("REJECTED")))
+    }
+
+    func testCountPreviewBindsReviewToCurrentItemActorAndSubmittedBalance() throws {
+        let now=try XCTUnwrap(AdminCatalogControlWire.timestamp(countDate))
+        let b=countBalance()
+        let effect=PhysicalCount(itemId:"item_1",document:"DOC-04",original:"10",counted:"3.25",variance:"-6.75",
+            movement:"NONE",operation:.submit,expectedVersion:4,balance:b,approvalPolicy:.defined,approvalVersion:1)
+        let target=CatalogPolicyTarget(organization:"org_1",membership:"member_1",session:"session_1",item:countItem())
+        let preview=CatalogPolicyReview<PhysicalCount>(schemaVersion:1,organizationId:target.organization,
+            actorMembershipId:target.membership,itemId:target.id,policy:.physicalCount,asOf:countDate,readOnly:true,
+            canConfirm:true,reviewToken:String(repeating:"a",count:64),impact:effect,impactHash:String(repeating:"b",count:64))
+        let reason="Verificación del documento"
+        let cmd=try CatalogPolicyCommand(target,review:preview,input:effect.input,reason:reason,now:now)
+        XCTAssertEqual(cmd.body["confirmation"],"RECORD_COUNT")
+        XCTAssertEqual(cmd.body["operation"],"SUBMIT")
+        XCTAssertThrowsError(try CatalogPolicyCommand(target,review:preview,input:effect.input,reason:"Corto",now:now))
+        XCTAssertThrowsError(try CatalogPolicyCommand(target,review:preview,input:effect.input,reason:reason,now:now.addingTimeInterval(301)))
+        var other=effect.input; other["warehouseId"]="wh_3"
+        XCTAssertThrowsError(try preview.validate(target,input:other,now:now))
+        let outcome=PhysicalCount.Outcome(status:"SUBMITTED",sessionId:countPending.sessionId,lineId:UUID().uuidString.lowercased(),
+            requestId:countPending.requestId,balanceAfter:"10",recordedAt:countDate,decisionId:nil,movementId:nil)
+        let receipt=CatalogPolicyReceipt<PhysicalCount>(schemaVersion:1,organizationId:target.organization,actorMembershipId:target.membership,
+            itemId:target.id,policy:.physicalCount,auditId:UUID().uuidString.lowercased(),requestKey:cmd.id,impact:effect,
+            impactHash:preview.impactHash,reason:reason,result:outcome)
+        try cmd.check(receipt,for:target)
+        let switched=CatalogPolicyTarget(organization:"org_1",membership:"member_2",session:"session_2",item:countItem())
+        XCTAssertThrowsError(try cmd.check(receipt,for:switched))
+    }
+
+    func testCountApprovalDenialReleasesFreshAdjustmentButKeepsUncertainPriorAttempt() async throws {
+        let folder=try isolatedJournal(),b=balance(2,warehouse:"cocina")
+        let fixture=InventoryPageFixture { _ in
+            (409,Data(#"{"error":"INVENTORY_ADJUSTMENT_APPROVAL_REQUIRED"}"#.utf8))
+        }
+        defer { fixture.close() }
+        let repo=fixture.repository(at:folder)
+        do { _=try await repo.adjust(command(b)); XCTFail() }
+        catch { XCTAssertTrue(error.localizedDescription.contains("Conteos con aprobación")) }
+        let first=try await repo.pendingAdjustment(for:b.id)
+        XCTAssertNil(first)
+        let ticket=try repo.adjustmentJournal.begin(command(b),in:repo.api.adjustmentContext())
+        try repo.adjustmentJournal.finish(ticket,resolved:false)
+        do { _=try await repo.retry(ticket.record); XCTFail() }
+        catch { XCTAssertTrue(error.localizedDescription.contains("historial")) }
+        let after=try await repo.pendingAdjustment(for:b.id)
+        XCTAssertEqual(after?.input,ticket.record.input)
+        XCTAssertEqual(fixture.requests,2)
+    }
+}

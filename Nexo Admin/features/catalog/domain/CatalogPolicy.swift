@@ -11,6 +11,8 @@ enum CatalogPolicyPath: String, Codable, Sendable {
     case unit = "unit-assignment"
     case packaging = "operational-packaging"
     case dependencies = "quantity-dependencies"
+    case countContext = "count-context"
+    case physicalCount = "physical-count"
 }
 enum CatalogPolicyOperation: String, Sendable {
     case review = "previews", confirm = "confirmations", history
