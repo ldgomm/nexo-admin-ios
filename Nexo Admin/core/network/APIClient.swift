@@ -358,6 +358,28 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             default: throw APICommandError.invalidRequest
             }
         }
+        if [AdminCustomerDirectoryClient.salesOrdersPath,AdminCustomerDirectoryClient.salesLinesPath].contains(endpoint.path) {
+            let lines=endpoint.path==AdminCustomerDirectoryClient.salesLinesPath
+            let parameters=endpoint.queryItems
+            let names=parameters.map(\.name)
+            let required=lines ? ["customer","order","version"] : ["customer"]
+            guard endpoint.method == .get, body==nil, endpoint.requiresAuth, endpoint.requiresOrganization,
+                  endpoint.readContext != nil, endpoint.customerMatchContext==nil, endpoint.branchId==nil,
+                  endpoint.headers.isEmpty, endpoint.idempotencyKey==nil,
+                  names==required || names==required+[lines ? "after" : "before"],
+                  parameters.first?.value.map(AdminCustomerDirectoryClient.validRef)==true
+            else { throw APICommandError.invalidRequest }
+            if lines {
+                guard let raw=parameters[2].value, let version=Int64(raw), version>0, String(version)==raw else {
+                    throw APICommandError.invalidRequest
+                }
+            }
+            for parameter in parameters where ["before","after","order"].contains(parameter.name) {
+                guard let raw=parameter.value, UUID(uuidString:raw)?.uuidString.lowercased()==raw else {
+                    throw APICommandError.invalidRequest
+                }
+            }
+        }
         if [AdminCustomerDirectoryClient.orderCreditPath,AdminCustomerDirectoryClient.limitHistoryPath,AdminCustomerDirectoryClient.termsHistoryPath].contains(endpoint.path) {
             let params = endpoint.queryItems
             let hasCurrency = endpoint.path == AdminCustomerDirectoryClient.limitHistoryPath

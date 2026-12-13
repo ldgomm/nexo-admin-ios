@@ -784,3 +784,135 @@ private final class CreditHTTP: APIClient, APIReadContextProviding, @unchecked S
     #endif
 
 }
+
+extension AdminCustomerCreditTests {
+    private func saleHeader(_ changes: [String:Any]=[:]) -> [String:Any] {
+        let row: [String:Any]=[
+            "id":"10000000-0000-0000-0000-000000000001","version":5,"status":"PARTIALLY_FULFILLED",
+            "approval":"APPROVED","credit":"PASS","source":"DIRECT","currency":"USD","amount":"125.000000000001",
+            "terms":"NET30","days":30,"lines":1,"reference":"PED-51","requestedDate":"2026-12-06",
+            "createdAt":"2026-12-01T12:00:00.123456Z"
+        ]
+        return row.merging(changes) { _,new in new }
+    }
+
+    private func saleLine(_ changes: [String:Any]=[:]) -> [String:Any] {
+        let row: [String:Any]=[
+            "id":"20000000-0000-0000-0000-000000000002","number":1,"version":4,"kind":"PRODUCT",
+            "description":"Paquetes","sourceUnit":"BOX","baseUnit":"EA","sourceVersion":1,"baseVersion":2,
+            "conversion":"SNAPSHOT","ruleVersion":3,"snapshotId":"30000000-0000-0000-0000-000000000003",
+            "source":"2","ordered":"24","reserved":"24","fulfilled":"8","cancelled":"0","backordered":"0",
+            "remaining":"16","liveReservation":"15.999999999999","documented":"8","shipmentsPending":1,
+            "shipmentsDelivered":0,"pickups":1,"services":0,"handoffIssues":0
+        ]
+        return row.merging(changes) { _,new in new }
+    }
+
+    private func salePayload(_ detail: Bool, cursor: UUID?=nil) throws -> Data {
+        var data: [String:Any]=["customer":"a+b","readOnly":true]
+        data["cursor"]=cursor?.uuidString.lowercased()
+        if detail { data["order"]=saleHeader(); data["lines"]=[saleLine()] }
+        else { data["orders"]=[saleHeader()] }
+        return try JSONSerialization.data(withJSONObject:data)
+    }
+
+    func testCustomerOrdersRequireCanonicalNumbersCoverageAndVersionedConversion() throws {
+        func line(_ changes: [String:Any]) throws -> CustomerSalesLine {
+            try JSONDecoder().decode(CustomerSalesLine.self,from:JSONSerialization.data(withJSONObject:saleLine(changes)))
+        }
+        let value=try line([:])
+        XCTAssertTrue(value.valid)
+        XCTAssertTrue(value.missingReservation)
+        XCTAssertEqual(value.shipmentsPending,1)
+        XCTAssertEqual(value.shipmentsDelivered,0)
+        XCTAssertFalse(try line(["liveReservation":"16"]).missingReservation)
+        XCTAssertFalse(try line(["kind":"SERVICE"]).missingReservation)
+        XCTAssertTrue(try line(["cancelled":"0.000000000001","remaining":"15.999999999999"]).valid)
+        for invalid: [String:Any] in [
+            ["fulfilled":"8.0"],["liveReservation":"1e1"],["remaining":"16.000000000001"],["ordered":"24.0000000000001"],
+            ["source":"0"],["cancelled":"30"],["shipmentsPending":-1],["ruleVersion":0],["snapshotId":NSNull()],
+            ["conversion":"SAME","snapshotId":NSNull(),"ruleVersion":0],["backordered":"17"],["number":0]
+        ] { XCTAssertFalse(try line(invalid).valid) }
+    }
+
+    func testCustomerOrdersRejectMisplacedOrDuplicatedPagesAndChangedHeaders() throws {
+        func list(_ orders: [[String:Any]], next: Any=NSNull()) throws -> SalesOrderPage {
+            let data=try JSONSerialization.data(withJSONObject:["customer":"a+b","orders":orders,"nextCursor":next,"readOnly":true])
+            return try JSONDecoder().decode(SalesOrderPage.self,from:data)
+        }
+        let reversed=(1...20).reversed().map { saleHeader(["id":String(format:"10000000-0000-0000-0000-%012d",$0)]) }
+        let end="10000000-0000-0000-0000-000000000001"
+        XCTAssertTrue(try list(reversed,next:end).valid("a+b",nil))
+        XCTAssertFalse(try list(Array(reversed.reversed())).valid("a+b",nil))
+        XCTAssertFalse(try list([saleHeader(),saleHeader()]).valid("a+b",nil))
+        XCTAssertFalse(try list([saleHeader()],next:end).valid("a+b",nil))
+        XCTAssertFalse(try list([saleHeader(["credit":"OK"])]).valid("a+b",nil))
+        let page=try JSONDecoder().decode(SalesLinesPage.self,from:salePayload(true))
+        let other=try XCTUnwrap(list([saleHeader(["version":6])]).orders.first)
+        XCTAssertTrue(page.valid("a+b",page.order,nil))
+        XCTAssertFalse(page.valid("a+b",other,nil))
+        XCTAssertFalse(page.valid("other",page.order,nil))
+        XCTAssertFalse(page.valid("a+b",page.order,UUID()))
+    }
+
+    func testCustomerOrdersCheckSessionBeforeAndAfterBothRequests() async throws {
+        let http=CreditHTTP(), before=UUID(), after=UUID()
+        let client=AdminCustomerDirectoryClient(apiClient:http)
+        http.data=try salePayload(false,cursor:before)
+        let list=try await client.salesOrders("a+b",before:before,origin:http.scope)
+        let order=try XCTUnwrap(list.orders.first)
+        XCTAssertEqual(http.calls.first?.readContext,http.scope)
+        XCTAssertEqual(http.calls.first?.queryItems.last?.value,before.uuidString.lowercased())
+        http.data=try salePayload(true,cursor:after)
+        let detail=try await client.salesLines("a+b",order:order,after:after,origin:http.scope)
+        XCTAssertEqual(detail.order,order)
+        XCTAssertEqual(http.calls.last?.queryItems.map(\.name),["customer","order","version","after"])
+        do { _=try await client.salesLines("other",order:order,after:after,origin:http.scope); XCTFail() }
+        catch { XCTAssertTrue(error is AppError) }
+        http.switchAfter=true
+        do { _=try await client.salesLines("a+b",order:order,after:after,origin:http.scope); XCTFail() }
+        catch { XCTAssertTrue(error is APICommandError) }
+        let sent=http.calls.count
+        do { _=try await client.salesOrders("a+b",before:nil,origin:http.scope); XCTFail() } catch {}
+        XCTAssertEqual(http.calls.count,sent)
+    }
+
+    #if canImport(UIKit)
+    func testCustomerOrderTransportOnlyAllowsScopedPrivateReads() async throws {
+        let (host,session,network)=try policyConnection()
+        defer { RegistrationURLProtocol.install(host,nil); session.invalidateAndCancel() }
+        let origin=try network.currentReadContext()
+        let client=AdminCustomerDirectoryClient(apiClient:network)
+        let orders=try salePayload(false),detail=try salePayload(true)
+        let path=AdminCustomerDirectoryClient.salesOrdersPath, lines=AdminCustomerDirectoryClient.salesLinesPath
+        RegistrationURLProtocol.install(host) { req in
+            XCTAssertEqual(req.httpMethod,"GET")
+            XCTAssertEqual(req.value(forHTTPHeaderField:"X-Organization-Id"),"org")
+            XCTAssertNil(req.value(forHTTPHeaderField:"Idempotency-Key"))
+            XCTAssertNil(req.httpBody)
+            XCTAssertEqual(req.cachePolicy,.reloadIgnoringLocalCacheData)
+            if req.url?.path==path {
+                XCTAssertEqual(req.url?.query,"customer=a%2Bb")
+                return (200,orders)
+            }
+            XCTAssertEqual(req.url?.path,lines)
+            XCTAssertEqual(req.url?.query,"customer=a%2Bb&order=10000000-0000-0000-0000-000000000001&version=5")
+            return (200,detail)
+        }
+        let page=try await client.salesOrders("a+b",before:nil,origin:origin)
+        let order=try XCTUnwrap(page.orders.first)
+        _=try await client.salesLines("a+b",order:order,after:nil,origin:origin)
+        for target in [path,lines] {
+            var ep=APIEndpoint(path:target,method:.post,queryItems:[.init(name:"customer",value:"a+b")],requiresOrganization:true)
+            ep.readContext=origin
+            do { let _: SalesOrderPage=try await network.send(ep,body:["version":"5"]); XCTFail() }
+            catch { XCTAssertEqual(error as? APICommandError,.invalidRequest) }
+        }
+        var ep=APIEndpoint(path:lines,method:.get,queryItems:[.init(name:"customer",value:"a+b"),
+            .init(name:"order",value:order.id.uuidString.lowercased()),.init(name:"version",value:"05")],requiresOrganization:true)
+        ep.readContext=origin
+        do { let _: SalesLinesPage=try await network.send(ep); XCTFail() }
+        catch { XCTAssertEqual(error as? APICommandError,.invalidRequest) }
+    }
+    #endif
+}
