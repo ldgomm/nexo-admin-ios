@@ -297,6 +297,12 @@ struct AdminCatalogControlView: View {
                     if let categoryRepository {
                         NavigationLink("Categorías") { AdminCatalogCategoryView(repository:categoryRepository,organizationId:organizationId) }
                     }
+                    if let quantityRepository {
+                        NavigationLink("Revisar productos desde CSV") {
+                            AdminCatalogProductImportView(repository: repository, quantities: quantityRepository, organizationId: organizationId)
+                                .id(organizationId)
+                        }
+                    }
                     NavigationLink("Pendientes de publicación externa") {
                         AdminCatalogDiscoveryReviewView(repository: repository, organizationId: organizationId)
                             .id(organizationId)

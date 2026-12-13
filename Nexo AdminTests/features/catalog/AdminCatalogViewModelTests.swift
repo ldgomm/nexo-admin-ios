@@ -2744,3 +2744,203 @@ final class AdminCatalogDiscoveryHistoryTests: XCTestCase {
         XCTAssertTrue(r.keys.isEmpty)
     }
 }
+
+@MainActor final class AdminCatalogProductImportTests: XCTestCase {
+    private let header = "sku,nombre,unidad,precio,moneda"
+    private let one = "X1,Café,UNIT_1,3.50,USD"
+
+    private func csv(_ body: String) -> Data { Data((header + "\n" + body).utf8) }
+    private func items(_ data: Data) throws -> AdminCatalogControlPage {
+        try JSONDecoder().decode(AdminCatalogControlPage.self, from: data)
+    }
+    private func units(_ data: Data) throws -> AdminCatalogQuantityPage {
+        try JSONDecoder().decode(AdminCatalogQuantityPage.self, from: data)
+    }
+    private func preview(_ data: Data, catalog: Data? = nil, unitData: Data? = nil) throws -> CatalogProductReview {
+        var snapshot = CatalogProductSnapshot(organization: "org")
+        let products = try catalog ?? catalogSample()
+        try snapshot.receive(items(products))
+        try snapshot.receive(units(unitData ?? quantitySample()))
+        return try CatalogProductReview(file: CatalogProductCSV(data), snapshot: snapshot)
+    }
+
+    func testProductCSVReadsBOMQuotedNamesAndExactDecimals() throws {
+        let data = Data(("\u{FEFF}" + header + "\r\nB2,\"Café, \"\"especial\"\"\",UNIT_1,12345678901234567890123456789012.123456,USD\r\n").utf8)
+        let review = try preview(data)
+        XCTAssertEqual(review.rows.count, 1)
+        XCTAssertEqual(review.rows.first?.name, "Café, \"especial\"")
+        XCTAssertEqual(review.rows.first?.price, "12345678901234567890123456789012.123456")
+        XCTAssertTrue(review.flagged.isEmpty)
+    }
+
+    func testProductCSVTracksSourceBytesAndPhysicalLines() throws {
+        let review = try preview(csv("X0,\"Nombre\npartido\",UNIT_1,1,USD\n\n" + one))
+        XCTAssertEqual(review.rows.map(\.id), [2, 4, 5])
+        XCTAssertEqual(review.rows[0].issues, [.name])
+        XCTAssertEqual(review.rows[1].issues, [.columns])
+        XCTAssertTrue(review.rows[2].issues.isEmpty)
+        XCTAssertEqual(review.digest.count, 64)
+        XCTAssertNotEqual(try preview(csv(one)).digest, try preview(csv(one + "\n")).digest)
+    }
+
+    func testProductCSVRejectsMalformedQuotesWithoutPartialResult() {
+        for tail in ["X,\"Pan", "X,Pa\"n,UNIT_1,1,USD", "X,\"Pan\"x,UNIT_1,1,USD", "X,Pan\rX"] {
+            XCTAssertThrowsError(try CatalogProductCSV(csv(one + "\n" + tail)))
+        }
+    }
+
+    func testProductCSVRequiresExactHeaderEncodingAndData() {
+        for data in [Data(), Data([0xff]), csv(""), csv("\u{0}"), Data(("sku;nombre;unidad;precio;moneda\n" + one).utf8),
+                     Data(("sku,nombre,precio,unidad,moneda\n" + one).utf8)] {
+            XCTAssertThrowsError(try CatalogProductCSV(data))
+        }
+    }
+
+    func testProductCSVHonorsRowByteAndColumnLimits() throws {
+        let batch = String(repeating: one + "\n", count: 500)
+        XCTAssertEqual(try CatalogProductCSV(csv(batch)).records.count, 500)
+        XCTAssertThrowsError(try CatalogProductCSV(csv(batch + one)))
+        XCTAssertThrowsError(try CatalogProductCSV(Data(repeating: 32, count: 262145)))
+        XCTAssertThrowsError(try CatalogProductCSV(csv(String(repeating: ",", count: 64))))
+        XCTAssertEqual(try preview(csv(one + ",")).flagged.first?.issues, [.columns])
+    }
+
+    func testProductCSVMarksBothSidesOfDuplicateKeys() throws {
+        let result = try preview(csv(one + "\n x1 , CAFE ,UNIT_1,12,USD"))
+        XCTAssertEqual(result.flagged.count, 2)
+        for row in result.rows { XCTAssertEqual(row.issues, [.repeatedSKU, .repeatedName]) }
+    }
+
+    func testProductCSVMatchesArchivedLocalNameAndExistingSKU() throws {
+        var page = try XCTUnwrap(JSONSerialization.jsonObject(with: catalogSample()) as? [String: Any])
+        var products = try XCTUnwrap(page["items"] as? [[String: Any]])
+        products[0]["localName"] = "CAFÉ"
+        products[0]["status"] = "ARCHIVED"
+        products[0]["sku"] = "x1"
+        page["items"] = products
+        let result = try preview(csv(one + "\nQ2,Producto    1,UNIT_1,1,USD"), catalog: JSONSerialization.data(withJSONObject: page))
+        XCTAssertEqual(result.rows[0].issues, [.knownSKU, .knownName])
+        XCTAssertEqual(result.rows[1].issues, [.knownName])
+    }
+
+    func testProductCSVRejectsUnsafeCellsAndRedactsAllSourceValues() throws {
+        let result = try preview(csv("PRIVATE999,=SECRET(),UNIT_1,88.99,USD\n@SKU,\tDato,UNIT_1,-1,usd"))
+        XCTAssertEqual(result.rows[0].issues, [.name])
+        XCTAssertNil(result.rows[0].name)
+        XCTAssertEqual(result.rows[1].issues, [.sku, .name, .amount, .currency])
+        var expected = "archivo_sha256,linea,codigo\r\n"
+        for code in ["2,NOMBRE_INVALIDO", "3,SKU_INVALIDO", "3,NOMBRE_INVALIDO", "3,PRECIO_INVALIDO", "3,MONEDA_INVALIDA"] {
+            expected += "sha256_\(result.digest),\(code)\r\n"
+        }
+        XCTAssertEqual(result.report, Data(expected.utf8))
+    }
+
+    func testProductCSVRejectsInactiveAmbiguousAndUnknownUnits() throws {
+        XCTAssertEqual(try preview(csv(one), unitData: quantitySample(count: 0)).flagged.first?.issues, [.unit])
+        var page = try XCTUnwrap(JSONSerialization.jsonObject(with: quantitySample(count: 2)) as? [String: Any])
+        var rows = try XCTUnwrap(page["units"] as? [[String: Any]])
+        rows[1]["code"] = "UNIT_1"
+        page["units"] = rows
+        XCTAssertEqual(try preview(csv(one), unitData: JSONSerialization.data(withJSONObject: page)).flagged.first?.issues, [.unit])
+        rows[0]["status"] = "INACTIVE"
+        rows[0]["effectiveNow"] = false
+        page["units"] = [rows[0]]
+        XCTAssertEqual(try preview(csv(one), unitData: JSONSerialization.data(withJSONObject: page)).flagged.first?.issues, [.unit])
+    }
+
+    func testProductCSVHonorsSixPlacesAndZeroWithoutRounding() throws {
+        for bad in ["-1", "1e3", "NaN", "\"3,50\"", "1.1234567", String(repeating: "9", count: 33), ""] {
+            let row = try preview(csv("M,Té,UNIT_1,\(bad),USD")).rows[0]
+            XCTAssertEqual(row.issues, [.amount])
+            XCTAssertNil(row.price)
+        }
+        XCTAssertEqual(try preview(csv("M,Té,UNIT_1,0,USD")).rows.first?.price, "0.000000")
+    }
+
+    func testProductCSVRequiresBothCompleteDirectories() throws {
+        var snapshot = CatalogProductSnapshot(organization: "org")
+        let file = try CatalogProductCSV(csv(one))
+        let first = try items(catalogSample(count: 25, more: true))
+        try snapshot.receive(first)
+        XCTAssertThrowsError(try snapshot.receive(first))
+        XCTAssertThrowsError(try snapshot.receive(units(quantitySample())))
+        XCTAssertThrowsError(try CatalogProductReview(file: file, snapshot: snapshot))
+        try snapshot.receive(items(catalogSample(start: 26)))
+        try snapshot.receive(units(quantitySample(count: 25, more: true)))
+        XCTAssertThrowsError(try CatalogProductReview(file: file, snapshot: snapshot))
+        try snapshot.receive(units(quantitySample(start: 26)))
+        XCTAssertEqual(snapshot.items.count, 26)
+        XCTAssertEqual(snapshot.units.count, 26)
+        XCTAssertTrue(try CatalogProductReview(file: file, snapshot: snapshot).flagged.isEmpty)
+        XCTAssertThrowsError(try snapshot.receive(units(quantitySample(start: 27))))
+    }
+
+    func testProductCSVRejectsCrossOrganizationAndMembershipDrift() throws {
+        var snapshot = CatalogProductSnapshot(organization: "other")
+        XCTAssertThrowsError(try snapshot.receive(items(catalogSample())))
+        snapshot = CatalogProductSnapshot(organization: "org")
+        try snapshot.receive(items(catalogSample()))
+        var page = try XCTUnwrap(JSONSerialization.jsonObject(with: quantitySample()) as? [String: Any])
+        page["actorMembershipId"] = "changed"
+        XCTAssertThrowsError(try snapshot.receive(units(JSONSerialization.data(withJSONObject: page))))
+    }
+
+    func testProductCSVRechecksSessionBeforeExport() async {
+        let catalog = CatalogTestRepository(), quantities = QuantityTestRepository()
+        let model = CatalogProductReviewModel()
+        await model.review(self.csv(self.one), organization: "org", session: catalog.current, catalog: catalog, quantities: quantities)
+        XCTAssertNotNil(model.result)
+        XCTAssertTrue(model.valid(catalog.current))
+        XCTAssertFalse(model.valid("org|user|replacement"))
+        XCTAssertNil(model.result)
+    }
+
+    func testProductCSVPermissionDenialClearsOlderResults() async {
+        let catalog = CatalogTestRepository(), quantities = QuantityTestRepository()
+        let model = CatalogProductReviewModel()
+        await model.review(self.csv(self.one), organization: "org", session: catalog.current, catalog: catalog, quantities: quantities)
+        XCTAssertNotNil(model.result)
+        quantities.failure = .rejected(403)
+        await model.review(self.csv(self.one), organization: "org", session: catalog.current, catalog: catalog, quantities: quantities)
+        XCTAssertNil(model.result)
+        XCTAssertNotNil(model.message)
+        XCTAssertFalse(model.busy)
+    }
+
+    func testProductCSVDiscardIgnoresLateResponse() async throws {
+        let catalog = CatalogTestRepository(), quantities = QuantityTestRepository()
+        catalog.delayed = true
+        let model = CatalogProductReviewModel()
+        let page = try items(catalog.data)
+        let task = Task { @MainActor in
+            await model.review(self.csv(self.one), organization: "org", session: catalog.current, catalog: catalog, quantities: quantities)
+        }
+        for _ in 0..<1000 where catalog.pending.isEmpty { await Task.yield() }
+        let pending = try XCTUnwrap(catalog.pending.first)
+        model.clear()
+        catalog.delayed = false
+        pending.resume(returning: page)
+        await task.value
+        XCTAssertNil(model.result)
+        XCTAssertNil(model.message)
+        XCTAssertFalse(model.busy)
+    }
+
+    func testProductCSVDetectsChangesBetweenReads() async throws {
+        let catalog = CatalogTestRepository(), quantities = QuantityTestRepository()
+        let initial = try items(catalog.data)
+        catalog.data = try catalogSample(start: 2)
+        catalog.delayed = true
+        let model = CatalogProductReviewModel()
+        let task = Task { @MainActor in
+            await model.review(self.csv(self.one), organization: "org", session: catalog.current, catalog: catalog, quantities: quantities)
+        }
+        for _ in 0..<1000 where catalog.pending.isEmpty { await Task.yield() }
+        let pending = try XCTUnwrap(catalog.pending.first)
+        catalog.delayed = false
+        pending.resume(returning: initial)
+        await task.value
+        XCTAssertNil(model.result)
+        XCTAssertEqual(model.message, CatalogProductFileError.changed.localizedDescription)
+    }
+}
