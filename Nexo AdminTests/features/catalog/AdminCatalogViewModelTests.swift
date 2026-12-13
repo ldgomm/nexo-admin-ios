@@ -3792,3 +3792,177 @@ extension AdminCatalogPriceTests {
         XCTAssertEqual(calls,3)
     }
 }
+
+@MainActor private final class CatalogPolicyStub: CatalogPolicyRepository {
+    var session="scope"
+    var output=[CatalogPolicyOperation:Data]()
+    var keys=[String]()
+    var failure: AdminCatalogControlError?
+    var after: (() -> Void)?
+    func context(organizationId:String) throws -> String { session }
+    func productReference(organizationId:String,after:String?) async throws -> CatalogProductReferencePage {
+        try JSONDecoder().decode(CatalogProductReferencePage.self,from:importReferenceSample())
+    }
+    func catalogPolicy(_ target: CatalogPolicyTarget, path: CatalogPolicyPath, operation: CatalogPolicyOperation,
+                       body: [String:String], key: String?) async throws -> Data {
+        if let key { keys.append(key) }
+        after?()
+        if let failure { throw failure }
+        return try XCTUnwrap(output[operation])
+    }
+}
+
+extension AdminCatalogQuantityTests {
+    private func unitReview(_ session:String="scope",changes:[String:Any]=[:],top:[String:Any]=[:]) throws ->
+        (CatalogPolicyTarget,CatalogPolicyReview<CatalogUnitAssignment>) {
+        let item=try priceTestItem()
+        let target=CatalogPolicyTarget(organization:"org",membership:"member",session:session,item:item)
+        let catalog=try XCTUnwrap(JSONSerialization.jsonObject(with:importReferenceSample()) as? [String:Any])
+        let unit=try XCTUnwrap((catalog["units"] as? [[String:Any]])?.first)
+        var impact:[String:Any]=["itemId":item.id,"expectedVersion":1,"itemType":item.type,"sourceType":item.sourceType,
+             "status":item.status,"activityId":item.activityId,"previousCode":NSNull(),"unit":unit,"decimalScale":0,
+             "stockReferences":3,"saleReferences":0,"purchaseReferences":0,"otherDocuments":0,"conversionReferences":0,
+             "historicalAmounts":"UNCHANGED","stockChanges":false,"automaticConversion":false,"blockers":[String]()]
+        for (k,v) in changes { impact[k]=v }
+        var json:[String:Any]=["schemaVersion":1,"organizationId":"org","actorMembershipId":"member","itemId":item.id,
+            "policy":"unit-assignment","asOf":priceTestTime(-10),"readOnly":true,"canConfirm":true,"impact":impact,
+            "impactHash":String(repeating:"a",count:64),"reviewToken":String(repeating:"e",count:64)]
+        for (k,v) in top { json[k]=v }
+        let data=try JSONSerialization.data(withJSONObject:json)
+        return (target,try JSONDecoder().decode(CatalogPolicyReview<CatalogUnitAssignment>.self,from:data))
+    }
+    private func unitCommand(_ target:CatalogPolicyTarget,_ review:CatalogPolicyReview<CatalogUnitAssignment>) throws ->
+        CatalogPolicyCommand<CatalogUnitAssignment> {
+        try .init(target,review:review,input:review.impact.input,reason:"Asignación de unidad")
+    }
+    private func unitEvent(_ cmd:CatalogPolicyCommand<CatalogUnitAssignment>) -> CatalogPolicyReceipt<CatalogUnitAssignment> {
+        let x=cmd.review
+        return .init(schemaVersion:1,organizationId:"org",actorMembershipId:"member",itemId:x.itemId,policy:.unit,
+            auditId:priceTestKey,requestKey:cmd.id,impact:x.impact,impactHash:x.impactHash,reason:cmd.reason,
+            result:.init(version:2,revisionId:UUID().uuidString.lowercased(),appliedAt:priceTestTime(-5),
+                         unitAssigned:true,unitCode:x.impact.unit.code,preservedOtherFields:true))
+    }
+
+    func testUnitAssignmentReviewBindsCodeVersionActivityAndNoConversion() throws {
+        let (target,review)=try unitReview()
+        let cmd=try unitCommand(target,review)
+        XCTAssertEqual(cmd.body.count,8); XCTAssertEqual(cmd.body["confirmation"],"ASSIGN")
+        XCTAssertEqual(cmd.body["unitCode"],"unit_001"); XCTAssertEqual(cmd.body["unitVersion"],"1")
+        XCTAssertEqual(cmd.body["reasonBase64"],Data(cmd.reason.utf8).base64EncodedString())
+        try cmd.check(unitEvent(cmd),for:target)
+        let cases:[[String:Any]]=[["itemId":"another"],["expectedVersion":2],["activityId":"external"],
+            ["previousCode":"kg"],["branchId":"branch"],["sourceType":"ADOPTED"],["stockChanges":true],
+            ["historicalAmounts":"REPLACED"],["automaticConversion":true],["saleReferences":-1],
+            ["otherDocuments":1],["conversionReferences":1],["decimalScale":13]]
+        for edits in cases {
+            let (_,bad)=try unitReview(changes:edits)
+            XCTAssertThrowsError(try unitCommand(target,bad))
+        }
+        XCTAssertThrowsError(try review.validate(target,input:["unitCode":"other"]))
+        XCTAssertThrowsError(try CatalogPolicyCommand(target,review:review,input:review.impact.input,reason:"a"))
+    }
+
+    func testUnitAssignmentRefusesExpiredAndUnsignedOrMismatchedApproval() throws {
+        let (target,_)=try unitReview()
+        let cases:[[String:Any]]=[["reviewToken":NSNull()],["reviewToken":"bad"],["canConfirm":false],
+            ["policy":"unit-assignment","itemId":"other"],["organizationId":"other"],["actorMembershipId":"other"],
+            ["asOf":priceTestTime(-400)],["readOnly":false],["impactHash":String(repeating:"a",count:63)]]
+        for edits in cases {
+            let (_,bad)=try unitReview(top:edits)
+            XCTAssertThrowsError(try unitCommand(target,bad))
+        }
+    }
+
+    func testUnitAssignmentDisplaysStockConflictButCannotConfirm() throws {
+        let (target,blocked)=try unitReview(changes:["blockers":["STOCK_UNIT"]],top:["reviewToken":NSNull(),"canConfirm":false])
+        try blocked.validate(target,input:blocked.impact.input)
+        XCTAssertEqual(blocked.impact.blockers,[.stock])
+        XCTAssertThrowsError(try unitCommand(target,blocked))
+    }
+
+    func testUnitAssignmentRejectsReceiptRewritingVersionsPricesOrOtherFields() throws {
+        let (target,review)=try unitReview()
+        let cmd=try unitCommand(target,review)
+        let data=try JSONEncoder().encode(unitEvent(cmd))
+        let edits:[[String:Any]]=[["version":1],["unitAssigned":false],["unitCode":"kg"],["preservedOtherFields":false],
+            ["revisionId":"bad"],["appliedAt":priceTestTime(-600)]]
+        for change in edits {
+            var wire=try XCTUnwrap(JSONSerialization.jsonObject(with:data) as? [String:Any])
+            var result=try XCTUnwrap(wire["result"] as? [String:Any])
+            for (k,v) in change { result[k]=v }
+            wire["result"]=result
+            let bad=try JSONDecoder().decode(CatalogPolicyReceipt<CatalogUnitAssignment>.self,from:JSONSerialization.data(withJSONObject:wire))
+            XCTAssertThrowsError(try cmd.check(bad,for:target))
+        }
+        XCTAssertThrowsError(try cmd.check(unitEvent(unitCommand(target,review)),for:target))
+    }
+
+    func testUnitAssignmentRestoresLostResponseAndSuppressesASecondConfirmation() async throws {
+        let (target,review)=try unitReview()
+        let repo=CatalogPolicyStub()
+        let model=CatalogPolicyModel<CatalogUnitAssignment>()
+        repo.output[.review]=try JSONEncoder().encode(review)
+        await model.preview(target,repository:repo,input:review.impact.input) { _ in }
+        let cmd=try unitCommand(target,XCTUnwrap(model.review))
+        repo.failure = .unavailable
+        await model.confirm(target,repository:repo,command:cmd)
+        XCTAssertEqual(model.uncertain?.id,cmd.id)
+        await model.confirm(target,repository:repo,command:try unitCommand(target,review))
+        XCTAssertEqual(repo.keys,[cmd.id])
+        repo.failure=nil
+        let event=unitEvent(cmd)
+        let history=CatalogPolicyHistory<CatalogUnitAssignment>(schemaVersion:1,organizationId:"org",actorMembershipId:"member",
+                itemId:target.id,policy:.unit,readOnly:true,asOf:priceTestTime(0),hasMore:false,events:[event])
+        repo.output[.history]=try JSONEncoder().encode(history)
+        await model.load(target,repository:repo)
+        XCTAssertEqual(model.receipt,event); XCTAssertNil(model.uncertain)
+        await model.confirm(target,repository:repo,command:cmd)
+        XCTAssertEqual(repo.keys,[cmd.id])
+    }
+
+    func testUnitAssignmentRetriesTheSameKeyAndRejectsAnotherSession() async throws {
+        let (target,review)=try unitReview()
+        let repo=CatalogPolicyStub()
+        let model=CatalogPolicyModel<CatalogUnitAssignment>()
+        repo.output[.review]=try JSONEncoder().encode(review)
+        await model.preview(target,repository:repo,input:review.impact.input) { _ in }
+        let cmd=try unitCommand(target,review)
+        repo.failure = .unavailable
+        await model.confirm(target,repository:repo,command:cmd)
+        repo.failure=nil; repo.output[.confirm]=try JSONEncoder().encode(unitEvent(cmd))
+        repo.after={ [weak repo] in repo?.session="changed" }
+        await model.confirm(target,repository:repo,command:cmd)
+        XCTAssertNil(model.uncertain); XCTAssertNil(model.review); XCTAssertNil(model.receipt)
+        XCTAssertEqual(repo.keys,[cmd.id,cmd.id])
+        await model.preview(target,repository:repo,input:review.impact.input) { _ in }
+        XCTAssertNil(model.review); XCTAssertNotNil(model.message)
+    }
+
+    func testUnitAssignmentTransportUsesOrganizationScopeAndSeparateMutationKey() async throws {
+        let client=RemoteAdminCatalogControlRepository(baseURL:URL(string:"https://nexo.example.invalid")!,
+            tokenStore:InMemoryAuthTokenStore(tokens:tokens()),organizationStore:InMemoryOrganizationSelectionStore(selectedOrganizationId:"org"),
+            protocolClasses:[PriceTestURLProtocol.self])
+        let (target,review)=try unitReview(client.context(organizationId:"org"))
+        let cmd=try unitCommand(target,review)
+        let page=try JSONEncoder().encode(review)
+        let receipt=try JSONEncoder().encode(unitEvent(cmd))
+        var calls=0
+        defer { PriceTestURLProtocol.handler=nil }
+        PriceTestURLProtocol.handler={ request in
+            calls+=1
+            let read=calls==1
+            let suffix=read ? "previews" : "confirmations"
+            XCTAssertEqual(request.url?.path,"/api/v1/admin/catalog/control/items/"+target.id+"/unit-assignment-"+suffix)
+            XCTAssertEqual(request.value(forHTTPHeaderField:"Idempotency-Key"),read ? nil : cmd.id)
+            XCTAssertNil(request.value(forHTTPHeaderField:"X-Branch-Id"))
+            XCTAssertEqual(request.value(forHTTPHeaderField:"X-Organization-Id"),"org")
+            XCTAssertFalse(request.httpShouldHandleCookies)
+            return (200,read ? page : receipt,["Content-Type":"application/json","Cache-Control":calls==3 ? "x-no-store":"no-store"])
+        }
+        _=try await client.catalogPolicy(target,path:.unit,operation:.review,body:review.impact.input,key:nil)
+        _=try await client.catalogPolicy(target,path:.unit,operation:.confirm,body:cmd.body,key:cmd.id)
+        do { _=try await client.catalogPolicy(target,path:.unit,operation:.confirm,body:cmd.body,key:cmd.id); XCTFail() } catch {}
+        do { _=try await client.catalogPolicy(target,path:.unit,operation:.review,body:cmd.body,key:cmd.id); XCTFail() } catch {}
+        XCTAssertEqual(calls,3)
+    }
+}

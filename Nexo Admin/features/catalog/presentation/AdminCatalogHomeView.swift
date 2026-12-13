@@ -276,6 +276,7 @@ struct AdminCatalogControlView: View {
     @Environment(\.adminCatalogPriceRepository) private var priceRepository
     @State private var priceItem: AdminCatalogControlItem?
     @State private var futureTarget: CatalogFuturePriceTarget?
+    @State private var unitTarget: CatalogPolicyTarget?
     @StateObject private var model: AdminCatalogControlViewModel
     @State private var query=""
     @Environment(\.scenePhase) private var scenePhase
@@ -331,6 +332,12 @@ struct AdminCatalogControlView: View {
                 } else {
                     Section(item.name) {
                         LabeledContent("Precio registrado",value:item.priceText)
+                        if let units=repository as? any CatalogPolicyRepository, let membership=model.page?.actorMembershipId {
+                            Button("Unidad del catálogo") {
+                                guard let session=try? units.context(organizationId:organizationId) else { reload(); return }
+                                unitTarget=CatalogPolicyTarget(organization:organizationId,membership:membership,session:session,item:item)
+                            }
+                        }
                         if let quantityRepository {
                             NavigationLink("Presentaciones y unidades") { AdminCatalogQuantityView(repository:quantityRepository,organizationId:organizationId,mode:.packaging(item.id)) }
                         }
@@ -427,6 +434,11 @@ struct AdminCatalogControlView: View {
         .sheet(item:$publicationItem,onDismiss: { reload() }) { item in
             if let repository=publicationRepository {
                 AdminCatalogPublicationView(repository:repository,organizationId:organizationId,item:item)
+            }
+        }
+        .sheet(item:$unitTarget,onDismiss: { reload() }) { target in
+            if let units=repository as? any CatalogPolicyRepository {
+                CatalogUnitAssignmentView(target:target,repository:units)
             }
         }
         .sheet(item:$futureTarget,onDismiss: { reload() }) { target in

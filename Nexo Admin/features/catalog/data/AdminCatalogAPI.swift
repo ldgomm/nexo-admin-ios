@@ -809,18 +809,34 @@ extension RemoteAdminCatalogControlRepository: AdminCatalogProductReferenceRepos
 
 extension RemoteAdminCatalogControlRepository: AdminProductImportRepository {
     func importRequest(organization: String, action: CatalogImportRequest, body: [String: String]?, key: String?) async throws -> Data {
+        guard (action == .options) == (body == nil), (action == .register || action == .reverse) == (key != nil) else {
+            throw AdminCatalogControlError.invalidResponse
+        }
+        let path = "/api/v1/admin/catalog/control/product-import/" + action.rawValue
+        return try await scopedCatalogRequest(organization:organization,path:path,body:body,key:key)
+    }
+}
+
+extension RemoteAdminCatalogControlRepository: CatalogPolicyRepository {
+    func catalogPolicy(_ target: CatalogPolicyTarget, path: CatalogPolicyPath, operation: CatalogPolicyOperation,
+                       body: [String:String], key: String?) async throws -> Data {
+        guard AdminCatalogControlWire.id(target.id), try context(organizationId:target.organization)==target.session,
+              (operation == .confirm)==(key != nil) else { throw AdminCatalogControlError.contextChanged }
+        let route="/api/v1/admin/catalog/control/items/"+target.id+"/"+path.rawValue+"-"+operation.rawValue
+        return try await scopedCatalogRequest(organization:target.organization,path:route,body:body,key:key)
+    }
+
+    private func scopedCatalogRequest(organization: String, path: String, body: [String:String]?, key: String?) async throws -> Data {
         let frozen = try context(organizationId: organization)
         guard let origin = URLComponents(url: baseURL, resolvingAgainstBaseURL: false),
               origin.user == nil, origin.password == nil, origin.query == nil, origin.fragment == nil,
               origin.scheme == "https" || (origin.scheme == "http" && ["localhost","127.0.0.1","::1","[::1]"].contains(origin.host ?? "")),
-              let tokens = try tokenStore.readTokens(), (action == .options) == (body == nil),
-              (action == .register || action == .reverse) == (key != nil),
+              let tokens = try tokenStore.readTokens(),
               key.map({ $0.utf8.count == 36 && AdminCatalogPriceWire.uuid($0) }) ?? true else {
             throw AdminCatalogControlError.invalidResponse
         }
-        let path = "/api/v1/admin/catalog/control/product-import/" + action.rawValue
         var request = URLRequest(url: baseURL.appendingNexoPath(path), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
-        request.httpMethod = action == .options ? "GET" : "POST"
+        request.httpMethod = body == nil ? "GET" : "POST"
         request.httpShouldHandleCookies = false
         request.setValue("Bearer " + tokens.accessToken, forHTTPHeaderField: "Authorization")
         request.setValue(organization, forHTTPHeaderField: "X-Organization-Id")
