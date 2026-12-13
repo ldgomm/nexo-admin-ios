@@ -3474,3 +3474,146 @@ extension AdminCatalogProductImportTests {
         }
     }
 }
+
+@MainActor private final class FuturePriceStub: AdminFuturePriceRepository {
+    var session = "scope"
+    var pages = [CatalogFuturePrice]()
+    var after: (() -> Void)?
+    var sent = [CatalogFuturePriceInput]()
+    func context(organizationId: String) throws -> String { session }
+    func projectPrice(organization: String,itemId: String,input: CatalogFuturePriceInput) async throws -> CatalogFuturePrice {
+        sent.append(input)
+        after?()
+        return try XCTUnwrap(pages.first)
+    }
+}
+
+extension AdminCatalogPriceTests {
+    private func futurePriceSample(_ item: AdminCatalogControlItem,_ request: CatalogFuturePriceInput,
+                                   impact edits: [String:Any]=[:], top root: [String:Any]=[:]) throws -> CatalogFuturePrice {
+        var impact: [String:Any] = [
+            "organizationId":"org","itemId":item.id,"activityId":item.activityId,"expectedVersion":item.version,
+            "status":item.status,"oldAmount":item.priceAmount,"newAmount":request.newAmount,"currency":item.currency,
+            "effectiveAt":request.effectiveAt,"timeZone":"America/Guayaquil","branchCount":2,
+            "catalogAffected":true,"newSalesUsePrice":true,"taxPackActive":true,"stockCheck":"AT_SALE",
+            "historicalAmounts":"UNCHANGED","stockChanges":false,"blockers":[String]()
+        ]
+        for (k,v) in edits { impact[k]=v }
+        var body: [String:Any] = ["schemaVersion":1,"actorMembershipId":"member",
+            "asOf":CatalogFuturePriceInput.stamp(Date()),"state":"PROJECTED","impact":impact,
+            "impactHash":String(repeating:"e",count:64),"readOnly":true,"priceApplied":false,"scheduleCreated":false]
+        for (k,v) in root { body[k]=v }
+        return try JSONDecoder().decode(CatalogFuturePrice.self,from:JSONSerialization.data(withJSONObject:body))
+    }
+
+    func testFuturePriceKeepsSixDecimalsAndAnUnambiguousInstantAcrossZones() throws {
+        let item=try priceTestItem()
+        let date=try XCTUnwrap(CatalogFuturePriceInput.instant("2035-12-31T00:00:00Z"))
+        let input=try CatalogFuturePriceInput.make(item:item,amount:"12345678901234567890123456789012,123456",date:date,
+                                                  now:date.addingTimeInterval(-1))
+        XCTAssertEqual(input.newAmount,"12345678901234567890123456789012.123456")
+        XCTAssertEqual(input.effectiveAt,"2035-12-31T00:00:00Z")
+        XCTAssertEqual(Set(input.body.keys),["expectedVersion","newAmount","currency","effectiveAt"])
+        XCTAssertNil(CatalogFuturePriceInput.instant("2035-12-31T00:00:00-05:00"))
+        XCTAssertNil(CatalogFuturePriceInput.instant("2035-02-29T00:00:00Z"))
+        XCTAssertThrowsError(try CatalogFuturePriceInput.make(item:item,amount:"1",date:date,now:date))
+        for bad in ["0.00","-1","3e4","1.0000001","1,2.3","001\n"] {
+            XCTAssertThrowsError(try CatalogFuturePriceInput.make(item:item,amount:bad,date:date,now:date.addingTimeInterval(-5)))
+        }
+    }
+
+    func testFuturePriceRequiresMatchingVersionActorDateAndImmutableEffects() throws {
+        let item=try priceTestItem()
+        let input=try CatalogFuturePriceInput.make(item:item,amount:"7.5",date:Date(timeIntervalSinceNow:86400))
+        let reply=try futurePriceSample(item,input)
+        try reply.validate(organization:"org",membership:"member",item:item,input:input)
+        let cases: [[String:Any]] = [["itemId":"other"],["organizationId":"other"],["branchId":"other"],["activityId":"other"],
+            ["currency":"EUR"],["expectedVersion":2],["oldAmount":"7.500000"],["newAmount":"7.500001"],
+            ["effectiveAt":"2026-01-01T00:00:00Z"],["stockChanges":true],["historicalAmounts":"UPDATED"],
+            ["timeZone":"Wrong/Time"],["branchCount":0],["stockCheck":"NOT_TRACKED"],["newSalesUsePrice":false],
+            ["blockers":["BRANCH_VALIDITY"]],["blockers":["ITEM_VALIDITY","ITEM_VALIDITY"]]]
+        for edit in cases {
+            let candidate=try futurePriceSample(item,input,impact:edit)
+            XCTAssertThrowsError(try candidate.validate(organization:"org",membership:"member",item:item,input:input))
+        }
+        let previews: [[String:Any]] = [["priceApplied":true],["scheduleCreated":true],["actorMembershipId":"other"],
+            ["schemaVersion":2],["readOnly":false],["impactHash":"bad"],["asOf":"2001-01-01T00:00:00Z"],["state":"APPLIED"]]
+        for edit in previews {
+            let candidate=try futurePriceSample(item,input,top:edit)
+            XCTAssertThrowsError(try candidate.validate(organization:"org",membership:"member",item:item,input:input))
+        }
+    }
+
+    func testFuturePriceAcceptsBlockedScopeAndDoesNotPromiseSalesForPendingTaxPack() throws {
+        let item=try priceTestItem()
+        let input=try CatalogFuturePriceInput.make(item:item,amount:"1.25",date:Date(timeIntervalSinceNow:86400))
+        let blocked=try futurePriceSample(item,input,impact:["branchCount":0,"blockers":["BRANCH_VALIDITY","PROFILE_VALIDITY"],
+                "catalogAffected":false,"newSalesUsePrice":false],top:["state":"BLOCKED"])
+        try blocked.validate(organization:"org",membership:"member",item:item,input:input)
+        let review=try futurePriceSample(item,input,impact:["taxPackActive":false,"newSalesUsePrice":false])
+        try review.validate(organization:"org",membership:"member",item:item,input:input)
+        XCTAssertTrue(review.impact.catalogAffected)
+        XCTAssertFalse(review.impact.newSalesUsePrice)
+    }
+
+    func testFuturePriceDiscardsThePreviewWhenAnyProposedValueChanges() async throws {
+        let item=try priceTestItem()
+        let repo=FuturePriceStub()
+        let target=CatalogFuturePriceTarget(organization:"org",membership:"member",session:"scope",item:item)
+        let model=CatalogFuturePriceModel()
+        model.amount="5.25"
+        let req=try CatalogFuturePriceInput.make(item:item,amount:model.amount,date:model.date)
+        repo.pages=[try futurePriceSample(item,req)]
+        await model.review(target,repository:repo)
+        XCTAssertNotNil(model.projection)
+        model.date=model.date.addingTimeInterval(60)
+        XCTAssertNil(model.projection)
+        repo.after={ model.amount="10.25" }
+        await model.review(target,repository:repo)
+        XCTAssertNil(model.projection)
+        XCTAssertNil(model.message)
+        XCTAssertFalse(model.busy)
+        XCTAssertEqual(repo.sent.count,2)
+    }
+
+    func testFuturePriceRejectsLateReplyAndSuppressesNewReadsAfterSessionChange() async throws {
+        let item=try priceTestItem()
+        let repo=FuturePriceStub()
+        let target=CatalogFuturePriceTarget(organization:"org",membership:"member",session:"scope",item:item)
+        let model=CatalogFuturePriceModel()
+        model.amount="5.25"
+        let req=try CatalogFuturePriceInput.make(item:item,amount:model.amount,date:model.date)
+        repo.pages=[try futurePriceSample(item,req)]
+        repo.after={ [weak repo] in repo?.session="changed" }
+        await model.review(target,repository:repo)
+        XCTAssertNil(model.projection)
+        XCTAssertNotNil(model.message)
+        await model.review(target,repository:repo)
+        XCTAssertEqual(repo.sent.count,1)
+        XCTAssertFalse(model.busy)
+    }
+
+    func testFuturePricePostsOnlyAPreviewAndRejectsCacheableTransport() async throws {
+        let item=try priceTestItem()
+        let request=try CatalogFuturePriceInput.make(item:item,amount:"4.2",date:Date(timeIntervalSinceNow:86400))
+        let body=try JSONEncoder().encode(futurePriceSample(item,request))
+        let client=remote(InMemoryAuthTokenStore(tokens:tokens()),InMemoryOrganizationSelectionStore(selectedOrganizationId:"org"))
+        defer { PriceTestURLProtocol.handler=nil }
+        var calls=0
+        PriceTestURLProtocol.handler = { req in
+            calls+=1
+            XCTAssertEqual(req.url?.path,"/api/v1/admin/catalog/control/items/"+item.id+"/future-price-previews")
+            XCTAssertEqual(req.httpMethod,"POST")
+            XCTAssertNil(req.url?.query)
+            XCTAssertNil(req.value(forHTTPHeaderField:"Idempotency-Key"))
+            XCTAssertNil(req.value(forHTTPHeaderField:"X-Branch-Id"))
+            XCTAssertEqual(req.value(forHTTPHeaderField:"X-Organization-Id"),"org")
+            XCTAssertFalse(req.httpShouldHandleCookies)
+            return (200,body,["Content-Type":"application/json","Cache-Control":calls==1 ? "private, no-store":"x-no-store"])
+        }
+        let result=try await client.projectPrice(organization:"org",itemId:item.id,input:request)
+        XCTAssertFalse(result.priceApplied)
+        do { _=try await client.projectPrice(organization:"org",itemId:item.id,input:request); XCTFail() } catch {}
+        XCTAssertEqual(calls,2)
+    }
+}

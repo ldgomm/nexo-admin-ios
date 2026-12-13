@@ -229,8 +229,26 @@ import Foundation
         guard try context(organizationId:organization)==frozen,!Task.isCancelled else { throw AdminCatalogPriceError.contextChanged }
         guard let http=response as? HTTPURLResponse else { throw AdminCatalogPriceError.invalidResponse }
         guard http.statusCode==200 else { throw AdminCatalogPriceError.rejected(http.statusCode) }
-        guard data.count<=65536,http.mimeType=="application/json",http.value(forHTTPHeaderField:"Cache-Control")?.lowercased().contains("no-store")==true else { throw AdminCatalogPriceError.invalidResponse }
+        guard data.count<=65536,http.mimeType=="application/json",http.value(forHTTPHeaderField:"Cache-Control")?
+            .lowercased().split(separator:",").map({ $0.trimmingCharacters(in:.whitespaces) }).contains("no-store")==true else { throw AdminCatalogPriceError.invalidResponse }
         return data
+    }
+}
+
+extension RemoteAdminCatalogPriceRepository: AdminFuturePriceRepository {
+    func projectPrice(organization: String, itemId: String, input: CatalogFuturePriceInput) async throws -> CatalogFuturePrice {
+        guard input.expectedVersion > 0, input.expectedVersion < Int.max,
+              AdminCatalogPriceWire.amount(input.newAmount) == input.newAmount,
+              AdminCatalogQuantityWire.matches(input.currency, "^[A-Z]{3}$"),
+              let instant = CatalogFuturePriceInput.instant(input.effectiveAt), instant > Date() else {
+            throw AdminCatalogPriceError.invalidProposal
+        }
+        let body = try JSONSerialization.data(withJSONObject:input.body,options:[.sortedKeys])
+        let data = try await send(organization:organization,item:itemId,suffix:"future-price-previews",body:body,key:nil)
+        guard let response = try? JSONDecoder().decode(CatalogFuturePrice.self,from:data) else {
+            throw AdminCatalogPriceError.invalidResponse
+        }
+        return response
     }
 }
 

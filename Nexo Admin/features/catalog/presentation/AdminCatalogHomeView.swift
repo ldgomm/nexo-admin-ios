@@ -275,6 +275,7 @@ struct AdminCatalogControlView: View {
     @Environment(\.adminCatalogAdoptionRepository) private var adoptionRepository
     @Environment(\.adminCatalogPriceRepository) private var priceRepository
     @State private var priceItem: AdminCatalogControlItem?
+    @State private var futureTarget: CatalogFuturePriceTarget?
     @StateObject private var model: AdminCatalogControlViewModel
     @State private var query=""
     @Environment(\.scenePhase) private var scenePhase
@@ -336,6 +337,14 @@ struct AdminCatalogControlView: View {
                         if canChangePrices,priceRepository != nil,item.effectiveNow,
                            ["DRAFT","ACTIVE","PAUSED","OUT_OF_STOCK"].contains(item.status) {
                             Button("Cambiar precio") { priceItem=item }
+                            if let future = priceRepository as? any AdminFuturePriceRepository,
+                               let membership = model.page?.actorMembershipId {
+                                Button("Revisar precio futuro") {
+                                    guard let frozen = try? future.context(organizationId:organizationId),
+                                          frozen == (try? repository.context(organizationId:organizationId)) else { reload(); return }
+                                    futureTarget = .init(organization:organizationId,membership:membership,session:frozen,item:item)
+                                }
+                            }
                         }
                         if canPublish,publicationRepository != nil,item.effectiveNow,item.status=="DRAFT",item.sourceType=="ADOPTED",item.visibility=="PRIVATE" {
                             Button("Activar en catálogo") { publicationItem=item }
@@ -418,6 +427,11 @@ struct AdminCatalogControlView: View {
         .sheet(item:$publicationItem,onDismiss: { reload() }) { item in
             if let repository=publicationRepository {
                 AdminCatalogPublicationView(repository:repository,organizationId:organizationId,item:item)
+            }
+        }
+        .sheet(item:$futureTarget,onDismiss: { reload() }) { target in
+            if let future = priceRepository as? any AdminFuturePriceRepository {
+                CatalogFuturePriceView(target:target,repository:future)
             }
         }
         .sheet(item:$priceItem,onDismiss: { reload() }) { item in
