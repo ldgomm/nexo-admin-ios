@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 @MainActor
 final class CatalogProductReviewModel: ObservableObject {
     @Published private(set) var result: CatalogProductReview?
+    @Published private(set) var registrationInput: CatalogProductRegistrationModel.Input?
     @Published private(set) var busy = false
     @Published private(set) var message: String?
     private var generation = UUID()
@@ -14,6 +15,7 @@ final class CatalogProductReviewModel: ObservableObject {
     func clear(_ text: String? = nil) {
         generation = UUID()
         result = nil
+        registrationInput = nil
         busy = false
         session = nil
         message = text
@@ -65,7 +67,10 @@ final class CatalogProductReviewModel: ObservableObject {
             let second = try await snapshot()
             guard first == second else { throw CatalogProductFileError.changed }
             try checkSession()
-            result = try CatalogProductReview(file: file, snapshot: second)
+            let reviewed = try CatalogProductReview(file: file, snapshot: second)
+            guard let membership = second.membership else { throw CatalogProductFileError.incomplete }
+            result = reviewed
+            registrationInput = .init(organization: organization, membership: membership, session: session, bytes: data, review: reviewed)
         } catch {
             guard request == generation else { return }
             if let failure = error as? CatalogProductFileError { clear(failure.localizedDescription) }
@@ -93,6 +98,7 @@ struct AdminCatalogProductImportView: View {
     let organizationId: String
     @Environment(\.scenePhase) private var phase
     @StateObject private var model = CatalogProductReviewModel()
+    @StateObject private var registration = CatalogProductRegistrationModel()
     @State private var showingDirectory = false
     @State private var choosing = false
     @State private var selectionContext: String?
@@ -113,7 +119,7 @@ struct AdminCatalogProductImportView: View {
     var body: some View {
         List {
             Section("Archivo de productos") {
-                Text("Revisa los datos antes de importar. El archivo se procesa en este dispositivo y el catálogo sigue intacto.")
+                Text("La primera revisión se hace en este dispositivo. Podrás elegir si envías el archivo a Nexo para validarlo.")
                 Text(CatalogProductCSV.header).font(.body.monospaced()).textSelection(.enabled)
                 Text("CSV en UTF-8, separado por comas. Hasta 500 filas y 256 KiB. Usa un punto para los decimales y códigos de unidad vigentes.")
                     .font(.footnote).foregroundStyle(.secondary)
@@ -128,7 +134,7 @@ struct AdminCatalogProductImportView: View {
                     selectionContext = session
                     choosing = true
                 }
-                .disabled(reading || model.busy)
+                .disabled(reading || model.busy || registration.busy)
                 if reading || model.busy {
                     ProgressView(reading ? "Leyendo archivo…" : "Comparando productos y unidades…")
                     Button("Cancelar revisión", role: .cancel) { clear() }
@@ -138,6 +144,12 @@ struct AdminCatalogProductImportView: View {
             }
             if let review = model.result {
                 summary(review)
+                if let input = model.registrationInput, let commands = repository as? any AdminProductImportRepository {
+                    CatalogProductRegistrationSection(repository: commands, input: input, export: { report in
+                        guard model.valid(context) else { return }
+                        save(report, as: "errores_servidor_productos")
+                    }, model: registration).id(input.review.digest)
+                }
                 Section("Filas del archivo") {
                     ForEach(errorsOnly ? review.flagged : review.rows) { row in
                         VStack(alignment: .leading, spacing: 6) {
@@ -180,6 +192,9 @@ struct AdminCatalogProductImportView: View {
         }
         .onDisappear { if !choosing && !exporting && !showingDirectory { clear() } }
         .onChange(of: organizationId) { _, _ in clear() }
+        .onChange(of: model.registrationInput?.review.digest) { _, digest in
+            if digest == nil { registration.clear() }
+        }
         .onChange(of: phase) { _, value in
             if value == .background { clear() }
             else if value == .active, model.result != nil || model.busy { _ = model.valid(context) }
@@ -187,7 +202,7 @@ struct AdminCatalogProductImportView: View {
     }
 
     private func summary(_ review: CatalogProductReview) -> some View {
-        Section("Resultado") {
+        Section("Revisión local") {
             LabeledContent("Moneda del negocio", value: review.baseCurrency)
             LabeledContent("Unidades vigentes", value: String(review.availableUnitCount))
             if review.availableUnitCount == 0 {
@@ -196,7 +211,7 @@ struct AdminCatalogProductImportView: View {
             LabeledContent("Filas revisadas", value: String(review.rows.count))
             LabeledContent("Sin alertas", value: String(review.rows.count - review.flagged.count))
             LabeledContent("Para revisar", value: String(review.flagged.count))
-            Text("Se revisaron el formato, la moneda, las unidades del catálogo y las coincidencias por SKU o nombre. No se han creado productos.")
+            Text("Se revisaron el formato, la moneda, las unidades del catálogo y las coincidencias por SKU o nombre.")
                 .font(.footnote).foregroundStyle(.secondary)
             DisclosureGroup("Huella SHA-256 del archivo") {
                 Text(verbatim: review.digest).font(.caption.monospaced()).textSelection(.enabled)
@@ -210,7 +225,7 @@ struct AdminCatalogProductImportView: View {
                 Text("El informe incluye la huella del archivo, el número de línea y el código de cada alerta.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
-            Button("Descartar revisión", role: .destructive) { clear() }
+            Button("Descartar revisión", role: .destructive) { clear() }.disabled(registration.busy)
         }
     }
 
@@ -229,6 +244,7 @@ struct AdminCatalogProductImportView: View {
         errorsOnly = false
         document = nil
         notice = nil
+        registration.clear()
         model.clear()
     }
 

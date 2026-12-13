@@ -788,3 +788,50 @@ extension RemoteAdminCatalogControlRepository: AdminCatalogProductReferenceRepos
         return page
     }
 }
+
+extension RemoteAdminCatalogControlRepository: AdminProductImportRepository {
+    func importRequest(organization: String, action: CatalogImportRequest, body: [String: String]?, key: String?) async throws -> Data {
+        let frozen = try context(organizationId: organization)
+        guard let origin = URLComponents(url: baseURL, resolvingAgainstBaseURL: false),
+              origin.user == nil, origin.password == nil, origin.query == nil, origin.fragment == nil,
+              origin.scheme == "https" || (origin.scheme == "http" && ["localhost","127.0.0.1","::1","[::1]"].contains(origin.host ?? "")),
+              let tokens = try tokenStore.readTokens(), (action == .options) == (body == nil),
+              (action == .register) == (key != nil),
+              key.map({ $0.utf8.count == 36 && AdminCatalogPriceWire.uuid($0) }) ?? true else {
+            throw AdminCatalogControlError.invalidResponse
+        }
+        let path = "/api/v1/admin/catalog/control/product-import/" + action.rawValue
+        var request = URLRequest(url: baseURL.appendingNexoPath(path), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        request.httpMethod = action == .options ? "GET" : "POST"
+        request.httpShouldHandleCookies = false
+        request.setValue("Bearer " + tokens.accessToken, forHTTPHeaderField: "Authorization")
+        request.setValue(organization, forHTTPHeaderField: "X-Organization-Id")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        if let body {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            let bytes = try encoder.encode(body)
+            guard bytes.count <= 352 * 1024 else { throw CatalogProductFileError.size }
+            request.httpBody = bytes
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            if let key { request.setValue(key, forHTTPHeaderField: "Idempotency-Key") }
+        }
+        let data: Data
+        let response: URLResponse
+        do { (data, response) = try await session.data(for: request, delegate: APICommandRedirectPolicy()) }
+        catch {
+            guard try context(organizationId: organization) == frozen else { throw AdminCatalogControlError.contextChanged }
+            throw AdminCatalogControlError.unavailable
+        }
+        guard try context(organizationId: organization) == frozen, !Task.isCancelled else { throw AdminCatalogControlError.contextChanged }
+        guard let http = response as? HTTPURLResponse else { throw AdminCatalogControlError.invalidResponse }
+        let policies = http.value(forHTTPHeaderField: "Cache-Control")?.lowercased().split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) } ?? []
+        guard policies.contains("no-store"), data.count <= 262144, http.mimeType == "application/json" else {
+            throw AdminCatalogControlError.invalidResponse
+        }
+        guard http.statusCode == 200 else { throw AdminCatalogControlError.rejected(http.statusCode) }
+        return data
+    }
+}

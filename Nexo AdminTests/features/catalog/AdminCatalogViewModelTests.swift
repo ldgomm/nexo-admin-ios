@@ -3078,3 +3078,229 @@ private func importReferenceSample(count: Int = 1, more: Bool = false, start: In
         XCTAssertEqual(calls, 1)
     }
 }
+
+@MainActor private final class ProductCommandTestRepository: AdminProductImportRepository {
+    var current = "scope-A"
+    var after: String?
+    var data = Data()
+    var failure: AdminCatalogControlError?
+    var calls: [(action: CatalogImportRequest, body: [String:String]?, key: String?)] = []
+
+    func context(organizationId: String) throws -> String { current }
+    func importRequest(organization: String, action: CatalogImportRequest, body: [String:String]?, key: String?) async throws -> Data {
+        calls.append((action, body, key))
+        if let after { current = after }
+        if let failure { throw failure }
+        return data
+    }
+}
+
+extension AdminCatalogProductImportTests {
+    private var importBatch: String { "aa000000-0000-3000-8000-000000000001" }
+    private func importFixture() throws -> CatalogProductRegistrationModel.Input {
+        let bytes = csv(one)
+        return try .init(organization: "org", membership: "member", session: "scope-A",
+                         bytes: bytes, review: preview(bytes))
+    }
+
+    private func importWire(_ state: String, _ edits: [String:Any] = [:]) throws -> Data {
+        var d: [String:Any] = ["organizationId":"org", "actorMembershipId":"member", "currency":"USD", "schemaVersion":1]
+        if state == "OPTIONS" {
+            d["canRegister"] = true
+            d["branches"] = [["id":"b1","name":"Norte"], ["id":"b2","name":"Sur"]]
+            d["taxProfiles"] = [["id":"tax","name":"General"]]
+        } else {
+            d["state"] = state
+            d["sourceSHA256"] = try importFixture().review.digest
+            d["batchId"] = importBatch
+            d["branchId"] = "b1"
+            d["taxProfileId"] = "tax"
+            var row: [String:Any] = ["line":2, "issues":[String]()]
+            if state == "READY" {
+                d["reviewToken"] = String(repeating:"a", count:64)
+                d["reviewedAt"] = "1800000000"
+            } else if state == "BLOCKED" {
+                row["issues"] = ["SKU_EN_CATALOGO"]
+            } else {
+                d["initialStatus"] = "DRAFT"
+                d["initialVisibility"] = "PRIVATE"
+                d["revisionId"] = "aa000000-0000-4000-8000-000000000002"
+                d["auditId"] = "aa000000-0000-4000-8000-000000000003"
+                row["itemId"] = "item_" + String(repeating:"c", count:32)
+            }
+            d["rows"] = [row]
+        }
+        for (key,value) in edits { d[key] = value }
+        return try JSONSerialization.data(withJSONObject: d)
+    }
+
+    private func readyForRegistration() async throws -> (CatalogProductRegistrationModel, ProductCommandTestRepository, CatalogProductRegistrationModel.Input) {
+        let input = try importFixture()
+        let repo = ProductCommandTestRepository()
+        let model = CatalogProductRegistrationModel()
+        repo.data = try importWire("OPTIONS")
+        await model.perform(.options, input: input, repository: repo)
+        model.choose(branch: "b1", profile: "tax")
+        repo.data = try importWire("READY")
+        await model.perform(.preview, input: input, repository: repo)
+        XCTAssertEqual(model.result?.state, .ready)
+        return (model,repo,input)
+    }
+
+    func testProductRegistrationRequiresDestinationAndASeparateConfirmation() async throws {
+        let (model,repo,input) = try await readyForRegistration()
+        XCTAssertEqual(repo.calls.map(\.action), [.options,.preview])
+        XCTAssertNil(repo.calls.first?.body)
+        XCTAssertEqual(repo.calls.last?.body?["contentBase64"],input.bytes.base64EncodedString())
+        XCTAssertNil(repo.calls.last?.body?["confirmation"])
+        XCTAssertNil(repo.calls.last?.key)
+        model.choose(branch: "b2", profile: "tax")
+        XCTAssertNil(model.result)
+        await model.perform(.register, input: input, repository: repo)
+        XCTAssertEqual(repo.calls.count,2)
+    }
+
+    func testProductRegistrationRetriesOnlyIdenticalCommandAfterUncertainResponse() async throws {
+        let (model,repo,input) = try await readyForRegistration()
+        repo.failure = .unavailable
+        await model.perform(.register, input: input, repository: repo)
+        XCTAssertTrue(model.uncertain)
+        let original = try XCTUnwrap(repo.calls.last)
+        XCTAssertEqual(original.key,importBatch)
+        XCTAssertEqual(original.body?["confirmation"],"REGISTER_PRIVATE_DRAFTS")
+        XCTAssertEqual(original.body?["reviewedAt"],"1800000000")
+        model.choose(branch:"b2",profile:"tax")
+        await model.perform(.preview, input: input, repository: repo)
+        XCTAssertEqual(model.branch,"b1")
+        XCTAssertEqual(repo.calls.count,3)
+        repo.failure = nil
+        repo.data = try importWire("REGISTERED")
+        await model.perform(.register, input: input, repository: repo)
+        XCTAssertEqual(original.body,repo.calls.last?.body)
+        XCTAssertEqual(original.key,repo.calls.last?.key)
+        XCTAssertFalse(model.uncertain)
+        XCTAssertEqual(model.result?.state,.registered)
+        await model.perform(.register, input: input, repository: repo)
+        XCTAssertEqual(repo.calls.count,4)
+    }
+
+    func testProductRegistrationRecoversWithOnlyTheFileDigest() async throws {
+        let (model,repo,input) = try await readyForRegistration()
+        repo.data = try importWire("REGISTERED",["actorMembershipId":"original-actor"])
+        await model.perform(.receipt, input:input, repository:repo)
+        XCTAssertEqual(repo.calls.last?.body,["sourceSHA256":input.review.digest])
+        XCTAssertNil(repo.calls.last?.key)
+        XCTAssertEqual(model.result?.actorMembershipId,"original-actor")
+        XCTAssertEqual(model.result?.state,.registered)
+        model.clear()
+        XCTAssertNil(model.options)
+        XCTAssertNil(model.result)
+        XCTAssertTrue(model.branch.isEmpty)
+    }
+
+    func testProductRegistrationDoesNotTrustMismatchedOrWritableReceipts() throws {
+        let input = try importFixture()
+        for (k,v) in [("organizationId","other"),("actorMembershipId","other"),("sourceSHA256",String(repeating:"c",count:64)),
+                      ("branchId","b2"),("taxProfileId","other"),("initialStatus","ACTIVE"),("initialVisibility","PUBLIC"),
+                      ("currency","EUR"),("revisionId",importBatch),("auditId",""),("reviewToken","unexpected")] {
+            let decoded = try JSONDecoder().decode(CatalogImportResult.self,from:importWire("REGISTERED",[k:v]))
+            XCTAssertThrowsError(try decoded.validate(organization:"org",membership:"member",review:input.review,
+                                                       branch:"b1",profile:"tax",request:.register),k)
+        }
+        XCTAssertThrowsError(try JSONDecoder().decode(CatalogImportResult.self,from:importWire("UNKNOWN")))
+        let wrongLine = try JSONDecoder().decode(CatalogImportResult.self,from:importWire("READY",
+            ["rows":[["line":3,"issues":[String]()] as [String:Any]]]))
+        XCTAssertThrowsError(try wrongLine.validate(organization:"org",membership:"member",review:input.review,
+                                                   branch:"b1",profile:"tax",request:.preview))
+    }
+
+    func testProductRegistrationRejectsLeakedDestinationsForReadOnlyAccess() async throws {
+        let input = try importFixture()
+        let repo = ProductCommandTestRepository()
+        let model = CatalogProductRegistrationModel()
+        for change: [String:Any] in [["canRegister":false],["currency":"EUR"],["actorMembershipId":"changed"],
+            ["branches":[["id":"same","name":"A"],["id":"same","name":"B"]]]] {
+            repo.data = try importWire("OPTIONS",change)
+            await model.perform(.options,input:input,repository:repo)
+            XCTAssertNil(model.options)
+            XCTAssertNotNil(model.message)
+        }
+        repo.data = try importWire("OPTIONS",["canRegister":false,"branches":[],"taxProfiles":[]])
+        await model.perform(.options,input:input,repository:repo)
+        XCTAssertEqual(model.options?.canRegister,false)
+        await model.perform(.register,input:input,repository:repo)
+        await model.perform(.receipt,input:input,repository:repo)
+        XCTAssertEqual(repo.calls.count,5)
+    }
+
+    func testProductRegistrationRefusesBlockedRowsAndExportsOnlyCodes() async throws {
+        let (model,repo,input) = try await readyForRegistration()
+        repo.data = try importWire("BLOCKED")
+        await model.perform(.preview,input:input,repository:repo)
+        let report = try XCTUnwrap(model.result?.alertReport)
+        XCTAssertEqual(String(decoding:report,as:UTF8.self),
+                       "archivo_sha256,linea,codigo\r\nsha256_\(input.review.digest),2,SKU_EN_CATALOGO\r\n")
+        await model.perform(.register,input:input,repository:repo)
+        XCTAssertEqual(repo.calls.count,3)
+    }
+
+    func testProductRegistrationForgetsExpiredReviewAndRejectsChangedInput() async throws {
+        let (model,repo,input) = try await readyForRegistration()
+        let swap = CatalogProductRegistrationModel.Input(organization:input.organization,membership:input.membership,
+            session:input.session,bytes:csv("Y2,Pan,UNIT_001,3,USD"),review:input.review)
+        await model.perform(.register,input:swap,repository:repo)
+        XCTAssertEqual(repo.calls.count,2)
+        repo.failure = .rejected(409)
+        await model.perform(.register,input:input,repository:repo)
+        XCTAssertNil(model.result)
+        XCTAssertFalse(model.uncertain)
+        await model.perform(.register,input:input,repository:repo)
+        XCTAssertEqual(repo.calls.count,3)
+    }
+
+    func testProductRegistrationDiscardsLateReplyWhenSessionChanges() async throws {
+        let (model,repo,input) = try await readyForRegistration()
+        repo.data = try importWire("REGISTERED")
+        repo.after = "scope-B"
+        await model.perform(.register,input:input,repository:repo)
+        XCTAssertNil(model.result)
+        XCTAssertNil(model.options)
+        XCTAssertFalse(model.busy)
+        XCTAssertFalse(model.uncertain)
+        XCTAssertNotNil(model.message)
+    }
+
+    func testProductRegistrationClientPinsOrganizationMethodAndCommandKey() async throws {
+        let client = referenceClient()
+        defer { PriceTestURLProtocol.handler = nil }
+        for action: CatalogImportRequest in [.options,.preview,.register,.receipt] {
+            let key = action == .register ? importBatch : nil
+            PriceTestURLProtocol.handler = { request in
+                XCTAssertEqual(request.httpMethod, action == .options ? "GET" : "POST")
+                XCTAssertEqual(request.url?.path, "/api/v1/admin/catalog/control/product-import/" + action.rawValue)
+                XCTAssertNil(request.url?.query)
+                XCTAssertNotNil(request.value(forHTTPHeaderField:"Authorization"))
+                XCTAssertEqual(request.value(forHTTPHeaderField:"X-Organization-Id"),"org")
+                XCTAssertEqual(request.value(forHTTPHeaderField:"Idempotency-Key"),key)
+                XCTAssertEqual(request.value(forHTTPHeaderField:"Cache-Control"),"no-store")
+                XCTAssertFalse(request.httpShouldHandleCookies)
+                return (200,Data("{}".utf8),["Content-Type":"application/json","Cache-Control":"private, no-store"])
+            }
+            let data = try await client.importRequest(organization:"org",action:action,body:action == .options ? nil : [:],key:key)
+            XCTAssertEqual(data,Data("{}".utf8))
+        }
+    }
+
+    func testProductRegistrationClientRejectsMissingKeyAndCacheableReceipt() async {
+        let client = referenceClient()
+        var calls = 0
+        defer { PriceTestURLProtocol.handler = nil }
+        PriceTestURLProtocol.handler = { _ in
+            calls += 1
+            return (200,Data("{}".utf8),["Content-Type":"application/json","Cache-Control":"x-no-store"])
+        }
+        do { _ = try await client.importRequest(organization:"org",action:.register,body:[:],key:nil); XCTFail() } catch {}
+        do { _ = try await client.importRequest(organization:"org",action:.receipt,body:[:],key:nil); XCTFail() } catch {}
+        XCTAssertEqual(calls,1)
+    }
+}
