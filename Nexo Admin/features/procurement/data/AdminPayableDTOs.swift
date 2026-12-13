@@ -29,6 +29,10 @@ struct AdminPayableAgingRequestDTO: Equatable, Sendable {
 }
 
 struct AdminPayableDTO: Decodable, Sendable {
+    var asOf: String? = nil
+    var sourceVisible: Bool? = nil
+    var allocationsVisible: Bool? = nil
+    var reconciled: Bool? = nil
     let id: String
     let branchId: String
     let supplierId: String

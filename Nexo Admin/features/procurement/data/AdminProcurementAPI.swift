@@ -362,35 +362,31 @@ struct RemoteAdminProcurementAPI: AdminProcurementAPI {
     }
 
     func listPayables(_ request: AdminPayableListRequestDTO) async throws -> AdminPayableListResponseDTO {
-        try await apiClient.send(
-            endpoint(
-                path: AdminProcurementRoutes.payables,
-                method: .get,
-                queryItems: payableQueryItems(request)
-            )
-        )
+        let page: AdminPayableListResponseDTO = try await apiClient.adminProcurementRead(
+            path: AdminProcurementRoutes.payables, items: payableQueryItems(request))
+        guard page.matches(request) else { throw AppError.decoding("La lista de cuentas no coincide con los filtros solicitados.") }
+        return page
     }
 
     func getPayable(id: String, asOf: String?) async throws -> AdminPayableEnvelopeDTO {
         var items: [URLQueryItem] = []
         append(&items, name: "asOf", value: asOf)
-        return try await apiClient.send(
-            endpoint(
-                path: AdminProcurementRoutes.payable(id),
-                method: .get,
-                queryItems: items
-            )
-        )
+        guard id.range(of: #"^pbl_[A-Za-z0-9][A-Za-z0-9._-]{0,123}\z"#, options: .regularExpression) != nil else {
+            throw AppError.validation("Identificador de cuenta no válido.")
+        }
+        let receipt: AdminPayableEnvelopeDTO = try await apiClient.adminProcurementRead(
+            path: AdminProcurementRoutes.payable(id), items: items)
+        guard receipt.data.id == id, receipt.data.validReceipt(asOf: asOf) else {
+            throw AppError.decoding("No se pudo verificar la cuenta y su fecha de corte.")
+        }
+        return receipt
     }
 
     func getPayableAging(_ request: AdminPayableAgingRequestDTO) async throws -> AdminPayableAgingResponseDTO {
-        try await apiClient.send(
-            endpoint(
-                path: AdminProcurementRoutes.payableAging,
-                method: .get,
-                queryItems: payableAgingQueryItems(request)
-            )
-        )
+        let report: AdminPayableAgingResponseDTO = try await apiClient.adminProcurementRead(
+            path: AdminProcurementRoutes.payableAging, items: payableAgingQueryItems(request))
+        guard report.matches(request) else { throw AppError.decoding("Revisa la moneda y la fecha del informe de vencimientos.") }
+        return report
     }
 
     func listSupplierPayments(

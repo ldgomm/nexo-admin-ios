@@ -145,6 +145,10 @@ enum AdminPayableAgingBucketCode: String, CaseIterable, Identifiable, Sendable {
 }
 
 struct AdminPayable: Identifiable, Equatable, Sendable {
+    var asOf: String? = nil
+    var sourceVisible: Bool? = nil
+    var allocationsVisible: Bool? = nil
+    var reconciled: Bool? = nil
     let id: String
     let branchId: String
     let supplierId: String
@@ -178,7 +182,8 @@ struct AdminPayable: Identifiable, Equatable, Sendable {
     }
 
     var allocationCountTitle: String {
-        allocationIds.count == 1
+        if allocationsVisible == false { return "Acceso restringido" }
+        return allocationIds.count == 1
             ? "1 aplicación de pago"
             : "\(allocationIds.count) aplicaciones de pago"
     }
@@ -247,11 +252,11 @@ struct AdminPayableAgingQuery: Equatable, Sendable {
 
 enum AdminPayableAccess {
     static func canViewList(_ permissions: Set<String>) -> Bool {
-        PermissionSet(permissions).can(PermissionCatalog.payablesView)
+        permissions.contains("business.full_access") || PermissionSet(permissions).can(PermissionCatalog.payablesView)
     }
 
     static func canViewAging(_ permissions: Set<String>) -> Bool {
-        PermissionSet(permissions).can(PermissionCatalog.payablesAgingView)
+        permissions.contains("business.full_access") || PermissionSet(permissions).can(PermissionCatalog.payablesAgingView)
     }
 
     static func canEnter(_ permissions: Set<String>) -> Bool {

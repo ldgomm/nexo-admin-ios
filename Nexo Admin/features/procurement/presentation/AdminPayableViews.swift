@@ -32,6 +32,7 @@ struct AdminPayableListView: View {
             resultSection
         }
         .listStyle(.insetGrouped)
+        .privacySensitive()
         .navigationTitle("Cuentas por pagar")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -267,6 +268,7 @@ struct AdminPayableDetailView: View {
                 .padding(20)
             }
         }
+        .privacySensitive()
         .navigationTitle("Cuenta por pagar")
         .task(id: payableId) { await viewModel.refreshDetail(id: payableId) }
     }
@@ -288,7 +290,7 @@ struct AdminPayableDetailView: View {
                 LabeledContent("Proveedor", value: presentation.supplierTitle)
                 LabeledContent("Fuente", value: presentation.sourceTitle)
                 LabeledContent("Vencimiento", value: payable.dueDate)
-                LabeledContent("Fecha de corte", value: viewModel.snapshotAsOf ?? viewModel.aging?.asOf ?? "Servidor")
+                LabeledContent("Fecha de corte", value: payable.asOf ?? viewModel.snapshotAsOf ?? viewModel.aging?.asOf ?? "Servidor")
                 LabeledContent("Estado efectivo", value: payable.effectiveStatus.title)
                 LabeledContent("Estado de liquidación", value: payable.settlementStatus.title)
                 LabeledContent("Moneda", value: payable.currency)
@@ -297,7 +299,11 @@ struct AdminPayableDetailView: View {
                     .foregroundStyle(.secondary)
             }
 
-            Section("Importes canónicos del backend") {
+            Section("Importes") {
+                if payable.reconciled == true {
+                    Label("El servidor verificó el documento, los pagos y sus reversiones.", systemImage: "checkmark.circle")
+                    Text("La fecha de corte clasifica el saldo actual por vencimiento.").font(.footnote).foregroundStyle(.secondary)
+                }
                 moneyContent("Importe original", payable.originalAmount)
                 moneyContent("Pagado", payable.paidAmount)
                 moneyContent("Saldo", payable.balance)
@@ -320,7 +326,7 @@ struct AdminPayableDetailView: View {
                     LabeledContent("Sucursal ID", value: payable.branchId)
                     LabeledContent("Proveedor ID", value: payable.supplierId)
                     LabeledContent("Tipo de fuente", value: payable.sourceType)
-                    LabeledContent("Fuente ID", value: payable.sourceId)
+                    if payable.sourceVisible != false { LabeledContent("Fuente ID", value: payable.sourceId) }
                     LabeledContent("Creado por", value: payable.createdBy)
                     LabeledContent("Actualizado por", value: payable.updatedBy)
                     ForEach(payable.allocationIds, id: \.self) { id in

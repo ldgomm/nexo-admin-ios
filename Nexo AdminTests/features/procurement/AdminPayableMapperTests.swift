@@ -140,3 +140,91 @@ class AdminPayableMapperTests: XCTestCase {
         AdminProcurementMoneyDTO(amount: amount, currency: currency)
     }
 }
+
+extension AdminPayableMapperTests {
+    private func reviewedPayable(_ date: String = "2026-08-15",status: String = "PARTIALLY_PAID") -> AdminPayableDTO {
+        var dto=makeDTO(effectiveStatus:status)
+        dto.asOf=date
+        dto.reconciled=true
+        dto.sourceVisible=true
+        dto.allocationsVisible=true
+        return dto
+    }
+
+    func testPayableReceiptVerifiesTheCutoffAndReconciliationBeforeDisplay() throws {
+        var dto=reviewedPayable()
+        let reviewed=try dto.toDomain()
+        XCTAssertEqual(reviewed.asOf,"2026-08-15")
+        XCTAssertEqual(reviewed.reconciled,true)
+        XCTAssertEqual(reviewed.balance.amount,62)
+        XCTAssertFalse(dto.validReceipt(asOf:"2026-08-14"))
+        dto.asOf="2026-08-16"
+        XCTAssertThrowsError(try dto.toDomain())
+        dto=reviewedPayable("2026-08-16",status:"OVERDUE")
+        XCTAssertEqual(try dto.toDomain().effectiveStatus,.overdue)
+        dto.reconciled=false
+        XCTAssertThrowsError(try dto.toDomain())
+        dto=reviewedPayable()
+        dto.allocationsVisible=false
+        XCTAssertThrowsError(try dto.toDomain())
+        dto=reviewedPayable()
+        dto.sourceVisible=false
+        XCTAssertThrowsError(try dto.toDomain())
+    }
+
+    func testDoesNotTreatPartialSettlementAsPaidOrAcceptUnparseableMoney() {
+        for raw in ["62junk","62.0x","62e0","62.0000001"," 62","62\n","-62",""] {
+            XCTAssertThrowsError(try makeDTO(balance:raw).toDomain())
+        }
+        XCTAssertThrowsError(try makeDTO(settlementStatus:"PAID",effectiveStatus:"PAID").toDomain())
+        XCTAssertThrowsError(try makeDTO(settlementStatus:"OPEN",effectiveStatus:"OPEN").toDomain())
+        XCTAssertThrowsError(try makeDTO(effectiveStatus:"CANCELLED").toDomain())
+        XCTAssertThrowsError(try makeDTO(allocationIds:[""]).toDomain())
+    }
+
+    func testPayablePagesRejectDifferentFiltersDatesAndUnchangedCursors() {
+        func filter(_ branch:String="br_1",_ currency:String="USD",_ status:String="PARTIALLY_PAID,OVERDUE") -> AdminPayableListRequestDTO {
+            .init(branchId:branch,supplierId:"sup_1",effectiveStatus:status,dueFrom:"2026-08-15",dueTo:"2026-08-15",
+                currency:currency,asOf:"2026-08-15",limit:1,cursor:"old")
+        }
+        let row=reviewedPayable()
+        let page=AdminPayableListResponseDTO(payables:[row],nextCursor:"next",hasMore:true,asOf:"2026-08-15")
+        XCTAssertTrue(page.matches(filter()))
+        XCTAssertFalse(page.matches(filter("br_2")))
+        XCTAssertFalse(page.matches(filter("br_1","EUR")))
+        XCTAssertFalse(page.matches(filter("br_1","USD","OPEN")))
+        XCTAssertFalse(AdminPayableListResponseDTO(payables:[row],nextCursor:"old",hasMore:true,asOf:"2026-08-15").matches(filter()))
+        XCTAssertFalse(AdminPayableListResponseDTO(payables:[row],nextCursor:nil,hasMore:false,asOf:"2026-08-16").matches(filter()))
+    }
+
+    func testAgeingRequiresAllSixBucketsAndOneCurrencyAndCutoff() throws {
+        let request=AdminPayableAgingRequestDTO(branchId:nil,supplierId:nil,currency:"USD",asOf:"2026-07-31")
+        let entries=AdminPayableAgingBucketCode.allCases.map { bucket($0,count:1,balance:"0.000001") }
+        let full=AdminPayableAgingResponseDTO(currency:"USD",asOf:"2026-07-31",buckets:entries)
+        XCTAssertTrue(full.matches(request))
+        XCTAssertEqual(try full.toDomain().buckets.count,6)
+        XCTAssertFalse(AdminPayableAgingResponseDTO(currency:"EUR",asOf:full.asOf,buckets:entries).matches(request))
+        XCTAssertFalse(AdminPayableAgingResponseDTO(currency:"USD",asOf:"2026-08-01",buckets:entries).matches(request))
+        XCTAssertFalse(AdminPayableAgingResponseDTO(currency:"USD",asOf:full.asOf,buckets:Array(entries.dropFirst())).matches(request))
+        for malformed in [bucket(.current,count:0,balance:"0.01"),bucket(.current,count:1,balance:"0"),bucket(.current,count:1,balance:"-1")] {
+            XCTAssertThrowsError(try AdminPayableAgingResponseDTO(currency:"USD",asOf:full.asOf,buckets:[malformed]).toDomain())
+        }
+    }
+
+    @MainActor func testPayableDetailUsesTheReturnedCutoffAndForgetsRowsWhenAccessIsLost() async {
+        let repository=AdminProcurementTestRepository()
+        let model=AdminPayableViewModel(repository:repository,permissions:["business.full_access"])
+        await model.refresh()
+        let date=model.snapshotAsOf
+        XCTAssertNotNil(date)
+        XCTAssertNotNil(model.aging)
+        XCTAssertEqual(model.payables.count,1)
+        repository.payableDetailResult = .failure(AppError.forbidden)
+        await model.refreshDetail(id:"pbl_1")
+        XCTAssertEqual(repository.payableDetailRequests.first?.asOf,date)
+        XCTAssertTrue(model.payables.isEmpty)
+        XCTAssertNil(model.aging)
+        XCTAssertNil(model.snapshotAsOf)
+        XCTAssertFalse(model.hasMore)
+    }
+}

@@ -20,8 +20,45 @@ class AdminPayableViewModel: ObservableObject {
     @Published var asOf = ""
     @Published var statusFilter: AdminPayableStatusFilter = .all
 
-    @Published private(set) var payables: [AdminPayablePresentation] = []
-    @Published private(set) var aging: AdminPayableAging?
+    @Published private var rows: [AdminPayablePresentation] = []
+    @Published private var report: AdminPayableAging?
+    private var origin: APICommandContext?
+    private var contextValid: Bool {
+        do { return try repository.supplierReadContext() == origin } catch { return false }
+    }
+    private(set) var payables: [AdminPayablePresentation] {
+        get { contextValid ? rows : [] }
+        set { rows = newValue }
+    }
+    private(set) var aging: AdminPayableAging? {
+        get { contextValid ? report : nil }
+        set { report = newValue }
+    }
+    private func discard() {
+        rows = []
+        report = nil
+        supplierNameCache = [:]
+        sourceDocumentNumberCache = [:]
+        hasLoaded = false
+        origin = nil
+        refreshGeneration += 1
+        snapshotAsOf = nil
+        activeQuery = nil
+        nextCursor = nil
+        hasMore = false
+        isLoading = false
+        isLoadingDetail = false
+        isLoadingMore = false
+        isLoadingAging = false
+    }
+    private func current(_ generation: Int) -> Bool {
+        guard generation == refreshGeneration else { return false }
+        guard contextValid, !Task.isCancelled else { discard(); return false }
+        return true
+    }
+    private func checkAccess(_ error: Error) {
+        if !contextValid || error as? AppError == .forbidden || error as? AppError == .unauthorized { discard() }
+    }
     @Published private(set) var isLoading = false
     @Published private(set) var isLoadingMore = false
     @Published private(set) var isLoadingAging = false
@@ -49,7 +86,7 @@ class AdminPayableViewModel: ObservableObject {
 
     var canViewList: Bool { AdminPayableAccess.canViewList(permissions) }
     var canViewAging: Bool { AdminPayableAccess.canViewAging(permissions) }
-    var canViewAudit: Bool { PermissionSet(permissions).can(PermissionCatalog.procurementAuditView) }
+    var canViewAudit: Bool { permissions.contains("business.full_access") || PermissionSet(permissions).can(PermissionCatalog.procurementAuditView) }
 
     var hasActiveFilters: Bool {
         branchId.trimmedOrNil != nil
@@ -66,7 +103,7 @@ class AdminPayableViewModel: ObservableObject {
     }
 
     func loadIfNeeded() async {
-        guard !hasLoaded else { return }
+        guard !hasLoaded || !contextValid else { return }
         await refresh()
     }
 
@@ -78,7 +115,13 @@ class AdminPayableViewModel: ObservableObject {
             errorMessage = "Tu usuario no tiene permiso para consultar cuentas por pagar ni su envejecimiento."
             return
         }
+        if !contextValid { discard() }
         guard let values = validatedFilterValues() else { return }
+        do { origin = try repository.supplierReadContext() }
+        catch { discard(); errorMessage = error.userFriendlyMessage; return }
+        isLoadingMore = false
+        isLoadingDetail = false
+        isLoadingAging = false
 
         refreshGeneration += 1
         let generation = refreshGeneration
@@ -97,7 +140,7 @@ class AdminPayableViewModel: ObservableObject {
             snapshotAsOf = nil
         }
 
-        guard generation == refreshGeneration else { return }
+        guard current(generation) else { return }
 
         if canViewAging {
             await refreshAging(values: values, generation: generation)
@@ -105,7 +148,7 @@ class AdminPayableViewModel: ObservableObject {
             aging = nil
         }
 
-        guard generation == refreshGeneration else { return }
+        guard current(generation) else { return }
         hasLoaded = true
     }
 
@@ -119,9 +162,11 @@ class AdminPayableViewModel: ObservableObject {
               let cursor = nextCursor?.trimmedOrNil,
               let activeQuery else { return }
 
+        let generation = refreshGeneration
+        guard current(generation) else { return }
         isLoadingMore = true
         errorMessage = nil
-        defer { isLoadingMore = false }
+        defer { if refreshGeneration == generation { isLoadingMore = false } }
 
         do {
             let page = try await repository.listPayables(
@@ -132,17 +177,24 @@ class AdminPayableViewModel: ObservableObject {
                     dueFrom: activeQuery.dueFrom,
                     dueTo: activeQuery.dueTo,
                     currency: activeQuery.currency,
-                    asOf: activeQuery.asOf,
+                    asOf: snapshotAsOf ?? activeQuery.asOf,
                     limit: activeQuery.limit,
                     cursor: cursor
                 )
             )
-            let mapped = await presentations(for: page.payables)
+            guard current(generation), page.asOf == snapshotAsOf else {
+                if refreshGeneration == generation { discard() }
+                return
+            }
+            let mapped = await presentations(for: page.payables, generation: generation)
+            guard current(generation) else { return }
             appendUnique(mapped)
             nextCursor = page.nextCursor
             hasMore = page.hasMore && page.nextCursor?.trimmedOrNil != nil
             snapshotAsOf = page.asOf
         } catch {
+            guard refreshGeneration == generation else { return }
+            checkAccess(error)
             errorMessage = error.userFriendlyMessage
         }
     }
@@ -152,22 +204,28 @@ class AdminPayableViewModel: ObservableObject {
             detailErrorMessage = "Tu usuario no tiene permiso para consultar esta cuenta por pagar."
             return
         }
-        guard !isLoadingDetail else { return }
+        if !contextValid { discard(); return }
+        guard !isLoadingDetail, !isLoading else { return }
+        let generation = refreshGeneration
 
         isLoadingDetail = true
         detailErrorMessage = nil
-        defer { isLoadingDetail = false }
+        defer { if refreshGeneration == generation { isLoadingDetail = false } }
 
         do {
-            let payable = try await repository.getPayable(id: id, asOf: activeQuery?.asOf)
+            let payable = try await repository.getPayable(id: id, asOf: snapshotAsOf ?? activeQuery?.asOf)
+            guard current(generation) else { return }
             guard payable.id == id else {
                 throw AppError.decoding("El backend respondió otra cuenta por pagar.")
             }
-            guard let presentation = await presentations(for: [payable]).first else {
+            guard let presentation = await presentations(for: [payable], generation: generation).first else {
                 throw AppError.decoding("No se pudo presentar la cuenta por pagar recibida.")
             }
+            guard current(generation) else { return }
             upsert(presentation)
         } catch {
+            guard refreshGeneration == generation else { return }
+            checkAccess(error)
             detailErrorMessage = error.userFriendlyMessage
         }
     }
@@ -207,7 +265,10 @@ class AdminPayableViewModel: ObservableObject {
         do {
             let page = try await repository.listPayables(query: query)
             guard generation == refreshGeneration else { return }
-            payables = await presentations(for: page.payables)
+            guard current(generation) else { return }
+            let mapped = await presentations(for: page.payables, generation: generation)
+            guard current(generation) else { return }
+            payables = mapped
             nextCursor = page.nextCursor
             hasMore = page.hasMore && page.nextCursor?.trimmedOrNil != nil
             snapshotAsOf = page.asOf
@@ -219,6 +280,7 @@ class AdminPayableViewModel: ObservableObject {
             hasMore = false
             snapshotAsOf = nil
             activeQuery = nil
+            checkAccess(error)
             errorMessage = error.userFriendlyMessage
         }
     }
@@ -238,26 +300,29 @@ class AdminPayableViewModel: ObservableObject {
                     branchId: values.branchId,
                     supplierId: values.supplierId,
                     currency: values.currency,
-                    asOf: values.asOf
+                    asOf: snapshotAsOf ?? values.asOf
                 )
             )
-            guard generation == refreshGeneration else { return }
+            guard current(generation) else { return }
             aging = response
         } catch {
             guard generation == refreshGeneration else { return }
             aging = nil
+            checkAccess(error)
             agingErrorMessage = error.userFriendlyMessage
         }
     }
 
-    private func presentations(for page: [AdminPayable]) async -> [AdminPayablePresentation] {
+    private func presentations(for page: [AdminPayable], generation: Int) async -> [AdminPayablePresentation] {
         var unavailableReference = false
 
         for payable in page {
+            guard current(generation) else { return [] }
             if supplierNameCache[payable.supplierId] == nil {
-                if PermissionSet(permissions).can(PermissionCatalog.suppliersView) {
+                if AdminSupplierAccess.canView(permissions) {
                     do {
                         let supplier = try await repository.getSupplier(id: payable.supplierId)
+                        guard current(generation) else { return [] }
                         guard supplier.id == payable.supplierId else {
                             unavailableReference = true
                             continue
@@ -271,12 +336,14 @@ class AdminPayableViewModel: ObservableObject {
                 }
             }
 
-            if payable.sourceType.uppercased() == "SUPPLIER_DOCUMENT",
+            if payable.sourceVisible != false, payable.sourceType.uppercased() == "SUPPLIER_DOCUMENT",
                sourceDocumentNumberCache[payable.sourceId] == nil {
-                if PermissionSet(permissions).can(PermissionCatalog.supplierDocumentsView) {
+                if AdminSupplierDocumentAccess.canView(permissions) {
                     do {
                         let document = try await repository.getSupplierDocument(id: payable.sourceId)
-                        if document.id == payable.sourceId, document.supplierId == payable.supplierId {
+                        guard current(generation) else { return [] }
+                        if document.id == payable.sourceId, document.supplierId == payable.supplierId,
+                           document.branchId == payable.branchId, document.currency == payable.currency {
                             sourceDocumentNumberCache[payable.sourceId] = document.documentNumber
                         } else {
                             unavailableReference = true
@@ -290,6 +357,7 @@ class AdminPayableViewModel: ObservableObject {
             }
         }
 
+        guard current(generation) else { return [] }
         if unavailableReference {
             referenceWarning = "Algunos nombres de proveedor o documentos de origen están protegidos o no disponibles. Los importes, estados y saldos del backend siguen visibles."
         }
@@ -298,7 +366,7 @@ class AdminPayableViewModel: ObservableObject {
             AdminPayablePresentation(
                 payable: $0,
                 supplierName: supplierNameCache[$0.supplierId],
-                sourceDocumentNumber: sourceDocumentNumberCache[$0.sourceId]
+                sourceDocumentNumber: $0.sourceVisible == false ? nil : sourceDocumentNumberCache[$0.sourceId]
             )
         }
     }

@@ -51,10 +51,14 @@ extension AdminPayableAgingResponseDTO {
             guard bucket.count >= 0 else {
                 throw AppError.decoding("El conteo del bucket de vencimiento no puede ser negativo.")
             }
+            let amount = try bucket.balance.toPayableDomain(validatingCurrency: normalizedCurrency)
+            guard amount.amount >= 0, (bucket.count == 0) == (amount.amount == 0) else {
+                throw AppError.decoding("Revisa el conteo y el saldo de cada plazo.")
+            }
             return AdminPayableAgingBucket(
                 code: code,
                 count: bucket.count,
-                balance: try bucket.balance.toPayableDomain(validatingCurrency: normalizedCurrency)
+                balance: amount
             )
         }
 
@@ -94,11 +98,25 @@ extension AdminPayableDTO {
         guard original.amount > 0, paid.amount >= 0, outstanding.amount >= 0 else {
             throw AppError.decoding("Los importes de la cuenta por pagar no son válidos.")
         }
-        guard paid.amount + outstanding.amount == original.amount else {
+        var a = paid.amount, b = outstanding.amount, sum = Decimal.zero
+        guard NSDecimalAdd(&sum, &a, &b, .plain) == .noError, sum == original.amount else {
             throw AppError.decoding("La cuenta por pagar no reconcilia importe original, pagado y saldo.")
         }
 
-        return AdminPayable(
+        guard reconciled != false, allocationsVisible != false || allocationIds.isEmpty,
+              allocationIds.allSatisfy({ $0.trimmedOrNil != nil }),
+              (settlementStatus == .open && paid.amount == 0)
+                || (settlementStatus == .partiallyPaid && paid.amount > 0 && outstanding.amount > 0)
+                || (settlementStatus == .paid && outstanding.amount == 0)
+                || settlementStatus == .cancelled else {
+            throw AppError.decoding("No se pudo verificar la liquidación y las aplicaciones.")
+        }
+        guard effectiveStatus.rawValue == settlementStatus.rawValue ||
+                (effectiveStatus == .overdue && [.open,.partiallyPaid].contains(settlementStatus)) else {
+            throw AppError.decoding("El estado efectivo no corresponde a la liquidación.")
+        }
+        if asOf != nil, !validReceipt(asOf: asOf) { throw AppError.decoding("Fecha de corte inesperada.") }
+        var result = AdminPayable(
             id: id,
             branchId: branchId,
             supplierId: supplierId,
@@ -118,6 +136,11 @@ extension AdminPayableDTO {
             updatedBy: updatedBy,
             version: version
         )
+        result.asOf = asOf
+        result.sourceVisible = sourceVisible
+        result.allocationsVisible = allocationsVisible
+        result.reconciled = reconciled
+        return result
     }
 }
 
@@ -154,7 +177,8 @@ private extension AdminProcurementMoneyDTO {
         guard normalizedCurrency == expectedCurrency else {
             throw AppError.decoding("La moneda de un importe de cuenta por pagar no coincide con su contrato.")
         }
-        guard let decimal = Decimal(
+        guard amount.range(of: #"^(0|[1-9][0-9]{0,37})(\.[0-9]{1,6})?\z"#, options: .regularExpression) != nil,
+              amount.filter({ $0.isNumber }).count <= 38, let decimal = Decimal(
             string: amount,
             locale: Locale(identifier: "en_US_POSIX")
         ) else {
