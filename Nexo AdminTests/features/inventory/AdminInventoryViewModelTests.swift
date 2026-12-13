@@ -1698,3 +1698,84 @@ extension AdminInventoryViewModelTests {
         XCTAssertEqual(fixture.requests,2)
     }
 }
+
+extension AdminInventoryViewModelTests {
+    private func countCarton(_ factor: String="1.625",scale: Int=3) -> CountPresentation {
+        CountPresentation(packagingId:"30000000-0000-4000-8000-000000000001",
+            conversionId:"30000000-0000-4000-8000-000000000002",productId:"item_1",code:"CAJA",factor:factor,
+            sourceId:"30000000-0000-4000-8000-000000000003",sourceCode:"BOX",
+            targetId:"30000000-0000-4000-8000-000000000004",targetCode:"KG",unitCode:"kg",
+            version:2,sourceVersion:1,targetVersion:3,unitVersion:1,scale:scale,roundingMode:"UNNECESSARY",
+            validFrom:"2026-11-01T00:00:00.000000Z",validUntil:"2027-02-01T00:00:00.000000Z")
+    }
+
+    func testCountPackageConversionIsExactWithoutFloatingPointOrSilentRounding() throws {
+        let carton=countCarton()
+        XCTAssertEqual(CountMeasurement(packageCount:2,presentation:carton).total,"3.25")
+        XCTAssertEqual(CountMeasurement(packageCount:999999,presentation:countCarton("0.000000000001",scale:12)).total,"0.000000999999")
+        XCTAssertNil(CountMeasurement(packageCount:2,presentation:countCarton("0.125",scale:2)).total)
+        XCTAssertNil(CountMeasurement(packageCount:999999,presentation:countCarton("99999999999999999999999999")).total)
+        for n in [-1,0,1000000] { XCTAssertNil(CountMeasurement(packageCount:n,presentation:carton).total) }
+        let m=CountMeasurement(packageCount:2,presentation:carton)
+        let b=countBalance()
+        let now=try XCTUnwrap(AdminCatalogControlWire.timestamp(countDate))
+        try m.validate(product:"item_1",balance:b,amount:"3.25",at:now,current:true)
+        XCTAssertThrowsError(try m.validate(product:"otro",balance:b,amount:"3.25",at:now,current:true))
+        XCTAssertThrowsError(try m.validate(product:"item_1",balance:b,amount:"3.24",at:now,current:true))
+        let end=try XCTUnwrap(AdminCatalogControlWire.timestamp(carton.validUntil))
+        XCTAssertThrowsError(try m.validate(product:"item_1",balance:b,amount:"3.25",at:end,current:true))
+        try m.validate(product:"item_1",balance:b,amount:"3.25",at:end,current:false)
+    }
+
+    func testCountPackageOptionsBindPendingMeasurementAndNeverResubmitAsLooseUnits() throws {
+        let now=try XCTUnwrap(AdminCatalogControlWire.timestamp(countDate))
+        let choice=countCarton()
+        let measured=CountMeasurement(packageCount:2,presentation:choice)
+        var pending=countPending
+        pending.measurement=measured
+        let b=countBalance(pending)
+        var page=PhysicalCountPage(itemId:"item_1",after:"",expectedVersion:4,approvalPolicy:.defined,
+            approvalVersion:1,balances:[b],next:nil,presentations:[choice])
+        try page.validate(item:countItem(),cursor:"",at:now)
+        page.presentations=[choice,choice]
+        XCTAssertThrowsError(try page.validate(item:countItem(),cursor:"",at:now))
+        page.presentations=[]
+        XCTAssertThrowsError(try page.validate(item:countItem(),cursor:"",at:now))
+        XCTAssertNil(b.input(version:4,action:.approve,document:pending.document,amount:"3.25"))
+        XCTAssertNil(b.input(version:4,action:.approve,document:pending.document,amount:"3.24",measurement:measured))
+        let input=try XCTUnwrap(b.input(version:4,action:.approve,document:pending.document,amount:"3.25",measurement:measured))
+        XCTAssertEqual(input["packageCount"],"2")
+        XCTAssertEqual(input["packagingId"],choice.id)
+        XCTAssertEqual(input["conversionId"],choice.conversionId)
+        XCTAssertEqual(input["counted"],"3.25")
+        let plain=try XCTUnwrap(countBalance().input(version:4,action:.submit,document:pending.document,amount:"3.25"))
+        XCTAssertNil(plain["packageCount"]);XCTAssertNil(plain["packagingId"]);XCTAssertNil(plain["conversionId"])
+    }
+
+    func testCountPackageApprovalRequiresDedicatedSnapshotAndRejectionForbidsIt() throws {
+        let now=try XCTUnwrap(AdminCatalogControlWire.timestamp(countDate))
+        let measured=CountMeasurement(packageCount:2,presentation:countCarton())
+        var pending=countPending;pending.measurement=measured
+        let b=countBalance(pending)
+        let effect=PhysicalCount(itemId:"item_1",document:"DOC-04",original:"10",counted:"3.25",variance:"-6.75",
+            movement:"COUNT_LOSS",operation:.approve,expectedVersion:4,balance:b,approvalPolicy:.defined,approvalVersion:1,measurement:measured)
+        let roundTrip=try JSONDecoder().decode(PhysicalCount.self,from:JSONEncoder().encode(effect))
+        try roundTrip.validate(item:countItem(),at:now)
+        var accepted=PhysicalCount.Outcome(status:"APPLIED",sessionId:pending.sessionId,lineId:UUID().uuidString.lowercased(),
+            requestId:pending.requestId,balanceAfter:"3.25",recordedAt:countDate,
+            decisionId:UUID().uuidString.lowercased(),movementId:UUID().uuidString.lowercased())
+        XCTAssertThrowsError(try effect.validate(outcome:accepted))
+        accepted.conversionSnapshotId=accepted.movementId
+        XCTAssertThrowsError(try effect.validate(outcome:accepted))
+        accepted.conversionSnapshotId=measured.presentation.conversionId
+        XCTAssertThrowsError(try effect.validate(outcome:accepted))
+        accepted.conversionSnapshotId=UUID().uuidString.lowercased()
+        XCTAssertEqual(try effect.validate(outcome:accepted),now)
+        let refusal=PhysicalCount(itemId:"item_1",document:"DOC-04",original:"10",counted:"3.25",variance:"-6.75",
+            movement:"NONE",operation:.reject,expectedVersion:4,balance:b,approvalPolicy:.defined,approvalVersion:1,measurement:measured)
+        let rejected=PhysicalCount.Outcome(status:"REJECTED",sessionId:pending.sessionId,lineId:accepted.lineId,
+            requestId:pending.requestId,balanceAfter:"10",recordedAt:countDate,
+            decisionId:accepted.decisionId,movementId:nil,conversionSnapshotId:accepted.conversionSnapshotId)
+        XCTAssertThrowsError(try refusal.validate(outcome:rejected))
+    }
+}

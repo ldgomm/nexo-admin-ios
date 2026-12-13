@@ -11,6 +11,7 @@ struct InventoryCountView: View {
     @State private var selected: String?
     @State private var document=""
     @State private var quantity=""
+    @State private var packagingId: String?
     @State private var reason=""
     @State private var loading=false
     @State private var problem: String?
@@ -80,7 +81,8 @@ struct InventoryCountView: View {
         .privacySensitive()
         .interactiveDismissDisabled(model.busy)
         .task { await load("") }
-        .onChange(of:selected) { _,_ in document=""; quantity=""; resetReview() }
+        .onChange(of:selected) { _,_ in document=""; quantity=""; packagingId=nil; resetReview() }
+        .onChange(of:packagingId) { _,_ in quantity=""; resetReview() }
         .onChange(of:document) { _,_ in resetReview() }
         .onChange(of:quantity) { _,_ in resetReview() }
         .onChange(of:scene) { _,next in
@@ -127,6 +129,7 @@ struct InventoryCountView: View {
                 LabeledContent("Referencia",value:pending.document)
                 LabeledContent("Cantidad original",value:pending.original)
                 LabeledContent("Conteo físico",value:pending.counted+" "+b.unitCode)
+                if let measurement=pending.measurement { conversion(measurement) }
                 Text(verbatim:pending.reason)
                 LabeledContent("Solicitud en UTC",value:pending.submittedAt)
                 LabeledContent("Vence en UTC",value:pending.expiresAt)
@@ -148,13 +151,7 @@ struct InventoryCountView: View {
                 TextField("Referencia del documento",text:$document).textInputAutocapitalization(.characters).autocorrectionDisabled()
                 Text("Hasta 64 caracteres. Usa mayúsculas y números. Puedes incluir punto, barra, guion o guion bajo.")
                     .font(.footnote).foregroundStyle(.secondary)
-                TextField("Total contado en "+b.unitCode,text:$quantity).keyboardType(.decimalPad)
-                if let amount=CountWire.normalized(quantity,scale:b.scale),b.accepts(amount),CountWire.document(document) {
-                    propose(b,.submit,document,amount)
-                } else {
-                    Text("Indica una referencia y un total distinto del actual, con hasta "+String(b.scale)+" decimales. Debe cubrir lo reservado y lo dañado.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
+                quantityInput(b,choices:(page.presentations ?? []).filter { $0.matches(b) })
             }
         }
         if let review=model.review,review.impact.balance==b {
@@ -173,13 +170,57 @@ struct InventoryCountView: View {
         }
     }
 
-    @ViewBuilder private func propose(_ b: PhysicalCountBalance,_ op: PhysicalCount.Operation,_ ref: String,_ amount: String) -> some View {
-        if let input=b.input(version:target.item.version,action:op,document:ref,amount:amount) {
+    @ViewBuilder private func quantityInput(_ b: PhysicalCountBalance,choices: [CountPresentation]) -> some View {
+        if !choices.isEmpty {
+            Picker("Contar en",selection:$packagingId) {
+                Text("Unidad de stock · "+b.unitCode).tag(String?.none)
+                ForEach(choices) { option in
+                    Text(verbatim:option.code+" · "+option.equation).tag(Optional(option.id))
+                }
+            }
+        }
+        if let id=packagingId, let choice=choices.first(where:{ $0.id==id }) {
+            TextField("Presentaciones completas",text:$quantity).keyboardType(.numberPad)
+            Text(verbatim:choice.equation).font(.footnote)
+            if let count=AdminCatalogQuantityWire.packageCount(quantity),
+               let total=CountMeasurement(packageCount:count,presentation:choice).total {
+                LabeledContent("Total en inventario",value:total+" "+b.unitCode)
+                if b.accepts(total),CountWire.document(document) {
+                    propose(b,.submit,document,total,using:CountMeasurement(packageCount:count,presentation:choice))
+                } else {
+                    Text("Revisa la referencia y la diferencia. El total debe cubrir lo reservado y lo dañado.").font(.footnote)
+                }
+            } else {
+                Text("Indica entre 1 y 999999 presentaciones enteras. Para un conteo en cero, elige la unidad de stock.").font(.footnote)
+            }
+        } else {
+            TextField("Total contado en "+b.unitCode,text:$quantity).keyboardType(.decimalPad)
+            if let amount=CountWire.normalized(quantity,scale:b.scale),b.accepts(amount),CountWire.document(document) {
+                propose(b,.submit,document,amount)
+            } else {
+                Text("Indica una referencia y un total distinto del actual, con hasta "+String(b.scale)+" decimales. Debe cubrir lo reservado y lo dañado.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder private func conversion(_ measurement: CountMeasurement) -> some View {
+        LabeledContent("Presentación",value:measurement.presentation.code)
+        LabeledContent("Cantidad de empaques",value:String(measurement.packageCount))
+        LabeledContent("Equivalencia",value:measurement.presentation.equation)
+        LabeledContent("Vigente hasta en UTC",value:measurement.presentation.validUntil)
+    }
+
+    @ViewBuilder private func propose(_ b: PhysicalCountBalance,_ op: PhysicalCount.Operation,_ ref: String,
+                                      _ amount: String,using selection: CountMeasurement?=nil) -> some View {
+        let measurement=selection ?? b.pending?.measurement
+        if let input=b.input(version:target.item.version,action:op,document:ref,amount:amount,measurement:measurement) {
             Button(op == .submit ? "Revisar solicitud" : "Revisar opción · "+op.action) {
                 resetReview()
                 Task {
                     await model.preview(target,repository:repository,input:input) { x in
-                        guard x.balance==b,x.operation==op,x.approvalPolicy==page?.approvalPolicy,x.approvalVersion==page?.approvalVersion
+                        guard x.balance==b,x.operation==op,x.measurement==measurement,
+                              x.approvalPolicy==page?.approvalPolicy,x.approvalVersion==page?.approvalVersion
                         else { throw AdminCatalogControlError.invalidResponse }
                     }
                 }
@@ -199,6 +240,7 @@ struct InventoryCountView: View {
         LabeledContent("Documento",value:x.document)
         LabeledContent("Bodega",value:x.balance.label)
         LabeledContent("Total contado",value:x.counted+" "+x.balance.unitCode)
+        if let measurement=x.measurement { conversion(measurement) }
         LabeledContent("Diferencia",value:x.variance+" "+x.balance.unitCode)
         Text(verbatim:effectText(x)).font(.callout)
     }
@@ -212,6 +254,10 @@ struct InventoryCountView: View {
         LabeledContent("Saldo tras la operación",value:receipt.result.balanceAfter+" "+x.balance.unitCode)
         LabeledContent("Registro en UTC",value:receipt.result.recordedAt)
         Text(verbatim:receipt.reason)
+        if let measurement=x.measurement { conversion(measurement) }
+        if let snapshot=receipt.result.conversionSnapshotId {
+            LabeledContent("Registro de conversión",value:snapshot).textSelection(.enabled)
+        }
         if let movement=receipt.result.movementId {
             LabeledContent("Movimiento",value:movement).textSelection(.enabled)
         }
@@ -224,7 +270,7 @@ struct InventoryCountView: View {
     }
     private func clear() {
         attempt=UUID(); page=nil; previous=[]; selected=nil; reason=""; command=nil
-        document=""; quantity=""; loading=false; problem=nil; model.clear()
+        document=""; quantity=""; packagingId=nil; loading=false; problem=nil; model.clear()
     }
     private func load(_ after: String) async {
         guard !loading,!model.busy,model.uncertain==nil else { return }

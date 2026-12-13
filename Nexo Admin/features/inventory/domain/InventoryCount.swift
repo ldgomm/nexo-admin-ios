@@ -41,6 +41,7 @@ enum CountWire {
 struct PendingPhysicalCount: Codable, Equatable, Sendable {
     let sessionId, requestId, document, original, counted, reason, submittedAt, expiresAt: String
     let isRequester, canDecide, sourceCurrent: Bool
+    var measurement: CountMeasurement?=nil
 
     func validate(at: Date) throws {
         guard AdminCatalogQuantityWire.uuid(sessionId),AdminCatalogQuantityWire.uuid(requestId),sessionId != requestId,
@@ -96,19 +97,24 @@ struct PhysicalCountBalance: Codable, Equatable, Identifiable, Sendable {
         }
     }
 
-    func input(version: Int, action: PhysicalCount.Operation,document: String,amount: String) -> [String:String]? {
-        guard CountWire.document(document), version>0 else { return nil }
+    func input(version: Int, action: PhysicalCount.Operation,document: String,amount: String,
+               measurement: CountMeasurement?=nil) -> [String:String]? {
+        guard CountWire.document(document), version>0,
+              measurement==nil || measurement?.total==amount,
+              action == .submit || measurement==pending?.measurement else { return nil }
         switch action {
         case .submit:
-            guard !occupied, pending==nil, accepts(amount) else { return nil }
+            guard !occupied, pending==nil, accepts(amount), measurement?.presentation.matches(self) ?? true else { return nil }
         case .approve,.reject,.withdraw:
             guard let pending, pending.document==document,pending.counted==amount,
                   action == .withdraw ? pending.isRequester : pending.canDecide,
                   action != .approve || (pending.sourceCurrent && accepts(amount)) else { return nil }
         }
-        return ["expectedVersion":String(version),"balanceId":balanceId,"balanceVersion":String(balanceVersion),
+        var fields=["expectedVersion":String(version),"balanceId":balanceId,"balanceVersion":String(balanceVersion),
                 "branchId":branchId,"warehouseId":warehouseId,"document":document,"counted":amount,
                 "operation":action.rawValue,"requestId":pending?.requestId ?? ""]
+        if let measurement { fields.merge(measurement.input,uniquingKeysWith:{ a,_ in a }) }
+        return fields
     }
 }
 
@@ -119,16 +125,27 @@ struct PhysicalCountPage: Codable, Sendable {
     let approvalVersion: Int?
     let balances: [PhysicalCountBalance]
     let next: String?
+    var presentations: [CountPresentation]?=nil
 
     func validate(item: AdminCatalogControlItem, cursor: String, at: Date) throws {
         guard itemId==item.id,expectedVersion==item.version,cursor==after,after.isEmpty || AdminCatalogQuantityWire.uuid(after),
               balances.count<=20, next==nil || (balances.count==20 && next==balances.last?.id),
               CountWire.policy(approvalPolicy,version:approvalVersion)
         else { throw AdminCatalogControlError.invalidResponse }
+        let choices=presentations ?? []
+        guard Set(choices.map(\.id)).count==choices.count,Set(choices.map(\.sourceCode)).count==choices.count,
+              Set(choices.map(\.code)).count==choices.count,Set(choices.map(\.conversionId)).count==choices.count,
+              choices.isEmpty || choices.allSatisfy({ $0.unitCode==item.unitCode })
+        else { throw AdminCatalogControlError.invalidResponse }
+        for choice in choices { try choice.validate(product:itemId,at:at,current:true) }
         var lower=cursor
         for balance in balances {
             guard balance.id>lower else { throw AdminCatalogControlError.invalidResponse }
             try balance.validate(branch:item.branchId,at:at,policy:approvalPolicy)
+            if let p=balance.pending,let m=p.measurement {
+                try m.validate(product:itemId,balance:balance,amount:p.counted,at:at,current:p.sourceCurrent)
+                if p.sourceCurrent && !choices.contains(m.presentation) { throw AdminCatalogControlError.invalidResponse }
+            }
             lower=balance.id
         }
     }
@@ -168,6 +185,7 @@ struct PhysicalCount: CatalogPolicyImpact {
     struct Outcome: Codable, Equatable, Sendable {
         let status,sessionId,lineId,requestId,balanceAfter,recordedAt: String
         let decisionId,movementId: String?
+        var conversionSnapshotId: String?=nil
     }
     let itemId,document,original,counted,variance,movement: String
     let operation: Operation
@@ -175,13 +193,20 @@ struct PhysicalCount: CatalogPolicyImpact {
     let balance: PhysicalCountBalance
     let approvalPolicy: CatalogQuantityDependencies.Approval
     let approvalVersion: Int?
+    var measurement: CountMeasurement?=nil
     var input: [String:String] {
-        balance.input(version:expectedVersion,action:operation,document:document,amount:counted) ?? [:]
+        balance.input(version:expectedVersion,action:operation,document:document,amount:counted,measurement:measurement) ?? [:]
     }
     var allowed: Bool { !input.isEmpty && (operation == .withdraw || approvalPolicy == .defined) }
 
     func validate(item: AdminCatalogControlItem?,at: Date) throws {
         try balance.validate(branch:item?.branchId,at:at,policy:approvalPolicy)
+        if let measurement {
+            let current=operation == .submit || operation == .approve
+            try measurement.validate(product:itemId,balance:balance,amount:counted,at:at,current:current)
+            guard !current || item==nil || measurement.presentation.unitCode==item?.unitCode
+            else { throw AdminCatalogControlError.invalidResponse }
+        }
         guard AdminCatalogControlWire.id(itemId),allowed, CountWire.policy(approvalPolicy,version:approvalVersion),
               item==nil || (item?.id==itemId && item?.version==expectedVersion),
               original==(balance.pending?.original ?? balance.onHand),
@@ -191,10 +216,12 @@ struct PhysicalCount: CatalogPolicyImpact {
     }
 
     func validate(outcome v: Outcome) throws -> Date {
-        let ids=[v.sessionId,v.lineId,v.requestId]+[v.decisionId,v.movementId].compactMap { $0 }
+        let ids=[v.sessionId,v.lineId,v.requestId]+[v.decisionId,v.movementId,v.conversionSnapshotId].compactMap { $0 }
         guard ids.allSatisfy(AdminCatalogQuantityWire.uuid), Set(ids).count==ids.count,
               v.status==operation.status, let when=AdminCatalogControlWire.timestamp(v.recordedAt),
               (v.movementId != nil)==(operation == .approve),
+              (v.conversionSnapshotId != nil)==(measurement != nil && operation == .approve),
+              v.conversionSnapshotId==nil || v.conversionSnapshotId != measurement?.presentation.conversionId,
               (v.decisionId != nil)==(operation == .approve || operation == .reject),
               v.balanceAfter==(operation == .approve ? counted : balance.onHand),
               balance.pending.map({ $0.sessionId==v.sessionId && $0.requestId==v.requestId }) ?? (operation == .submit)
