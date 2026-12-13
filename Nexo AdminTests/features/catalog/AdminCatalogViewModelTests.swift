@@ -3966,3 +3966,167 @@ extension AdminCatalogQuantityTests {
         XCTAssertEqual(calls,3)
     }
 }
+
+@MainActor private final class PackagingDirectoryStub: AdminCatalogQuantityRepository {
+    var session="scope"
+    var responses=[Data]()
+    var cursors=[String?]()
+    func context(organizationId:String) throws -> String { session }
+    func read(organizationId:String,mode:AdminCatalogQuantityMode,query:String,after:String?) async throws -> AdminCatalogQuantityPage {
+        cursors.append(after)
+        guard !responses.isEmpty else { throw AdminCatalogControlError.invalidResponse }
+        return try JSONDecoder().decode(AdminCatalogQuantityPage.self,from:responses.removeFirst())
+    }
+}
+
+extension AdminCatalogQuantityTests {
+    private func packagingReview(_ session: String="scope",changes: [String:Any]=[:],top: [String:Any]=[:]) throws ->
+        (CatalogPolicyTarget,CatalogPolicyReview<CatalogPackaging>) {
+        var object=try XCTUnwrap(JSONSerialization.jsonObject(with:catalogSample()) as? [String:Any])
+        var rows=try XCTUnwrap(object["items"] as? [[String:Any]])
+        rows[0]["unitCode"]="each"; rows[0]["id"]="product"; object["items"]=rows
+        let item=try JSONDecoder().decode(AdminCatalogControlPage.self,from:JSONSerialization.data(withJSONObject:object)).items[0]
+        let target=CatalogPolicyTarget(organization:"org",membership:"member",session:session,item:item)
+        var x:[String:Any]=["itemId":item.id,"itemType":item.type,"expectedVersion":1,"activityId":item.activityId,
+            "previousVersion":0,"packageVersion":1,"code":"BOX_12","containedQuantity":"12","barcode":"12345678",
+            "validFrom":CatalogFuturePriceInput.stamp(Date().addingTimeInterval(3600)),
+            "validUntil":CatalogFuturePriceInput.stamp(Date().addingTimeInterval(7200)),
+            "catalogUnit":["id":"unit-each","code":"each","version":1,"decimalScale":12,"type":"COUNT","allowsDecimal":true],
+            "packagingUnit":["id":quantityID(100),"code":"BOX","version":1,"decimalScale":0,"category":"PACKAGING"],
+            "containedUnit":["id":quantityID(1),"code":"EACH","version":2,"decimalScale":0,"category":"COUNT"],
+            "stockReferences":2,"saleReferences":0,"purchaseReferences":0,"otherDocuments":0,"conversionReferences":0,
+            "historicalAmounts":"UNCHANGED","stockChanges":false,"automaticConversion":false,"blockers":[String]()]
+        for (k,v) in changes { x[k]=v }
+        var page:[String:Any]=["schemaVersion":1,"organizationId":"org","actorMembershipId":"member","itemId":item.id,
+            "policy":"operational-packaging","asOf":priceTestTime(-10),"readOnly":true,"canConfirm":true,"impact":x,
+            "impactHash":String(repeating:"e",count:64),"reviewToken":String(repeating:"f",count:64)]
+        for (k,v) in top { page[k]=v }
+        return (target,try JSONDecoder().decode(CatalogPolicyReview<CatalogPackaging>.self,from:JSONSerialization.data(withJSONObject:page)))
+    }
+    private func packagingReceipt(_ cmd: CatalogPolicyCommand<CatalogPackaging>,version: Int=1,duplicate: Bool=false)
+        -> CatalogPolicyReceipt<CatalogPackaging> {
+        let x=cmd.review
+        return .init(schemaVersion:1,organizationId:"org",actorMembershipId:"member",itemId:x.itemId,policy:.packaging,
+            auditId:priceTestKey,requestKey:cmd.id,impact:x.impact,impactHash:x.impactHash,reason:cmd.reason,
+            result:.init(appliedAt:priceTestTime(-5),productVersion:1,code:x.impact.code,packageVersion:version,
+                configurationApplied:true,historicalAmounts:"UNCHANGED",revisionId:quantityID(40),packagingId:quantityID(41),
+                conversionId:quantityID(duplicate ? 41 : 42),snapshotId:quantityID(43),commandId:quantityID(44),
+                definitionAuditId:quantityID(45),definitionHash:String(repeating:"b",count:64)))
+    }
+
+    func testOperationalPackagingDraftPreservesAllDigitsAndRestrictsDatesAndBarcode() throws {
+        let (target,_)=try packagingReview()
+        let unit=AdminCatalogQuantityUnit(id:quantityID(100),code:"BOX",category:"PACKAGING",symbol:"cj",decimalScale:0,
+            roundingMode:"UNNECESSARY",status:"ACTIVE",version:1,validFrom:priceTestTime(-90),validUntil:nil,effectiveNow:true)
+        var draft=CatalogPackagingDraft(code:"BOX_12",barcode:"01234567",quantity:"123456789012345678,012345678912",selection:unit.id)
+        let input=try draft.input(target.item,unit:unit)
+        XCTAssertEqual(input["containedQuantity"],"123456789012345678.012345678912")
+        XCTAssertEqual(input["barcode"],"01234567"); XCTAssertEqual(input.count,7)
+        for amount in ["0","0.0","-2","02","3,1.0","1e5","2.0000000000001","1234567890123456789"] {
+            draft.quantity=amount; XCTAssertThrowsError(try draft.input(target.item,unit:unit))
+        }
+        draft.quantity="3"; draft.barcode="123"
+        XCTAssertThrowsError(try draft.input(target.item,unit:unit))
+        draft.barcode=""; draft.end=draft.start
+        XCTAssertThrowsError(try draft.input(target.item,unit:unit))
+        draft.start=Date().addingTimeInterval(-1)
+        XCTAssertThrowsError(try draft.input(target.item,unit:unit))
+    }
+
+    func testOperationalPackagingReviewRequiresExactUnitAndEffectBeforeConfirmation() throws {
+        let (target,review)=try packagingReview()
+        try review.validate(target,input:review.impact.input)
+        for change: [String:Any] in [["branchId":"other"],["expectedVersion":2],["stockChanges":true],["automaticConversion":true],
+                ["previousVersion":1],["containedQuantity":"12.1"],["historicalAmounts":"RECALCULATED"],["conversionReferences":-1],
+                ["validUntil":review.impact.validFrom],["containedUnit":NSNull()],["catalogUnit":NSNull()],
+                ["containedUnit":["id":quantityID(1),"code":"EACH","version":2,"decimalScale":0,"category":"MASS"]],
+                ["containedUnit":["id":quantityID(1),"code":"OTHER","version":2,"decimalScale":0,"category":"COUNT"]]] {
+            let (_,wrong)=try packagingReview(changes:change)
+            XCTAssertThrowsError(try wrong.validate(target,input:wrong.impact.input))
+        }
+        var changed=review.impact.input; changed["containedQuantity"]="24"
+        XCTAssertThrowsError(try review.validate(target,input:changed))
+    }
+
+    func testOperationalPackagingBlockedReviewKeepsReasonsAndNeverBuildsACommand() throws {
+        let (target,review)=try packagingReview(changes:["blockers":["OVERLAP","RULE_VERSION"],"conversionReferences":1],
+            top:["canConfirm":false,"reviewToken":NSNull()])
+        try review.validate(target,input:review.impact.input)
+        XCTAssertEqual(review.impact.blockers,[.overlap,.rule])
+        XCTAssertThrowsError(try CatalogPolicyCommand(target,review:review,input:review.impact.input,reason:"Nuevas fechas"))
+    }
+
+    func testOperationalPackagingReceiptBindsDefinitionAndCommercialVersion() throws {
+        let (target,review)=try packagingReview()
+        XCTAssertThrowsError(try CatalogPolicyCommand(target,review:review,input:review.impact.input,reason:"corto"))
+        let cmd=try CatalogPolicyCommand(target,review:review,input:review.impact.input,reason:"Nueva presentación")
+        XCTAssertEqual(cmd.body.count,12); XCTAssertEqual(cmd.body["confirmation"],"DEFINE_PACKAGING")
+        XCTAssertNil(cmd.body["productId"]); XCTAssertNil(cmd.body["containedUnitId"])
+        try cmd.check(packagingReceipt(cmd),for:target)
+        XCTAssertThrowsError(try cmd.check(packagingReceipt(cmd,version:2),for:target))
+        XCTAssertThrowsError(try cmd.check(packagingReceipt(cmd,duplicate:true),for:target))
+    }
+
+    func testOperationalPackagingDirectoryRequiresSameMemberAndReadsEveryPage() async throws {
+        let (target,_)=try packagingReview()
+        let repo=PackagingDirectoryStub()
+        var unit=quantityUnit(100); unit["category"]="PACKAGING"
+        var last=try XCTUnwrap(JSONSerialization.jsonObject(with:quantitySample()) as? [String:Any]); last["units"]=[unit]
+        var page=try XCTUnwrap(JSONSerialization.jsonObject(with:packagingSample()) as? [String:Any])
+        var product=try XCTUnwrap(page["product"] as? [String:Any])
+        product["catalogUnit"]=["id":"unit-each","code":"each","name":"Unidad","status":"ACTIVE","version":1] as [String:Any]
+        page["product"]=product
+        repo.responses=[quantitySample(count:25,more:true),try JSONSerialization.data(withJSONObject:last),try JSONSerialization.data(withJSONObject:page)]
+        let directory=try await CatalogPackagingDirectory.load(target,from:repo)
+        XCTAssertEqual(repo.cursors,[nil,quantityID(25),nil])
+        XCTAssertEqual(directory.units.map(\.id),[quantityID(100)])
+        XCTAssertEqual(directory.latest["CAJA_6"]?.quantityTitle,"6")
+        last["actorMembershipId"]="other"; repo.responses=[try JSONSerialization.data(withJSONObject:last)]
+        do { _=try await CatalogPackagingDirectory.load(target,from:repo); XCTFail() } catch {}
+        repo.session="other"; repo.responses=[quantitySample()]
+        do { _=try await CatalogPackagingDirectory.load(target,from:repo); XCTFail() } catch {}
+        XCTAssertEqual(repo.responses.count,1)
+    }
+
+    func testOperationalPackagingRecoversReceiptDuringHistoryReloadWithoutReposting() async throws {
+        let (target,review)=try packagingReview()
+        let repo=CatalogPolicyStub()
+        let model=CatalogPolicyModel<CatalogPackaging>()
+        repo.output[.review]=try JSONEncoder().encode(review)
+        await model.preview(target,repository:repo,input:review.impact.input) { _ in }
+        let cmd=try CatalogPolicyCommand(target,review:XCTUnwrap(model.review),input:review.impact.input,reason:"Nueva presentación")
+        repo.failure = .unavailable
+        await model.confirm(target,repository:repo,command:cmd)
+        XCTAssertEqual(model.uncertain?.id,cmd.id)
+        repo.failure=nil
+        let receipt=packagingReceipt(cmd)
+        let page=CatalogPolicyHistory(schemaVersion:1,organizationId:"org",actorMembershipId:"member",
+            itemId:target.id,policy:.packaging,readOnly:true,asOf:priceTestTime(-1),hasMore:false,events:[receipt])
+        repo.output[.history]=try JSONEncoder().encode(page)
+        await model.load(target,repository:repo)
+        XCTAssertNil(model.uncertain); XCTAssertEqual(model.receipt,receipt); XCTAssertEqual(repo.keys,[cmd.id])
+    }
+
+    func testOperationalPackagingTransportOmitsScopeOverridesAndUsesKeyOnlyForConfirm() async throws {
+        let client=RemoteAdminCatalogControlRepository(baseURL:URL(string:"https://nexo.example.invalid")!,
+            tokenStore:InMemoryAuthTokenStore(tokens:tokens()),organizationStore:InMemoryOrganizationSelectionStore(selectedOrganizationId:"org"),
+            protocolClasses:[PriceTestURLProtocol.self])
+        let (target,review)=try packagingReview(client.context(organizationId:"org"))
+        let cmd=try CatalogPolicyCommand(target,review:review,input:review.impact.input,reason:"Registro revisado")
+        let data=try JSONEncoder().encode(review); let receipt=try JSONEncoder().encode(packagingReceipt(cmd))
+        var calls=0
+        defer { PriceTestURLProtocol.handler=nil }
+        PriceTestURLProtocol.handler={ request in
+            calls+=1
+            let read=calls==1
+            XCTAssertEqual(request.url?.path,"/api/v1/admin/catalog/control/items/product/operational-packaging-"+(read ? "previews":"confirmations"))
+            XCTAssertEqual(request.value(forHTTPHeaderField:"Idempotency-Key"),read ? nil : cmd.id)
+            XCTAssertEqual(request.value(forHTTPHeaderField:"X-Organization-Id"),"org")
+            XCTAssertNil(request.value(forHTTPHeaderField:"X-Branch-Id")); XCTAssertNil(request.url?.query)
+            return (200,read ? data:receipt,["Content-Type":"application/json","Cache-Control":"no-store"])
+        }
+        _=try await client.catalogPolicy(target,path:.packaging,operation:.review,body:review.impact.input,key:nil)
+        _=try await client.catalogPolicy(target,path:.packaging,operation:.confirm,body:cmd.body,key:cmd.id)
+        XCTAssertEqual(calls,2)
+    }
+}

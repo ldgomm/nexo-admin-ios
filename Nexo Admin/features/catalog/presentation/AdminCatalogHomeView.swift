@@ -277,6 +277,7 @@ struct AdminCatalogControlView: View {
     @State private var priceItem: AdminCatalogControlItem?
     @State private var futureTarget: CatalogFuturePriceTarget?
     @State private var unitTarget: CatalogPolicyTarget?
+    @State private var packagingTarget: CatalogPolicyTarget?
     @StateObject private var model: AdminCatalogControlViewModel
     @State private var query=""
     @Environment(\.scenePhase) private var scenePhase
@@ -339,6 +340,14 @@ struct AdminCatalogControlView: View {
                             }
                         }
                         if let quantityRepository {
+                            if let policies=repository as? any CatalogPolicyRepository, let member=model.page?.actorMembershipId,
+                               ["PRODUCT","PART","KIT"].contains(item.type) {
+                                Button("Configurar presentaciones") {
+                                    guard let session=try? policies.context(organizationId:organizationId),
+                                          session == (try? quantityRepository.context(organizationId:organizationId)) else { reload(); return }
+                                    packagingTarget=CatalogPolicyTarget(organization:organizationId,membership:member,session:session,item:item)
+                                }
+                            }
                             NavigationLink("Presentaciones y unidades") { AdminCatalogQuantityView(repository:quantityRepository,organizationId:organizationId,mode:.packaging(item.id)) }
                         }
                         if canChangePrices,priceRepository != nil,item.effectiveNow,
@@ -434,6 +443,11 @@ struct AdminCatalogControlView: View {
         .sheet(item:$publicationItem,onDismiss: { reload() }) { item in
             if let repository=publicationRepository {
                 AdminCatalogPublicationView(repository:repository,organizationId:organizationId,item:item)
+            }
+        }
+        .sheet(item:$packagingTarget,onDismiss: { reload() }) { target in
+            if let policies=repository as? any CatalogPolicyRepository, let quantityRepository {
+                CatalogPackagingView(target:target,repository:policies,quantities:quantityRepository)
             }
         }
         .sheet(item:$unitTarget,onDismiss: { reload() }) { target in

@@ -9,6 +9,7 @@ struct CatalogPolicyTarget: Identifiable {
 }
 enum CatalogPolicyPath: String, Codable, Sendable {
     case unit = "unit-assignment"
+    case packaging = "operational-packaging"
 }
 enum CatalogPolicyOperation: String, Sendable {
     case review = "previews", confirm = "confirmations", history
@@ -22,11 +23,16 @@ protocol CatalogPolicyImpact: Codable, Equatable, Sendable {
     associatedtype Outcome: Codable, Equatable, Sendable
     static var path: CatalogPolicyPath { get }
     static var confirmation: String { get }
+    static var minimumReason: Int { get }
     var itemId: String { get }
     var allowed: Bool { get }
     var input: [String:String] { get }
     func validate(item: AdminCatalogControlItem?, at: Date) throws
     func validate(outcome: Outcome) throws -> Date
+}
+
+extension CatalogPolicyImpact {
+    static var minimumReason: Int { 3 }
 }
 
 struct CatalogPolicyReview<Effect: CatalogPolicyImpact>: Codable, Sendable {
@@ -70,7 +76,7 @@ struct CatalogPolicyReceipt<Effect: CatalogPolicyImpact>: Codable, Sendable, Ide
     var id: String { auditId }
 
     static func validReason(_ value: String) -> Bool {
-        value.unicodeScalars.count<=500 && CatalogPricePlan.validReason(value)
+        (Effect.minimumReason...500).contains(value.unicodeScalars.count) && CatalogPricePlan.validReason(value)
     }
 
     @discardableResult func validate(_ target: CatalogPolicyTarget) throws -> Date {
