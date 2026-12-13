@@ -1294,14 +1294,15 @@ extension EnvironmentValues {
             }
         } catch { block(error) }
     }
-    func prepare(organization:String,item:AdminCatalogControlItem,category:AdminCatalogCategory,reason:String) async {
+    func prepare(organization:String,item:AdminCatalogControlItem,category:AdminCatalogCategory,reason:String,preservingSource:Bool=false) async {
         guard phase == .editing else { return }
         restore(organization:organization,item:item);guard phase == .editing else { return }
         generation+=1;let request=generation;phase = .preparing;message=nil
         do {
             guard AdminCatalogClassificationWire.canReview(item) else { throw AdminCatalogClassificationError.invalidProposal }
             try category.validate();guard category.activePath else { throw AdminCatalogClassificationError.invalidProposal }
-            let proposal=AdminCatalogClassificationProposal(expectedVersion:item.version,categoryId:category.id,categoryVersion:category.version,reason:reason.trimmingCharacters(in:.whitespacesAndNewlines))
+            var proposal=AdminCatalogClassificationProposal(expectedVersion:item.version,categoryId:category.id,categoryVersion:category.version,reason:reason.trimmingCharacters(in:.whitespacesAndNewlines))
+            if preservingSource { proposal.preserveSource=item.sourceType }
             try proposal.validate();let context=try repository.context(organizationId:organization)
             let value=try await repository.preview(organizationId:organization,item:item,proposal:proposal)
             guard request==generation else { return }
@@ -1374,7 +1375,7 @@ struct AdminCatalogClassificationView:View {
             Form {
                 Section(item.name) {
                     LabeledContent("Precio",value:item.priceText)
-                    Text("Cambiar la categoría conserva el precio, la unidad y las operaciones anteriores. Los productos con variantes o atributos necesitan una revisión adicional.").font(.footnote).foregroundStyle(.secondary)
+                    Text("Se conservan el origen, el precio, la unidad y los atributos. La categoría debe admitir todos los valores actuales. Los productos con variantes o familias requieren otra revisión.").font(.footnote).foregroundStyle(.secondary)
                 }
                 if model.phase == .editing || model.phase == .preparing {
                     Section("Elegir categoría") {
@@ -1400,7 +1401,7 @@ struct AdminCatalogClassificationView:View {
                         TextField("Motivo del cambio",text:$reason,axis:.vertical).lineLimit(2...5)
                         Button("Preparar vista previa") {
                             guard let selected else { return }
-                            Task { await model.prepare(organization:organizationId,item:item,category:selected,reason:reason) }
+                            Task { await model.prepare(organization:organizationId,item:item,category:selected,reason:reason,preservingSource:true) }
                         }.disabled(selected==nil || categories.isLoading || !categories.verified)
                     }.disabled(model.busy)
                 }
@@ -1408,6 +1409,12 @@ struct AdminCatalogClassificationView:View {
                     Section("Revisar cambio") {
                         LabeledContent("Categoría actual",value:preview.candidate.previousCategory?.name ?? "Sin categoría")
                         LabeledContent("Nueva categoría",value:preview.candidate.category.name)
+                        if let detail=preview.candidate.preservation {
+                            LabeledContent("Origen",value:item.sourceTitle)
+                            LabeledContent("Atributos que se conservan",value:String(detail.attributeCount))
+                            LabeledContent("Obligatorios en destino",value:String(detail.requiredCount))
+                            if let version=detail.templateVersion { LabeledContent("Versión de plantilla",value:version) }
+                        }
                         Text(preview.candidate.categoryPath.reversed().map(\.name).joined(separator:" / ")).font(.footnote)
                         LabeledContent("Precio conservado",value:preview.candidate.currency+" "+preview.candidate.amount)
                         LabeledContent("Sucursal",value:preview.candidate.branchName ?? "Compartido en la actividad")
@@ -1423,6 +1430,12 @@ struct AdminCatalogClassificationView:View {
                 if let receipt=model.receipt {
                     Section("Categoría actualizada") {
                         LabeledContent("Categoría",value:receipt.candidate.category.name)
+                        if let detail=receipt.candidate.preservation {
+                            LabeledContent("Origen",value:item.sourceTitle)
+                            LabeledContent("Atributos conservados",value:String(detail.attributeCount))
+                            LabeledContent("Obligatorios en destino",value:String(detail.requiredCount))
+                            if let version=detail.templateVersion { LabeledContent("Versión de plantilla",value:version) }
+                        }
                         Text("El cambio quedó registrado.")
                         LabeledContent("Versión",value:String(receipt.version))
                         Button("Volver al producto") { dismiss() }

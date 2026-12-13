@@ -2640,3 +2640,107 @@ final class AdminCatalogDiscoveryHistoryTests: XCTestCase {
         XCTAssertEqual(paths, [route, route + "/" + cursor])
     }
 }
+
+@MainActor final class AdminCatalogCategoryPreservationTests:XCTestCase {
+    private func proposal(_ source:String="MANUAL") -> AdminCatalogClassificationProposal {
+        var p=classificationTestProposal()
+        p.preserveSource=source
+        return p
+    }
+    private func preview(_ source:String="MANUAL", count:Int=2, required:Int=1, hash:String=String(repeating:"e",count:64)) throws -> AdminCatalogClassificationPreview {
+        let adopted=source=="ADOPTED"
+        let p=classificationTestPreview()
+        var c=p.candidate
+        c.preservation = .init(sourceType:source,templateReference:adopted ? classificationTestKey : nil,
+            globalCatalogId:adopted ? "catalog_global" : nil,templateVersion:adopted ? "4" : nil,
+            attributeCount:count,requiredCount:required,policyHash:hash)
+        let value=AdminCatalogClassificationPreview(schemaVersion:p.schemaVersion,organizationId:p.organizationId,
+            previewId:p.previewId,previewHash:p.previewHash,expiresAt:p.expiresAt,candidate:c,assigned:false)
+        return try JSONDecoder().decode(AdminCatalogClassificationPreview.self,from:JSONEncoder().encode(value))
+    }
+    private func adoptedItem(_ status:String) throws -> AdminCatalogControlItem {
+        var object=try XCTUnwrap(JSONSerialization.jsonObject(with:catalogSample()) as? [String:Any])
+        var rows=try XCTUnwrap(object["items"] as? [[String:Any]])
+        rows[0]["status"]=status
+        rows[0]["type"]="SERVICE"
+        rows[0]["sourceType"]="ADOPTED"
+        rows[0]["templateReference"]=classificationTestKey
+        rows[0]["globalCatalogId"]="catalog_global"
+        rows[0]["visibility"]="PRIVATE"
+        rows[0]["priceAmount"]="7.250000"
+        rows[0]["branchId"]="branch"
+        rows[0]["branchName"]="Sucursal"
+        rows[0]["activityId"]="activity"
+        rows[0]["localName"]="Producto 1"
+        object["items"]=rows
+        return try JSONDecoder().decode(AdminCatalogControlPage.self,from:JSONSerialization.data(withJSONObject:object)).items[0]
+    }
+    func testPreservationBindsManualAndImportedSource() throws {
+        for source in ["MANUAL","IMPORTED"] {
+            let item=try classificationTestItem(source:source)
+            let p=try preview(source)
+            try p.validate(organization:"org",item:item,proposal:proposal(source))
+            let body=try XCTUnwrap(JSONSerialization.jsonObject(with:JSONEncoder().encode(proposal(source))) as? [String:Any])
+            XCTAssertEqual(body["preserveSource"] as? String,source)
+            XCTAssertNil(body["attributes"])
+        }
+    }
+    func testPreservationRejectsLegacyDowngradeOrUnexpectedSource() throws {
+        let item=try classificationTestItem()
+        XCTAssertThrowsError(try classificationTestPreview().validate(organization:"org",item:item,proposal:proposal()))
+        XCTAssertThrowsError(try preview("IMPORTED").validate(organization:"org",item:item,proposal:proposal()))
+        XCTAssertThrowsError(try preview().validate(organization:"org",item:item,proposal:classificationTestProposal()))
+        XCTAssertThrowsError(try proposal("SEED").validate())
+    }
+    func testPreservationKeepsAdoptionBoundToActivatedTemplate() throws {
+        XCTAssertFalse(AdminCatalogClassificationWire.canReview(try adoptedItem("DRAFT")))
+        XCTAssertFalse(AdminCatalogClassificationWire.canReview(try classificationTestItem(source:"ADOPTED")))
+        try preview("ADOPTED").validate(organization:"org",item:adoptedItem("ACTIVE"),proposal:proposal("ADOPTED"))
+        XCTAssertThrowsError(try preview("ADOPTED").candidate.preservation?.validate(status:"DRAFT"))
+    }
+    func testPreservationRejectsImpossibleCoverageAndMalformedDigest() throws {
+        for p in [try preview(count:0),try preview(required:-1),try preview(hash:"bad"),try preview("SEED")] {
+            XCTAssertThrowsError(try p.candidate.validate())
+        }
+        try preview(count:0,required:0).candidate.validate()
+    }
+    func testPreservationReceiptCannotSubstitutePolicyAfterReview() throws {
+        let p=try preview()
+        let receipt=classificationTestReceipt(p,key:classificationTestKey)
+        try receipt.validate(organization:"org",preview:p,key:classificationTestKey)
+        var different=p.candidate
+        different.preservation=try preview(hash:String(repeating:"f",count:64)).candidate.preservation
+        let changed=AdminCatalogClassificationPreview(schemaVersion:1,organizationId:p.organizationId,
+            previewId:p.previewId,previewHash:p.previewHash,expiresAt:p.expiresAt,candidate:different,assigned:false)
+        XCTAssertThrowsError(try receipt.validate(organization:"org",preview:changed,key:classificationTestKey))
+    }
+    func testPreservationRetainsOneKeyWhenConfirmationIsUncertain() async throws {
+        let r=ClassificationTestRepository()
+        r.value=try preview("IMPORTED")
+        let item=try classificationTestItem(source:"IMPORTED")
+        let model=AdminCatalogClassificationViewModel(repository:r,attempts:AdminCatalogClassificationAttempts())
+        await model.prepare(organization:"org",item:item,category:classificationTestCategory(),reason:"Reviewed classification",preservingSource:true)
+        XCTAssertEqual(model.phase,.review)
+        r.failure = .unavailable
+        await model.confirm(organization:"org",item:item)
+        XCTAssertEqual(model.phase,.uncertain)
+        r.failure=nil
+        await model.confirm(organization:"org",item:item)
+        XCTAssertEqual(model.phase,.receipt)
+        XCTAssertEqual(model.receipt?.candidate.preservation?.attributeCount,2)
+        XCTAssertEqual(r.keys.count,2)
+        XCTAssertEqual(r.keys.first,r.keys.last)
+    }
+    func testPreservationLosesAuthorityWhenSessionChanges() async throws {
+        let r=ClassificationTestRepository()
+        r.value=try preview()
+        let item=try classificationTestItem()
+        let model=AdminCatalogClassificationViewModel(repository:r,attempts:AdminCatalogClassificationAttempts())
+        await model.prepare(organization:"org",item:item,category:classificationTestCategory(),reason:"Reviewed classification",preservingSource:true)
+        XCTAssertEqual(model.phase,.review)
+        r.current="another"
+        await model.confirm(organization:"org",item:item)
+        XCTAssertEqual(model.phase,.blocked)
+        XCTAssertTrue(r.keys.isEmpty)
+    }
+}

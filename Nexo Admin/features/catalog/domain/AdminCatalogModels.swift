@@ -1189,7 +1189,7 @@ enum AdminCatalogClassificationError:Error,LocalizedError {
     case invalidProposal,invalidResponse,contextChanged,unavailable,rejected(Int)
     var errorDescription:String? {
         switch self {
-        case .invalidProposal:return "Selecciona un producto manual simple, una categoría activa y un motivo de al menos tres caracteres."
+        case .invalidProposal:return "Selecciona un producto privado compatible, una categoría activa y un motivo de al menos tres caracteres."
         case .invalidResponse:return "No se pudo verificar la respuesta."
         case .contextChanged:return "La sesión o el negocio cambió. Vuelve a consultar el producto."
         case .unavailable:return "No se pudo conectar. Inténtalo otra vez."
@@ -1197,7 +1197,7 @@ enum AdminCatalogClassificationError:Error,LocalizedError {
             switch code {
             case 401:return "Tu sesión terminó. Inicia sesión otra vez."
             case 403:return "No tienes permiso para cambiar la categoría de este producto."
-            case 409:return "El producto o la categoría cambiaron, o necesitan una revisión más amplia. Actualiza los datos."
+            case 409:return "Actualiza el producto. Comprueba que la categoría acepte sus atributos y que la plantilla siga vigente."
             case 429:return "Hay demasiadas revisiones pendientes. Espera unos minutos."
             default:return "No se pudo preparar el cambio de categoría. Revisa los datos."
             }
@@ -1208,12 +1208,49 @@ enum AdminCatalogClassificationError:Error,LocalizedError {
 enum AdminCatalogClassificationWire {
     static let statuses=["DRAFT","ACTIVE","PAUSED","OUT_OF_STOCK"]
     static func canReview(_ item:AdminCatalogControlItem)->Bool {
-        statuses.contains(item.status) && ["PRODUCT","SERVICE"].contains(item.type) && item.visibility=="PRIVATE" && item.sourceType=="MANUAL" && item.templateReference==nil && item.globalCatalogId==nil
+        guard statuses.contains(item.status), ["PRODUCT","SERVICE"].contains(item.type), item.visibility=="PRIVATE" else { return false }
+        switch item.sourceType {
+        case "MANUAL","IMPORTED": return item.templateReference==nil && item.globalCatalogId==nil
+        case "ADOPTED":
+            guard item.status != "DRAFT",let ref=item.templateReference,let global=item.globalCatalogId else { return false }
+            return AdminCatalogPriceWire.uuid(ref) && !global.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty && global.count<=128
+        default: return false
+        }
+    }
+}
+struct AdminCatalogClassificationPreservation:Codable,Equatable,Sendable {
+    let sourceType:String
+    let templateReference:String?
+    let globalCatalogId:String?
+    let templateVersion:String?
+    let attributeCount:Int
+    let requiredCount:Int
+    let policyHash:String
+
+    func validate(status:String) throws {
+        guard requiredCount>=0,attributeCount>=requiredCount,AdminCatalogPriceWire.hash(policyHash) else {
+            throw AdminCatalogClassificationError.invalidResponse
+        }
+        switch sourceType {
+        case "MANUAL","IMPORTED":
+            guard templateReference==nil,globalCatalogId==nil,templateVersion==nil else { throw AdminCatalogClassificationError.invalidResponse }
+        case "ADOPTED":
+            guard status != "DRAFT",let ref=templateReference,AdminCatalogPriceWire.uuid(ref),
+                  let global=globalCatalogId,!global.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,global.count<=128,
+                  let version=templateVersion,let number=Int(version),number>0,String(number)==version else {
+                throw AdminCatalogClassificationError.invalidResponse
+            }
+        default: throw AdminCatalogClassificationError.invalidResponse
+        }
     }
 }
 struct AdminCatalogClassificationProposal:Codable,Equatable,Sendable {
     let expectedVersion:Int;let categoryId:String;let categoryVersion:Int;let reason:String
+    var preserveSource:String? = nil
     func validate() throws {
+        if let source=preserveSource,!["MANUAL","IMPORTED","ADOPTED"].contains(source) {
+            throw AdminCatalogClassificationError.invalidProposal
+        }
         guard expectedVersion>0,expectedVersion<Int.max,AdminCatalogControlWire.id(categoryId),categoryVersion>0,AdminCatalogPriceWire.reason(reason) else { throw AdminCatalogClassificationError.invalidProposal }
     }
 }
@@ -1230,7 +1267,9 @@ struct AdminCatalogClassificationCandidate:Codable,Equatable,Sendable {
     let amount:String;let currency:String;let reason:String
     let status:String;let visibility:String;let effectiveMode:String;let sourceHash:String;let scopeHash:String;let categoryHash:String
     let previousCategory:AdminCatalogClassificationCategory?;let category:AdminCatalogClassificationCategory;let categoryPath:[AdminCatalogClassificationCategory]
+    var preservation:AdminCatalogClassificationPreservation? = nil
     func validate() throws {
+        try preservation?.validate(status:status)
         guard [itemId,activityId].allSatisfy(AdminCatalogControlWire.id),
               branchId.map(AdminCatalogControlWire.id) ?? true,(branchId == nil)==(branchName == nil),
               branchName.map({ !$0.isEmpty }) ?? true,
@@ -1250,6 +1289,14 @@ struct AdminCatalogClassificationPreview:Codable,Equatable,Sendable {
     let candidate:AdminCatalogClassificationCandidate;let assigned:Bool
     func validate(organization:String,item:AdminCatalogControlItem,proposal:AdminCatalogClassificationProposal,now:Date=Date()) throws {
         try candidate.validate();try proposal.validate()
+        if let source=proposal.preserveSource {
+            guard source==item.sourceType,let detail=candidate.preservation,detail.sourceType==source,
+                  detail.templateReference==item.templateReference,detail.globalCatalogId==item.globalCatalogId else {
+                throw AdminCatalogClassificationError.invalidResponse
+            }
+        } else {
+            guard item.sourceType=="MANUAL",candidate.preservation==nil else { throw AdminCatalogClassificationError.invalidResponse }
+        }
         guard schemaVersion==1,organizationId==organization,!assigned,AdminCatalogPriceWire.uuid(previewId),AdminCatalogPriceWire.hash(previewHash),
               let expiry=AdminCatalogControlWire.timestamp(expiresAt),expiry>now,expiry.timeIntervalSince(now)<=330,
               AdminCatalogClassificationWire.canReview(item),candidate.status==item.status,
