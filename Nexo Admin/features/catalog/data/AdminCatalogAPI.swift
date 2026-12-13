@@ -734,3 +734,14 @@ extension RemoteAdminCatalogControlRepository: AdminCatalogVisibilityRepository 
         return receipt
     }
 }
+
+extension RemoteAdminCatalogControlRepository: AdminCatalogDiscoveryHistoryRepository {
+    func discoveryHistory(org: String, item: AdminCatalogControlItem, after: String?) async throws -> CatalogDiscoveryHistoryPage {
+        guard after.map(AdminCatalogPriceWire.hash) ?? true else { throw AdminCatalogSubmissionError.invalidResponse }
+        let suffix = "discovery-history" + (after.map { "/" + $0 } ?? "")
+        let data = try await send(organization: org, item: item.id, suffix: suffix, body: nil, key: nil)
+        let page = try JSONDecoder().decode(CatalogDiscoveryHistoryPage.self, from: data)
+        try page.validate(org: org, item: item, after: after)
+        return page
+    }
+}

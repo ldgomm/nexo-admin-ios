@@ -2483,3 +2483,160 @@ final class AdminCatalogVisibilityTests: XCTestCase {
         XCTAssertEqual(paths, [base, base + "-previews", base + "-confirmations"])
     }
 }
+
+// E393. Read-only event history across review and publication.
+private func historyTestProduct() throws -> AdminCatalogControlItem {
+    var page = try XCTUnwrap(JSONSerialization.jsonObject(with: catalogSample()) as? [String: Any])
+    var items = try XCTUnwrap(page["items"] as? [[String: Any]])
+    items[0]["version"] = 15
+    page["items"] = items
+    return try JSONDecoder().decode(AdminCatalogControlPage.self, from: JSONSerialization.data(withJSONObject: page)).items[0]
+}
+
+private func historyTestEvent(_ version: Int) -> CatalogHistoryEvent {
+    let submit = version.isMultiple(of: 2)
+    return .init(kind: submit ? .submit : .withdraw, version: version,
+                 previousVisibility: submit ? "PRIVATE" : "PUBLIC_PENDING_REVIEW",
+                 visibility: submit ? "PUBLIC_PENDING_REVIEW" : "PRIVATE", occurredAt: "2026-11-12T12:00:01.123456Z")
+}
+
+private func historyTestPage(_ events: [CatalogHistoryEvent] = [], next: String? = nil, readOnly: Bool = true) -> CatalogDiscoveryHistoryPage {
+    .init(schemaVersion: 1, organizationId: "org", itemId: "item_001", version: 15, visibility: "PRIVATE",
+          readOnly: readOnly, events: events, nextCursor: next)
+}
+
+private func firstHistoryPage() -> CatalogDiscoveryHistoryPage {
+    historyTestPage((4...15).reversed().map(historyTestEvent), next: String(repeating: "a", count: 64))
+}
+
+@MainActor
+private final class CatalogHistoryFixture: AdminCatalogDiscoveryHistoryRepository {
+    var identity = "org|reader|session"
+    var calls: [String?] = []
+    var failure: AdminCatalogSubmissionError?
+    var change = false
+    var duplicate = false
+    func submissionContext(organizationId: String) throws -> String { identity }
+    func discoveryHistory(org: String, item: AdminCatalogControlItem, after: String?) async throws -> CatalogDiscoveryHistoryPage {
+        calls.append(after)
+        if let failure { throw failure }
+        if change { identity += "-other" }
+        if after == nil { return firstHistoryPage() }
+        if duplicate { return historyTestPage([historyTestEvent(4)]) }
+        return historyTestPage([historyTestEvent(3), historyTestEvent(2)])
+    }
+}
+
+@MainActor
+final class AdminCatalogDiscoveryHistoryTests: XCTestCase {
+    func testDiscoveryHistoryAcceptsEmptyReadOnlyPageForThisProduct() throws {
+        let item = try historyTestProduct()
+        try historyTestPage().validate(org: "org", item: item)
+        XCTAssertThrowsError(try historyTestPage().validate(org: "other", item: item))
+        XCTAssertThrowsError(try historyTestPage(readOnly: false).validate(org: "org", item: item))
+        XCTAssertThrowsError(try historyTestPage().validate(org: "org", item: moderationTestItem()))
+        XCTAssertThrowsError(try historyTestPage(next: "bad").validate(org: "org", item: item))
+    }
+
+    func testDiscoveryHistoryOrderAtOneVersionIsApprovalThenRequest() throws {
+        let item = try historyTestProduct()
+        let date = "2026-11-12T12:00:01.123456Z"
+        let approved = CatalogHistoryEvent(kind: .approve, version: 2, previousVisibility: "PUBLIC_PENDING_REVIEW",
+                                          visibility: "PUBLIC_PENDING_REVIEW", occurredAt: date)
+        let published = CatalogHistoryEvent(kind: .publish, version: 3, previousVisibility: "PUBLIC_PENDING_REVIEW",
+                                           visibility: "PUBLIC", occurredAt: date)
+        try historyTestPage([published, approved, historyTestEvent(2)]).validate(org: "org", item: item)
+        XCTAssertThrowsError(try historyTestPage([historyTestEvent(2), approved]).validate(org: "org", item: item))
+        XCTAssertThrowsError(try historyTestPage([published, historyTestEvent(2)]).validate(org: "org", item: item))
+        XCTAssertThrowsError(try historyTestPage([approved]).validate(org: "org", item: item))
+    }
+
+    func testDiscoveryHistoryRejectsImpossibleTransitionsAndMalformedPages() throws {
+        let item = try historyTestProduct()
+        let release = CatalogHistoryEvent(kind: .release, version: 6, previousVisibility: "SUSPENDED_BY_PLATFORM",
+                                          visibility: "PUBLIC", occurredAt: "2026-11-12T12:00:01.123456Z")
+        for events in [[release], [historyTestEvent(16)], [historyTestEvent(3), historyTestEvent(3)], (2...14).reversed().map(historyTestEvent)] {
+            XCTAssertThrowsError(try historyTestPage(events).validate(org: "org", item: item))
+        }
+        let page = firstHistoryPage()
+        XCTAssertThrowsError(try page.validate(org: "org", item: item, after: page.nextCursor))
+    }
+
+    func testDiscoveryHistoryAppendsOlderEventsExactlyOnce() async throws {
+        let client = CatalogHistoryFixture()
+        let model = AdminCatalogDiscoveryHistoryModel(repository: client, org: "org", item: try historyTestProduct())
+        await model.load()
+        XCTAssertEqual(model.events.count, 12)
+        await model.load(more: true)
+        await model.load(more: true)
+        XCTAssertEqual(client.calls, [nil, firstHistoryPage().nextCursor])
+        XCTAssertEqual(model.events.map(\.version), Array((2...15).reversed()))
+        XCTAssertNil(model.next)
+    }
+
+    func testDiscoveryHistoryClearsOnRevokeOrContextChange() async throws {
+        let client = CatalogHistoryFixture()
+        let model = AdminCatalogDiscoveryHistoryModel(repository: client, org: "org", item: try historyTestProduct())
+        await model.load()
+        client.failure = .rejected(403)
+        await model.load(more: true)
+        XCTAssertTrue(model.events.isEmpty)
+        XCTAssertNotNil(model.message)
+        client.failure = nil
+        client.change = true
+        await model.load()
+        XCTAssertFalse(model.loaded)
+        XCTAssertTrue(model.events.isEmpty)
+        XCTAssertNil(model.next)
+    }
+
+    func testDiscoveryHistoryRejectsOverlappingPagesAndAllowsReload() async throws {
+        let client = CatalogHistoryFixture()
+        let model = AdminCatalogDiscoveryHistoryModel(repository: client, org: "org", item: try historyTestProduct())
+        await model.load()
+        client.duplicate = true
+        await model.load(more: true)
+        XCTAssertTrue(model.events.isEmpty)
+        XCTAssertNotNil(model.message)
+        await model.load()
+        XCTAssertEqual(model.events.count, 12)
+        model.clear()
+        XCTAssertTrue(model.events.isEmpty)
+    }
+
+    func testDiscoveryHistoryTransportUsesOnlyScopedGetWithoutBody() async throws {
+        let end = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600))
+        let tokens = SessionTokens(accessToken: UUID().uuidString, accessTokenExpiresAt: end,
+                                   refreshToken: UUID().uuidString, refreshTokenExpiresAt: end,
+                                   sessionId: "session", userId: "actor", mustChangePassword: false)
+        let store = InMemoryAuthTokenStore(tokens: tokens)
+        let org = InMemoryOrganizationSelectionStore(selectedOrganizationId: "org")
+        let remote = RemoteAdminCatalogControlRepository(baseURL: try XCTUnwrap(URL(string: "https://nexo.example.invalid")),
+            tokenStore: store, organizationStore: org, protocolClasses: [ArchiveTestURLProtocol.self])
+        let item = try historyTestProduct()
+        let page = firstHistoryPage()
+        let route = "/api/v1/admin/catalog/control/items/item_001/discovery-history"
+        var paths: [String] = []
+        defer { ArchiveTestURLProtocol.handler = nil }
+        ArchiveTestURLProtocol.handler = { request in
+            let path = try XCTUnwrap(request.url?.path)
+            paths.append(path)
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertNil(request.httpBody)
+            XCTAssertNil(request.value(forHTTPHeaderField: "Idempotency-Key"))
+            XCTAssertNil(request.value(forHTTPHeaderField: "X-Branch-Id"))
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Organization-Id"), "org")
+            XCTAssertFalse(request.httpShouldHandleCookies)
+            let result = path == route ? page : historyTestPage([historyTestEvent(3),historyTestEvent(2)])
+            return (200, try JSONEncoder().encode(result), ["Content-Type":"application/json","Cache-Control":"no-store"])
+        }
+        let first = try await remote.discoveryHistory(org: "org", item: item, after: nil)
+        let cursor = try XCTUnwrap(first.nextCursor)
+        _ = try await remote.discoveryHistory(org: "org", item: item, after: cursor)
+        do {
+            _ = try await remote.discoveryHistory(org: "org", item: item, after: "../foreign")
+            XCTFail("Invalid cursor accepted")
+        } catch {}
+        XCTAssertEqual(paths, [route, route + "/" + cursor])
+    }
+}

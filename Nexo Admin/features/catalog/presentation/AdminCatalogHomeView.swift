@@ -356,6 +356,10 @@ struct AdminCatalogControlView: View {
                             AdminCatalogVisibilityLink(repository: control, org: organizationId, item: item) { reload() }
                                 .id("visibility|" + organizationId + "|" + item.id + "|" + String(item.version))
                         }
+                        if let history = repository as? any AdminCatalogDiscoveryHistoryRepository {
+                            AdminCatalogDiscoveryHistoryLink(repository: history, org: organizationId, item: item)
+                                .id("history|" + organizationId + "|" + item.id + "|" + String(item.version))
+                        }
                         LabeledContent("Estado",value:item.statusTitle)
                         if let visibility = AdminCatalogDiscoveryStatus(rawValue: item.visibility) {
                             LabeledContent("Visibilidad externa", value: visibility.title)
