@@ -200,6 +200,7 @@ struct AdminSupplierDocumentDetailView: View {
                 .padding(20)
             }
         }
+        .privacySensitive()
         .navigationTitle(viewModel.supplierDocument(id: documentId)?.documentNumber ?? "Documento")
         .task(id: documentId) { await viewModel.refreshDetail(id: documentId) }
     }
@@ -228,12 +229,27 @@ struct AdminSupplierDocumentDetailView: View {
                 LabeledContent("Versión", value: String(document.version))
             }
 
+            if let terms=document.orderTerms {
+                Section("Condición de la orden vinculada") {
+                    LabeledContent("Versión de la orden",value:String(terms.version))
+                    if let date=terms.suggestedDate,let days=terms.days {
+                        LabeledContent("Plazo",value:days==0 ? "Inmediato" : String(days)+" días")
+                        LabeledContent("Fecha sugerida",value:date)
+                        if let actual=document.dueDate,actual != date {
+                            Text("El vencimiento registrado en el documento difiere de la sugerencia de la orden.").foregroundStyle(.orange)
+                        }
+                    } else { Text("La condición personalizada requiere una fecha explícita si queda saldo.") }
+                    Text("Esta comparación conserva el vencimiento registrado y la cuenta por pagar.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+
             Section("Totales canónicos del backend") {
                 moneyContent("Subtotal", document.subtotal)
                 moneyContent("Descuento", document.discountTotal)
                 moneyContent("Impuestos", document.taxTotal)
                 moneyContent("Total", document.total)
-                moneyContent("Monto por pagar", document.payableAmount)
+                moneyContent("Monto original por pagar", document.payableAmount)
                 optionalContent("Cuenta por pagar vinculada", document.payableId)
             }
 

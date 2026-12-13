@@ -640,7 +640,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
     }
 
     private func isPurchaseRecordRead(_ path: String) -> Bool {
-        let roots = [AdminProcurementRoutes.purchaseOrders, AdminProcurementRoutes.purchaseReceipts]
+        let roots = [AdminProcurementRoutes.purchaseOrders, AdminProcurementRoutes.purchaseReceipts, AdminProcurementRoutes.supplierDocuments]
         return roots.contains(where: { path == $0 || path.hasPrefix($0 + "/") })
     }
 

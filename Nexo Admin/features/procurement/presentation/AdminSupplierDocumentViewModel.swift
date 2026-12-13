@@ -22,7 +22,20 @@ class AdminSupplierDocumentViewModel: ObservableObject {
     @Published var documentTypeFilter: AdminSupplierDocumentTypeFilter = .all
     @Published var statusFilter: AdminSupplierDocumentStatusFilter = .all
 
-    @Published private(set) var supplierDocuments: [AdminSupplierDocument] = []
+    @Published private var visibleDocuments: [AdminSupplierDocument] = []
+    private var readContext: APICommandContext?
+    private var detailGeneration=0
+    var supplierDocuments: [AdminSupplierDocument] {
+        get { sameContext(readContext) ? visibleDocuments : [] }
+        set { visibleDocuments=newValue }
+    }
+    private func sameContext(_ origin: APICommandContext?) -> Bool {
+        do { return try repository.supplierReadContext()==origin } catch { return false }
+    }
+    private func discard() {
+        visibleDocuments=[]; readContext=nil; activeQuery=nil; nextCursor=nil; hasMore=false
+        refreshGeneration+=1; detailGeneration+=1; isLoading=false; isLoadingMore=false; isLoadingDetail=false
+    }
     @Published private(set) var isLoading = false
     @Published private(set) var isLoadingMore = false
     @Published private(set) var isLoadingDetail = false
@@ -72,7 +85,10 @@ class AdminSupplierDocumentViewModel: ObservableObject {
             errorMessage = "Tu usuario no tiene permiso para consultar documentos de proveedor."
             return
         }
+        if !sameContext(readContext) { discard() }
         guard let request = validatedQuery(cursor: nil) else { return }
+        detailGeneration+=1
+        isLoadingDetail=false; isLoadingMore=false
 
         refreshGeneration += 1
         let generation = refreshGeneration
@@ -83,18 +99,18 @@ class AdminSupplierDocumentViewModel: ObservableObject {
         }
 
         do {
+            let origin=try repository.supplierReadContext()
             let page = try await repository.listSupplierDocuments(query: request)
             guard generation == refreshGeneration else { return }
+            guard sameContext(origin),!Task.isCancelled else { discard(); return }
+            readContext=origin
             supplierDocuments = unique(page.supplierDocuments)
             nextCursor = page.nextCursor
             hasMore = page.hasMore && page.nextCursor?.trimmedOrNil != nil
             activeQuery = request
         } catch {
             guard generation == refreshGeneration else { return }
-            supplierDocuments = []
-            nextCursor = nil
-            hasMore = false
-            activeQuery = nil
+            discard()
             errorMessage = error.userFriendlyMessage
         }
     }
@@ -109,9 +125,11 @@ class AdminSupplierDocumentViewModel: ObservableObject {
               let cursor = nextCursor?.trimmedOrNil,
               let activeQuery else { return }
 
+        guard sameContext(readContext) else { discard(); return }
+        let generation=refreshGeneration
         isLoadingMore = true
         errorMessage = nil
-        defer { isLoadingMore = false }
+        defer { if generation==refreshGeneration { isLoadingMore = false } }
 
         do {
             let page = try await repository.listSupplierDocuments(
@@ -129,10 +147,14 @@ class AdminSupplierDocumentViewModel: ObservableObject {
                     cursor: cursor
                 )
             )
+            guard generation==refreshGeneration else { return }
+            guard sameContext(readContext),!Task.isCancelled else { discard(); return }
             supplierDocuments = unique(supplierDocuments + page.supplierDocuments)
             nextCursor = page.nextCursor
             hasMore = page.hasMore && page.nextCursor?.trimmedOrNil != nil
         } catch {
+            guard generation==refreshGeneration else { return }
+            if !sameContext(readContext) || error as? AppError == .forbidden || error as? AppError == .unauthorized { discard() }
             errorMessage = error.userFriendlyMessage
         }
     }
@@ -142,19 +164,28 @@ class AdminSupplierDocumentViewModel: ObservableObject {
             detailErrorMessage = "Tu usuario no tiene permiso para consultar este documento."
             return
         }
+        if !sameContext(readContext) { discard() }
         guard !isLoadingDetail else { return }
+        detailGeneration+=1
+        let generation=detailGeneration
 
         isLoadingDetail = true
         detailErrorMessage = nil
-        defer { isLoadingDetail = false }
+        defer { if generation==detailGeneration { isLoadingDetail = false } }
 
         do {
+            let origin=try repository.supplierReadContext()
             let document = try await repository.getSupplierDocument(id: id)
+            guard generation==detailGeneration else { return }
+            guard sameContext(origin),!Task.isCancelled else { discard(); return }
+            readContext=origin
             guard document.id == id else {
                 throw AppError.decoding("El backend respondió otro documento de proveedor.")
             }
             upsert(document)
         } catch {
+            guard generation==detailGeneration else { return }
+            if !sameContext(readContext) || error as? AppError == .forbidden || error as? AppError == .unauthorized { discard() }
             detailErrorMessage = error.userFriendlyMessage
         }
     }

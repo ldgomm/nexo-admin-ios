@@ -139,6 +139,7 @@ struct AdminSupplierDocumentLine: Identifiable, Equatable, Sendable {
 }
 
 struct AdminSupplierDocument: Identifiable, Equatable, Sendable {
+    var orderTerms: SupplierInvoiceTerms? = nil
     let id: String
     let branchId: String
     let supplierId: String
@@ -205,6 +206,6 @@ struct AdminSupplierDocumentListQuery: Equatable, Sendable {
 
 enum AdminSupplierDocumentAccess {
     static func canView(_ permissions: Set<String>) -> Bool {
-        PermissionSet(permissions).can(PermissionCatalog.supplierDocumentsView)
+        permissions.contains("business.full_access") || PermissionSet(permissions).can(PermissionCatalog.supplierDocumentsView)
     }
 }

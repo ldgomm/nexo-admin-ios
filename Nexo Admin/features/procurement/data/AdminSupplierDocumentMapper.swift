@@ -55,7 +55,16 @@ extension AdminSupplierDocumentDTO {
             throw AppError.decoding("El documento de proveedor no contiene líneas.")
         }
 
-        return AdminSupplierDocument(
+        guard SupplierInvoiceTerms.date(documentDate) != nil,Set(mappedLines.map(\.id)).count==mappedLines.count,
+              orderTerms?.matches(self) != false else {
+            throw AppError.decoding("No se pudieron verificar las líneas y condiciones de la orden.")
+        }
+        if let dueDate {
+            guard SupplierInvoiceTerms.date(dueDate) != nil,dueDate>=documentDate else {
+                throw AppError.decoding("Revisa la fecha de vencimiento del documento.")
+            }
+        }
+        var result = AdminSupplierDocument(
             id: id,
             branchId: branchId,
             supplierId: supplierId,
@@ -93,6 +102,11 @@ extension AdminSupplierDocumentDTO {
             cancellationReason: cancellationReason,
             version: version
         )
+        guard status != .confirmed || result.payableAmount.amount<=0 || dueDate != nil else {
+            throw AppError.decoding("Falta el vencimiento de un documento confirmado con saldo.")
+        }
+        result.orderTerms=orderTerms
+        return result
     }
 }
 

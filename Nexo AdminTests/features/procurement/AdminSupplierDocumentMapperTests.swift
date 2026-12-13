@@ -139,3 +139,75 @@ class AdminSupplierDocumentMapperTests: XCTestCase {
         )
     }
 }
+
+extension AdminSupplierDocumentMapperTests {
+    func testOrderTermsAreAnOptionalComparisonAndPreserveTheInvoiceDateAndDebt() throws {
+        var dto=makeDTO()
+        XCTAssertNil(try dto.toDomain().orderTerms)
+        for terms in [
+            SupplierInvoiceTerms(order:"po_1",mode:"NET_DAYS",version:2,days:30,suggestedDate:"2026-08-22"),
+            SupplierInvoiceTerms(order:"po_1",mode:"IMMEDIATE",version:2,days:0,suggestedDate:"2026-07-23"),
+            SupplierInvoiceTerms(order:"po_1",mode:"CUSTOM",version:2,days:nil,suggestedDate:nil)
+        ] {
+            dto.orderTerms=terms
+            let result=try dto.toDomain()
+            XCTAssertEqual(result.orderTerms,terms)
+            XCTAssertEqual(result.dueDate,"2026-08-22")
+            XCTAssertEqual(result.payableAmount.amount,80)
+        }
+    }
+
+    func testRejectsInconsistentOrderAndCalendarReferences() {
+        var dto=makeDTO()
+        for terms in [
+            SupplierInvoiceTerms(order:"po_other",mode:"NET_DAYS",version:2,days:30,suggestedDate:"2026-08-22"),
+            SupplierInvoiceTerms(order:"po_1",mode:"NET_DAYS",version:0,days:30,suggestedDate:"2026-08-22"),
+            SupplierInvoiceTerms(order:"po_1",mode:"NET_DAYS",version:2,days:365,suggestedDate:"2026-08-22"),
+            SupplierInvoiceTerms(order:"po_1",mode:"NET_DAYS",version:2,days:366,suggestedDate:"2027-07-24"),
+            SupplierInvoiceTerms(order:"po_1",mode:"IMMEDIATE",version:2,days:1,suggestedDate:"2026-07-24"),
+            SupplierInvoiceTerms(order:"po_1",mode:"CUSTOM",version:2,days:0,suggestedDate:nil),
+            SupplierInvoiceTerms(order:"po_1",mode:"UNKNOWN",version:2,days:nil,suggestedDate:nil)
+        ] {
+            dto.orderTerms=terms
+            XCTAssertThrowsError(try dto.toDomain())
+        }
+        for invalid in ["2025-02-29","2026-09-31","2026-02-01\n","2026-2-1",""] {
+            XCTAssertNil(SupplierInvoiceTerms.date(invalid))
+        }
+        XCTAssertNotNil(SupplierInvoiceTerms.date("2028-02-29"))
+    }
+
+    func testPagesRespectFiltersAndRequireUniqueIdentitiesAndAnAdvancingCursor() {
+        let dto=makeDTO()
+        func request(_ branch:String="br_1",_ due:String="2026-08-22",_ query:String="fac-001") -> AdminSupplierDocumentListRequestDTO {
+            .init(branchId:branch,supplierId:"sup_1",documentType:"SUPPLIER_INVOICE",status:"CONFIRMED",
+                documentDateFrom:"2026-07-23",documentDateTo:"2026-07-23",dueDateFrom:due,dueDateTo:"2026-08-30",
+                query:query,limit:1,cursor:"first")
+        }
+        let page=AdminSupplierDocumentListResponseDTO(supplierDocuments:[dto],nextCursor:"second",hasMore:true)
+        XCTAssertTrue(page.matches(request()))
+        XCTAssertFalse(page.matches(request("br_2")))
+        XCTAssertFalse(page.matches(request("br_1","2026-08-23")))
+        XCTAssertFalse(page.matches(request("br_1","2026-08-20","not-a-match")))
+        for cursor in [nil,"","first"] as [String?] {
+            XCTAssertFalse(AdminSupplierDocumentListResponseDTO(supplierDocuments:[dto],nextCursor:cursor,hasMore:true).matches(request()))
+        }
+        XCTAssertFalse(AdminSupplierDocumentListResponseDTO(supplierDocuments:[dto,dto],nextCursor:nil,hasMore:false).matches(request()))
+    }
+
+    @MainActor func testLosingReadAccessClearsTheInvoiceListAndAnyPendingPage() async {
+        let repository=AdminProcurementTestRepository()
+        repository.supplierDocumentPageResults=[.success(.init(supplierDocuments:[.fixture(id:"sdoc_1")],nextCursor:"more",hasMore:true))]
+        repository.supplierDocumentDetailResult = .failure(AppError.forbidden)
+        let model=AdminSupplierDocumentViewModel(repository:repository,permissions:["business.full_access"])
+        await model.refresh()
+        XCTAssertEqual(model.supplierDocuments.count,1)
+        XCTAssertTrue(model.hasMore)
+        await model.refreshDetail(id:"sdoc_1")
+        XCTAssertTrue(model.supplierDocuments.isEmpty)
+        XCTAssertFalse(model.hasMore)
+        XCTAssertNotNil(model.detailErrorMessage)
+        await model.loadNextPage()
+        XCTAssertEqual(repository.supplierDocumentListQueries.count,1)
+    }
+}

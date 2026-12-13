@@ -346,17 +346,19 @@ struct RemoteAdminProcurementAPI: AdminProcurementAPI {
     func listSupplierDocuments(
         _ request: AdminSupplierDocumentListRequestDTO
     ) async throws -> AdminSupplierDocumentListResponseDTO {
-        try await apiClient.send(
-            endpoint(
-                path: AdminProcurementRoutes.supplierDocuments,
-                method: .get,
-                queryItems: supplierDocumentQueryItems(request)
-            )
-        )
+        let page: AdminSupplierDocumentListResponseDTO = try await apiClient.adminProcurementRead(
+            path: AdminProcurementRoutes.supplierDocuments, items: supplierDocumentQueryItems(request))
+        guard page.matches(request) else { throw AppError.decoding("La página no coincide con el filtro de documentos.") }
+        return page
     }
 
     func getSupplierDocument(id: String) async throws -> AdminSupplierDocumentEnvelopeDTO {
-        try await apiClient.send(endpoint(path: AdminProcurementRoutes.supplierDocument(id), method: .get))
+        guard id.range(of: #"^sdoc_[A-Za-z0-9][A-Za-z0-9._-]{0,122}\z"#, options: .regularExpression) != nil
+        else { throw AppError.validation("Identificador de documento no válido.") }
+        let page: AdminSupplierDocumentEnvelopeDTO = try await apiClient.adminProcurementRead(
+            path: AdminProcurementRoutes.supplierDocument(id), items: [])
+        guard page.data.id == id else { throw AppError.decoding("El documento recibido no corresponde a la consulta.") }
+        return page
     }
 
     func listPayables(_ request: AdminPayableListRequestDTO) async throws -> AdminPayableListResponseDTO {
