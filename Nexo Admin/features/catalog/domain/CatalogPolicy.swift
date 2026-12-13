@@ -10,6 +10,7 @@ struct CatalogPolicyTarget: Identifiable {
 enum CatalogPolicyPath: String, Codable, Sendable {
     case unit = "unit-assignment"
     case packaging = "operational-packaging"
+    case dependencies = "quantity-dependencies"
 }
 enum CatalogPolicyOperation: String, Sendable {
     case review = "previews", confirm = "confirmations", history

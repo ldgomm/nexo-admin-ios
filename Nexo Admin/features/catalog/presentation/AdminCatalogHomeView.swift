@@ -276,6 +276,7 @@ struct AdminCatalogControlView: View {
     @Environment(\.adminCatalogPriceRepository) private var priceRepository
     @State private var priceItem: AdminCatalogControlItem?
     @State private var futureTarget: CatalogFuturePriceTarget?
+    @State private var dependencyTarget: CatalogPolicyTarget?
     @State private var unitTarget: CatalogPolicyTarget?
     @State private var packagingTarget: CatalogPolicyTarget?
     @StateObject private var model: AdminCatalogControlViewModel
@@ -334,9 +335,15 @@ struct AdminCatalogControlView: View {
                     Section(item.name) {
                         LabeledContent("Precio registrado",value:item.priceText)
                         if let units=repository as? any CatalogPolicyRepository, let membership=model.page?.actorMembershipId {
-                            Button("Unidad del catálogo") {
-                                guard let session=try? units.context(organizationId:organizationId) else { reload(); return }
-                                unitTarget=CatalogPolicyTarget(organization:organizationId,membership:membership,session:session,item:item)
+                            Menu("Unidad del catálogo") {
+                                Button("Consultar procedencia y uso") {
+                                    guard let session=try? units.context(organizationId:organizationId) else { reload(); return }
+                                    dependencyTarget=CatalogPolicyTarget(organization:organizationId,membership:membership,session:session,item:item)
+                                }
+                                Button("Revisar asignación") {
+                                    guard let session=try? units.context(organizationId:organizationId) else { reload(); return }
+                                    unitTarget=CatalogPolicyTarget(organization:organizationId,membership:membership,session:session,item:item)
+                                }
                             }
                         }
                         if let quantityRepository {
@@ -448,6 +455,11 @@ struct AdminCatalogControlView: View {
         .sheet(item:$packagingTarget,onDismiss: { reload() }) { target in
             if let policies=repository as? any CatalogPolicyRepository, let quantityRepository {
                 CatalogPackagingView(target:target,repository:policies,quantities:quantityRepository)
+            }
+        }
+        .sheet(item:$dependencyTarget) { target in
+            if let units=repository as? any CatalogPolicyRepository {
+                CatalogQuantityDependencyView(target:target,repository:units)
             }
         }
         .sheet(item:$unitTarget,onDismiss: { reload() }) { target in

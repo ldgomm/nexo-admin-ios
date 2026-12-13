@@ -4130,3 +4130,109 @@ extension AdminCatalogQuantityTests {
         XCTAssertEqual(calls,2)
     }
 }
+
+extension AdminCatalogQuantityTests {
+    private func dependencySample(_ unit: CatalogProductUnit?=nil,changes:[String:Any]=[:],header:[String:Any]=[:]) throws ->
+        (CatalogPolicyTarget,Data) {
+        let item=try priceTestItem()
+        let target=CatalogPolicyTarget(organization:"org",membership:"member",session:"scope",item:item)
+        var row: [String:Any]=["itemId":item.id,"expectedVersion":1,"itemType":item.type,"sourceType":item.sourceType,
+            "activityId":item.activityId,"status":item.status,"unitEffective":false,"hasTemplate":false,"hasFamily":false,
+            "templateEffective":false,"identityMatches":false,"sourceVersionKnown":false,"sourceVersionMatches":false,
+            "descriptiveUnitFields":true,"explicitComparison":unit != nil,"referenceEffective":unit != nil,
+            "stockUnitCode":"each","tracksInventory":true,"balanceCount":2,"trackedUnits":0,"lotCount":0,
+            "stockReferences":3,"saleReferences":1,"purchaseReferences":2,"otherDocuments":1,"conversionReferences":0,
+            "activeRules":0,"approvalPolicy":"MISSING","operationalMatches":0,"stockChanges":false,"automaticConversion":false,
+            "historicalAmounts":"UNCHANGED"]
+        if let unit {
+            row["referenceCode"]=unit.code; row["referenceVersion"]=unit.version; row["referenceType"]=unit.type
+            row["differentStock"]=0; row["differentSales"]=1; row["differentPurchases"]=0
+        }
+        for (k,v) in changes { row[k]=v }
+        var page:[String:Any]=["schemaVersion":1,"organizationId":"org","actorMembershipId":"member","itemId":item.id,
+            "policy":"quantity-dependencies","asOf":priceTestTime(-5),"readOnly":true,"canConfirm":false,"impact":row,
+            "impactHash":String(repeating:"d",count:64)]
+        for (k,v) in header { page[k]=v }
+        return (target,try JSONSerialization.data(withJSONObject:page))
+    }
+
+    private var dependencyUnit: CatalogProductUnit {
+        .init(id:"unit-each",code:"each",name:"Unidad",type:"COUNT",version:1,validFrom:priceTestTime(-500),validUntil:nil)
+    }
+
+    func testUnitUsageDistinguishesUnknownComparisonFromZeroDifferences() async throws {
+        let (target,data)=try dependencySample()
+        let repo=CatalogPolicyStub(); repo.output[.review]=data
+        let unknown=try await CatalogQuantityComparison.read(target,from:repo,unit:nil)
+        XCTAssertNil(unknown.differentSales); XCTAssertNil(unknown.referenceCode)
+        XCTAssertEqual(unknown.stockUnitCode,"each")
+        XCTAssertEqual(CatalogQuantityDependencies.input(target,unit:nil),["expectedVersion":"1","referenceCode":"","referenceVersion":""])
+        repo.output[.review]=try dependencySample(dependencyUnit).1
+        let value=try await CatalogQuantityComparison.read(target,from:repo,unit:dependencyUnit)
+        XCTAssertEqual(value.differentStock,0); XCTAssertEqual(value.differentSales,1)
+        XCTAssertNil(value.unitCode); XCTAssertTrue(value.explicitComparison)
+        XCTAssertTrue(repo.keys.isEmpty)
+    }
+
+    func testUnitUsageRejectsMissingCountsMismatchedVersionAndForgedScope() async throws {
+        let repo=CatalogPolicyStub()
+        for change: [String:Any] in [["stockChanges":true],["differentPurchases":3],["differentStock":-1],
+              ["differentSales":NSNull()],["expectedVersion":4],["referenceVersion":2],["referenceCode":"case"],
+              ["hasTemplate":true],["branchId":"other"],["approvalVersion":1],["activeRules":1],["operationalMatches":1]] {
+            let (target,data)=try dependencySample(dependencyUnit,changes:change)
+            repo.output[.review]=data
+            do { _=try await CatalogQuantityComparison.read(target,from:repo,unit:dependencyUnit); XCTFail("Dato incoherente") } catch {}
+        }
+    }
+
+    func testUnitUsageNeverAcceptsTokensOrConfirmationAccess() async throws {
+        let repo=CatalogPolicyStub()
+        for change: [String:Any] in [["reviewToken":String(repeating:"a",count:64)],["readOnly":false],["canConfirm":true],
+                 ["actorMembershipId":"other"],["organizationId":"elsewhere"],["policy":"unit-assignment"],["asOf":priceTestTime(-400)]] {
+            let (target,data)=try dependencySample(header:change)
+            repo.output[.review]=data
+            do { _=try await CatalogQuantityComparison.read(target,from:repo,unit:nil); XCTFail() } catch {}
+        }
+        XCTAssertTrue(repo.keys.isEmpty)
+    }
+
+    func testUnitUsageDetectsAmbiguousDimensionAndMissingApproval() async throws {
+        let repo=CatalogPolicyStub()
+        let (target,data)=try dependencySample(dependencyUnit,changes:["operationalMatches":2,"approvalPolicy":"AMBIGUOUS"])
+        repo.output[.review]=data
+        let ambiguous=try await CatalogQuantityComparison.read(target,from:repo,unit:dependencyUnit)
+        XCTAssertTrue(ambiguous.operationalAdvice.contains("varias versiones"))
+        XCTAssertEqual(ambiguous.approvalPolicy,.ambiguous)
+        repo.output[.review]=try dependencySample(dependencyUnit,changes:["operationalMatches":1,"operationalVersion":1,
+            "operationalCategory":"MASS","approvalPolicy":"DEFINED","approvalVersion":3]).1
+        let different=try await CatalogQuantityComparison.read(target,from:repo,unit:dependencyUnit)
+        XCTAssertTrue(different.operationalAdvice.contains("dimensiones"))
+        XCTAssertEqual(different.approvalVersion,3)
+        XCTAssertEqual(different.approvalPolicy,.defined)
+    }
+
+    func testUnitUsageRejectsContextChangeDuringResponse() async throws {
+        let (target,data)=try dependencySample()
+        let repo=CatalogPolicyStub(); repo.output[.review]=data; repo.after={ [weak repo] in repo?.session="other" }
+        do { _=try await CatalogQuantityComparison.read(target,from:repo,unit:nil); XCTFail() }
+        catch AdminCatalogControlError.contextChanged {} catch { XCTFail() }
+        XCTAssertTrue(repo.keys.isEmpty)
+    }
+
+    func testUnitUsageTransportHasNoCommandKeyOrScopeOverride() async throws {
+        let client=RemoteAdminCatalogControlRepository(baseURL:URL(string:"https://nexo.example.invalid")!,
+            tokenStore:InMemoryAuthTokenStore(tokens:tokens()),organizationStore:InMemoryOrganizationSelectionStore(selectedOrganizationId:"org"),
+            protocolClasses:[PriceTestURLProtocol.self])
+        let (sample,data)=try dependencySample()
+        let target=CatalogPolicyTarget(organization:"org",membership:"member",session:try client.context(organizationId:"org"),item:sample.item)
+        defer { PriceTestURLProtocol.handler=nil }
+        PriceTestURLProtocol.handler={ request in
+            XCTAssertEqual(request.url?.path,"/api/v1/admin/catalog/control/items/"+target.id+"/quantity-dependencies-previews")
+            XCTAssertNil(request.value(forHTTPHeaderField:"Idempotency-Key"))
+            XCTAssertNil(request.value(forHTTPHeaderField:"X-Branch-Id")); XCTAssertNil(request.url?.query)
+            return (200,data,["Content-Type":"application/json","Cache-Control":"no-store"])
+        }
+        let report=try await CatalogQuantityComparison.read(target,from:client,unit:nil)
+        XCTAssertFalse(report.stockChanges)
+    }
+}
