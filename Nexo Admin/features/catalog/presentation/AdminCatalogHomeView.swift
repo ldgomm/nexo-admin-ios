@@ -297,6 +297,10 @@ struct AdminCatalogControlView: View {
                     if let categoryRepository {
                         NavigationLink("Categorías") { AdminCatalogCategoryView(repository:categoryRepository,organizationId:organizationId) }
                     }
+                    NavigationLink("Pendientes de publicación externa") {
+                        AdminCatalogDiscoveryReviewView(repository: repository, organizationId: organizationId)
+                            .id(organizationId)
+                    }
                     TextField("Buscar por nombre o código",text:$query).submitLabel(.search).onSubmit { reload() }
                     Button("Buscar") { reload() }.disabled(model.isLoading)
                 }
@@ -337,6 +341,9 @@ struct AdminCatalogControlView: View {
                             Button("Retirar del catálogo",role:.destructive) { archiveItem=item }
                         }
                         LabeledContent("Estado",value:item.statusTitle)
+                        if let visibility = AdminCatalogDiscoveryStatus(rawValue: item.visibility) {
+                            LabeledContent("Visibilidad externa", value: visibility.title)
+                        }
                         LabeledContent("Origen",value:item.sourceTitle)
                         if let sku=item.sku { LabeledContent("Código",value:sku) }
                         if let unit=item.unitCode { LabeledContent("Unidad",value:unit) }

@@ -203,6 +203,97 @@ private func catalogSample(count: Int=1,more: Bool=false,start: Int=1,history: B
     }
 }
 @MainActor final class AdminCatalogControlTests: XCTestCase {
+    private func discoverySample(_ states: [String], start: Int = 1, more: Bool = false,
+                                 membership: String = "member") throws -> Data {
+        let data = try catalogSample(count: states.count, more: more, start: start)
+        var body = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        var items = try XCTUnwrap(body["items"] as? [[String: Any]])
+        for i in items.indices { items[i]["visibility"] = states[i] }
+        body["items"] = items
+        body["actorMembershipId"] = membership
+        return try JSONSerialization.data(withJSONObject: body)
+    }
+
+    func testDiscoveryQueueSelectsOnlyPendingReviewAmongAllSixStates() async throws {
+        let repository = CatalogTestRepository()
+        let states = ["PUBLIC", "ARCHIVED", "PRIVATE", "SUSPENDED_BY_PLATFORM",
+                      "PUBLIC_PENDING_REVIEW", "HIDDEN_TEMPORARILY", "PUBLIC_PENDING_REVIEW"]
+        repository.data = try discoverySample(states)
+        let model = AdminCatalogControlViewModel(repository: repository)
+        await model.load(organization: "org")
+        XCTAssertTrue(model.verified)
+        let review = AdminCatalogDiscoveryReview(items: model.items, hasMore: model.nextCursor != nil)
+        XCTAssertEqual(review.pending.map(\.id), ["item_005", "item_007"])
+        XCTAssertNil(review.emptyMessage)
+        XCTAssertFalse(review.hasMore)
+        XCTAssertEqual(Set(AdminCatalogDiscoveryStatus.allCases.map(\.rawValue)), Set(states))
+        XCTAssertEqual(Set(AdminCatalogDiscoveryStatus.allCases.map(\.title)).count, 6)
+    }
+
+    func testDiscoveryPrivatePageCanBeFollowedByPendingEntry() async throws {
+        let repository = CatalogTestRepository()
+        repository.data = try discoverySample(Array(repeating: "PRIVATE", count: 25), more: true)
+        let model = AdminCatalogControlViewModel(repository: repository)
+        await model.load(organization: "org")
+        XCTAssertEqual(model.nextCursor, "item_025")
+        let first = AdminCatalogDiscoveryReview(items: model.items, hasMore: model.nextCursor != nil)
+        XCTAssertTrue(first.pending.isEmpty)
+        XCTAssertTrue(first.hasMore)
+        XCTAssertNotEqual(first.emptyMessage, AdminCatalogDiscoveryReview(items: [], hasMore: false).emptyMessage)
+
+        repository.data = try discoverySample(["PUBLIC_PENDING_REVIEW"], start: 26)
+        await model.load(organization: "org", more: true)
+        XCTAssertTrue(model.verified)
+        let last = AdminCatalogDiscoveryReview(items: model.items, hasMore: model.nextCursor != nil)
+        XCTAssertEqual(last.pending.map(\.id), ["item_026"])
+        XCTAssertFalse(last.hasMore)
+    }
+
+    func testDiscoveryRefreshDropsResolvedItemsAndHandlesEmptyCatalogue() async throws {
+        let repository = CatalogTestRepository()
+        let model = AdminCatalogControlViewModel(repository: repository)
+        repository.data = try discoverySample(["PUBLIC_PENDING_REVIEW"])
+        await model.load(organization: "org")
+        XCTAssertEqual(AdminCatalogDiscoveryReview(items: model.items, hasMore: false).pending.count, 1)
+        for states in [["PUBLIC"], []] {
+            repository.data = try discoverySample(states)
+            await model.load(organization: "org")
+            XCTAssertTrue(model.verified)
+            let review = AdminCatalogDiscoveryReview(items: model.items, hasMore: model.nextCursor != nil)
+            XCTAssertTrue(review.pending.isEmpty)
+            XCTAssertFalse(review.hasMore)
+            XCTAssertNotNil(review.emptyMessage)
+        }
+    }
+
+    func testDiscoveryQueueClearsOnMembershipChangeOrPermissionDenial() async throws {
+        let repository = CatalogTestRepository()
+        let model = AdminCatalogControlViewModel(repository: repository)
+        repository.data = try discoverySample(Array(repeating: "PUBLIC_PENDING_REVIEW", count: 25), more: true)
+        await model.load(organization: "org")
+        XCTAssertEqual(model.items.count, 25)
+        repository.data = try discoverySample(["PUBLIC_PENDING_REVIEW"], start: 26, membership: "other")
+        await model.load(organization: "org", more: true)
+        XCTAssertFalse(model.verified)
+        XCTAssertTrue(model.items.isEmpty)
+        XCTAssertNil(model.nextCursor)
+        repository.failure = .rejected(403)
+        await model.load(organization: "org")
+        XCTAssertFalse(model.verified)
+        XCTAssertTrue(model.items.isEmpty)
+        XCTAssertNotNil(model.message)
+    }
+
+    func testDiscoveryRejectsUnrecognizedVisibilityBeforeDisplayingAQueue() async throws {
+        let repository = CatalogTestRepository()
+        repository.data = try discoverySample(["PUBLISHED_LOCALLY"])
+        let model = AdminCatalogControlViewModel(repository: repository)
+        await model.load(organization: "org")
+        XCTAssertFalse(model.verified)
+        XCTAssertTrue(model.items.isEmpty)
+        XCTAssertNotNil(model.message)
+    }
+
     private func page(_ data: Data) throws -> AdminCatalogControlPage { try JSONDecoder().decode(AdminCatalogControlPage.self,from:data) }
     private func changed(_ key: String,_ value: Any) throws -> AdminCatalogControlPage {
         var object=try XCTUnwrap(JSONSerialization.jsonObject(with:catalogSample()) as? [String:Any]);object[key]=value

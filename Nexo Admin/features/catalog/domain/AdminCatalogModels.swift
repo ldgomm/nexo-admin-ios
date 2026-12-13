@@ -729,7 +729,7 @@ struct AdminCatalogControlItem: Decodable, Equatable, Identifiable, Sendable {
               AdminCatalogControlWire.id(activityId), !activityName.isEmpty,
               branchId.map(AdminCatalogControlWire.id) ?? true, (branchId == nil) == (branchName == nil),
               AdminCatalogControlWire.day(validFrom), AdminCatalogControlWire.timestamp(updatedAt) != nil,
-              ["PRIVATE","PUBLIC_PENDING_REVIEW","PUBLIC","HIDDEN_TEMPORARILY","SUSPENDED_BY_PLATFORM","ARCHIVED"].contains(visibility),
+              AdminCatalogDiscoveryStatus(rawValue: visibility) != nil,
               sourceType != "ADOPTED" || templateReference != nil else { throw AdminCatalogControlError.invalidResponse }
         if let end=validUntil { guard AdminCatalogControlWire.day(end), end>validFrom else { throw AdminCatalogControlError.invalidResponse } }
     }
