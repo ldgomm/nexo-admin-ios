@@ -95,7 +95,7 @@ struct SalesConfirmationReceipt: Decodable, Sendable {
 
 extension AdminCustomerDirectoryClient {
     static let confirmOrderPath=path+"/sales-order-confirmation"
-    static let salesActionPaths=[confirmOrderPath,confirmOrderPath+"/preview"]
+    static let salesActionPaths=[confirmOrderPath,confirmOrderPath+"/preview",fulfilmentPath,fulfilmentPath+"/preview"]
 
     func salesCommand<Response: Decodable & Sendable>(_ path: String,_ body: [String:String],_ origin: APICommandContext,
                                                        _ key: UUID?=nil) async throws -> Response {

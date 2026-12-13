@@ -358,8 +358,8 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             default: throw APICommandError.invalidRequest
             }
         }
-        if [AdminCustomerDirectoryClient.salesOrdersPath,AdminCustomerDirectoryClient.salesLinesPath].contains(endpoint.path) {
-            let lines=endpoint.path==AdminCustomerDirectoryClient.salesLinesPath
+        if [AdminCustomerDirectoryClient.salesOrdersPath,AdminCustomerDirectoryClient.salesLinesPath,AdminCustomerDirectoryClient.salesEvidencePath].contains(endpoint.path) {
+            let lines=endpoint.path != AdminCustomerDirectoryClient.salesOrdersPath
             let parameters=endpoint.queryItems
             let names=parameters.map(\.name)
             let required=lines ? ["customer","order","version"] : ["customer"]

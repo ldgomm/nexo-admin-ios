@@ -1041,3 +1041,156 @@ extension AdminCustomerCreditTests {
     }
     #endif
 }
+
+extension AdminCustomerCreditTests {
+    private func proofFixture(_ changes: [String:Any]=[:]) -> [String:Any] {
+        let body: [String:Any]=["id":"30000000-0000-0000-0000-000000000008","checksum":String(repeating:"c",count:64),
+            "media":"application/pdf","size":321,"attachedAt":"2026-12-01T12:30:00.000001Z"]
+        return body.merging(changes) { _,v in v }
+    }
+    private func deliverySelection(_ quantity: String="1") throws -> SalesDeliverySelection {
+        let line=try JSONDecoder().decode(CustomerSalesLine.self,
+            from:JSONSerialization.data(withJSONObject:saleLine(["liveReservation":"24"])))
+        let proof=try JSONDecoder().decode(SalesOrderProof.self,from:JSONSerialization.data(withJSONObject:proofFixture()))
+        let order=try JSONDecoder().decode(CustomerSalesOrder.self,from:JSONSerialization.data(withJSONObject:saleHeader()))
+        return .init(customer:"a+b",order:order,line:line,proof:proof,quantity:quantity)
+    }
+
+    private func deliveryData(_ changes: [String:Any]=[:],proposal: [String:Any]=[:],key: UUID?=nil) throws -> Data {
+        let selected: [String:Any]=[
+            "line":"20000000-0000-0000-0000-000000000002","lineVersion":4,"number":1,"precision":0,
+            "method":"PICKUP","quantity":"1","before":"16","remaining":"15","fulfilledBefore":"8","fulfilledAfter":"9",
+            "handoff":"CUSTOMER_PICKUP","handoffStatus":"DELIVERED","unit":"EA","statusAfter":"PARTIALLY_FULFILLED",
+            "proof":proofFixture()
+        ]
+        let impact: [String:Any]=["products":1,"converted":1,"openLines":1,"issues":[],"proposal":selected.merging(proposal) { _,v in v }]
+        var body: [String:Any]=["operation":"RECORD_FULFILMENT","organizationId":"org","customer":"a+b","order":saleHeader(),
+            "impactHash":String(repeating:"a",count:64),"impact":impact]
+        if let key {
+            body["requestKey"]=key.uuidString; body["auditId"]=UUID().uuidString; body["reason"]="Retiro confirmado"
+            body["recordedAt"]="2026-12-01T14:00:22.123456Z"
+            body["result"]=["order":saleHeader(["version":6]),"fulfilment":UUID().uuidString,"handoffId":UUID().uuidString,
+                "link":UUID().uuidString,"lineVersion":5,"backordered":"15"] as [String:Any]
+        } else {
+            body["asOf"]="2026-12-01T14:00:00.123456Z";body["readOnly"]=true;body["canConfirm"]=true
+            body["reviewToken"]=String(repeating:"a",count:64)
+        }
+        return try JSONSerialization.data(withJSONObject:body.merging(changes) { _,v in v })
+    }
+
+
+    func testDeliveryProofsRejectDuplicatesForeignCustomersAndMismatchedOrderVersions() throws {
+        let input=try deliverySelection()
+        func valid(_ proofs: [[String:Any]],_ fields: [String:Any]=[:]) throws -> Bool {
+            let body: [String:Any]=["customer":"a+b","readOnly":true,"order":saleHeader(),"proofs":proofs]
+            let bytes=try JSONSerialization.data(withJSONObject:body.merging(fields) { _,v in v })
+            return try JSONDecoder().decode(SalesProofPage.self,from:bytes).valid("a+b",input.order,nil)
+        }
+        XCTAssertTrue(try valid([proofFixture()]))
+        XCTAssertFalse(try valid([proofFixture(),proofFixture()]))
+        XCTAssertFalse(try valid([proofFixture(["media":"text/html"])]))
+        XCTAssertFalse(try valid([proofFixture(["checksum":"unverified"])]))
+        XCTAssertFalse(try valid([proofFixture()],["customer":"foreign"]))
+        XCTAssertFalse(try valid([proofFixture()],["order":saleHeader(["version":6])]))
+        XCTAssertFalse(try valid([proofFixture()],["nextCursor":input.proof.id.uuidString]))
+    }
+
+    func testDeliveryReviewMatchesTheExactRemainingUnitsStatusAndEvidence() throws {
+        let input=try deliverySelection(),origin=CreditHTTP().scope
+        for quantity in ["1e1","0","-1","16.000000000001","1.20"] {
+            XCTAssertFalse(try deliverySelection(quantity).eligible)
+        }
+        func valid(_ values: [String:Any]) throws -> Bool {
+            try JSONDecoder().decode(SalesDeliveryReview.self,from:deliveryData(proposal:values)).valid(input,origin)
+        }
+        XCTAssertTrue(try valid([:]))
+        for change: [String:Any] in [["lineVersion":3],["number":2],["quantity":"2"],["remaining":"15.000000000001"],
+            ["statusAfter":"FULFILLED"],["handoffStatus":"REQUESTED"],["unit":"BOX"],["fulfilledAfter":"8"],
+            ["method":"SERVICE"],["proof":proofFixture(["id":UUID().uuidString])]] {
+            XCTAssertFalse(try valid(change))
+        }
+    }
+
+    func testDeliveryReceiptMustMatchTheSelectedProofAndRetainTheOrderTerms() throws {
+        let input=try deliverySelection(),origin=CreditHTTP().scope,key=UUID()
+        let review=try JSONDecoder().decode(SalesDeliveryReview.self,from:deliveryData())
+        let intent=SalesDeliveryIntent(origin:origin,selection:input,review:review,key:key,reason:"Retiro confirmado")
+        let receipt=try JSONDecoder().decode(SalesDeliveryReceipt.self,from:deliveryData(key:key))
+        XCTAssertTrue(receipt.valid(intent))
+        for change: [String:Any] in [["requestKey":UUID().uuidString],["customer":"else"],["reason":"Cambio"],
+            ["order":saleHeader(["days":0])],["impactHash":String(repeating:"d",count:64)]] {
+            let corrupt=try JSONDecoder().decode(SalesDeliveryReceipt.self,from:deliveryData(change,key:key))
+            XCTAssertFalse(corrupt.valid(intent))
+        }
+    }
+
+
+    #if canImport(UIKit)
+    func testDeliveryTransportRechecksEvidenceAndRetainsTheSameIntentAfterNetworkLoss() async throws {
+        let (host,session,network)=try policyConnection()
+        defer { RegistrationURLProtocol.install(host,nil); session.invalidateAndCancel() }
+        let input=try deliverySelection(), origin=try network.currentReadContext()
+        let client=AdminCustomerDirectoryClient(apiClient:network),model=SalesDeliveryModel()
+        let route=AdminCustomerDirectoryClient.fulfilmentPath
+        let proofs=try JSONSerialization.data(withJSONObject:["customer":"a+b","readOnly":true,"order":saleHeader(),
+            "proofs":[proofFixture()]] as [String:Any])
+        let documents=AdminCustomerDirectoryClient.salesEvidencePath
+        RegistrationURLProtocol.install(host) { req in
+            XCTAssertEqual(req.httpMethod,"GET")
+            XCTAssertEqual(req.url?.path,documents)
+            XCTAssertEqual(req.url?.query,"customer=a%2Bb&order=10000000-0000-0000-0000-000000000001&version=5")
+            XCTAssertEqual(req.value(forHTTPHeaderField:"X-Organization-Id"),"org")
+            XCTAssertEqual(req.cachePolicy,.reloadIgnoringLocalCacheData)
+            XCTAssertNil(req.value(forHTTPHeaderField:"Idempotency-Key"))
+            return (200,proofs)
+        }
+        await model.load(input.customer,input.order,nil,origin,client)
+        XCTAssertEqual(model.page?.proofs,[input.proof])
+        let review=try deliveryData()
+        RegistrationURLProtocol.install(host) { req in
+            XCTAssertEqual(req.httpMethod,"POST")
+            XCTAssertEqual(req.url?.path,route+"/preview")
+            XCTAssertNil(req.url?.query)
+            XCTAssertNil(req.value(forHTTPHeaderField:"Idempotency-Key"))
+            return (200,review)
+        }
+        await model.preview(input,origin,client)
+        XCTAssertEqual(model.review?.impact.proposal.remaining,"15")
+        RegistrationURLProtocol.install(host) { req in
+            XCTAssertEqual(req.url?.path,route)
+            XCTAssertNotNil(req.value(forHTTPHeaderField:"Idempotency-Key"))
+            throw URLError(.networkConnectionLost)
+        }
+        await model.confirm("Retiro confirmado",origin,client)
+        let pending=try XCTUnwrap(model.pending)
+        model.clear()
+        XCTAssertEqual(model.pending?.key,pending.key)
+        XCTAssertEqual(pending.fields["quantity"],"1"); XCTAssertEqual(pending.fields["method"],"PICKUP")
+        XCTAssertEqual(pending.fields["evidence"],input.proof.id.uuidString.lowercased())
+        let receipt=try deliveryData(key:pending.key)
+        RegistrationURLProtocol.install(host) { req in
+            XCTAssertEqual(req.url?.path,route)
+            XCTAssertEqual(req.value(forHTTPHeaderField:"Idempotency-Key"),pending.key.uuidString.lowercased())
+            return (200,receipt)
+        }
+        await model.confirm("Otro texto",origin,client)
+        XCTAssertNil(model.pending)
+        XCTAssertEqual(model.receipt?.reason,"Retiro confirmado")
+        XCTAssertEqual(model.receipt?.result.backordered,"15")
+    }
+    #endif
+
+    func testDeliveryProofPageRejectsAnOrganizationChangeWhileReading() async throws {
+        let http=CreditHTTP(),client=AdminCustomerDirectoryClient(apiClient:http)
+        let item=try deliverySelection()
+        http.data=try JSONSerialization.data(withJSONObject:[
+            "customer":item.customer,"readOnly":true,"order":saleHeader(),"proofs":[proofFixture()]
+        ] as [String:Any])
+        http.switchAfter=true
+        do { _=try await client.orderProofs(item.customer,item.order,nil,http.scope); XCTFail() }
+        catch { XCTAssertTrue(error is APICommandError) }
+        XCTAssertEqual(http.calls.count,1)
+        do { _=try await client.orderProofs(item.customer,item.order,nil,http.scope); XCTFail() } catch {}
+        XCTAssertEqual(http.calls.count,1)
+    }
+}
