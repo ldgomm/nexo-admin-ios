@@ -86,6 +86,14 @@ struct CustomerOrderLinesView: View {
             if query.active {
                 if let result,result.cursor==query.after,result.customer==reference,result.order==order {
                     orderSummary
+                    if order.status == .approved && query.after==nil {
+                        Section("Confirmación") {
+                            NavigationLink("Revisar para confirmar") {
+                                AdminSalesConfirmationView(reference:reference,order:order,origin:origin,client:client)
+                                    .id([reference,origin.organizationId,origin.userId,origin.sessionId,order.id.uuidString,String(order.version)])
+                            }
+                        }
+                    }
                     if order.lines==0 { Text("El pedido aún no tiene líneas.") }
                     ForEach(result.lines) { value in line(value) }
                     if let next=result.nextCursor { Button("Líneas siguientes") { cursors.append(next) } }

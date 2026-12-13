@@ -916,3 +916,128 @@ extension AdminCustomerCreditTests {
     }
     #endif
 }
+
+extension AdminCustomerCreditTests {
+    private func confirmHeader(_ changes: [String:Any]=[:]) -> [String:Any] {
+        saleHeader(["status":"APPROVED","version":2].merging(changes) { _,b in b })
+    }
+    private func confirmExpected() throws -> CustomerSalesOrder {
+        try JSONDecoder().decode(CustomerSalesOrder.self,from:JSONSerialization.data(withJSONObject:confirmHeader()))
+    }
+    private func confirmData(key: UUID?=nil,values: [String:Any]=[:]) throws -> Data {
+        var row: [String:Any]=[
+            "operation":"CONFIRM_ORDER","organizationId":"org","customer":"a+b","order":confirmHeader(),
+            "impact":["products":1,"converted":1,"openLines":1,"issues":[]] as [String:Any],
+            "impactHash":String(repeating:"a",count:64)
+        ]
+        if let key {
+            row["requestKey"]=key.uuidString; row["auditId"]=UUID().uuidString
+            row["recordedAt"]="2026-12-01T13:01:00.123456Z"; row["reason"]="Verificado"
+            row["result"]=["order":confirmHeader(["version":3,"status":"CONFIRMED"])]
+        } else {
+            row["asOf"]="2026-12-01T13:00:00.123456Z"
+            row["readOnly"]=true;row["canConfirm"]=true;row["reviewToken"]=String(repeating:"b",count:64)
+        }
+        return try JSONSerialization.data(withJSONObject:row.merging(values) { _,v in v })
+    }
+
+    func testOrderConfirmationCannotOfferAnActionForAnInvalidOrBlockedPreview() throws {
+        let expected=try confirmExpected(), origin=CreditHTTP().scope
+        func preview(_ fields: [String:Any]) throws -> SalesConfirmationPreview {
+            try JSONDecoder().decode(SalesConfirmationPreview.self,from:confirmData(values:fields))
+        }
+        XCTAssertTrue(try preview([:]).valid("a+b",expected,origin))
+        let blocked: [String:Any]=["products":1,"openLines":1,"converted":1,"issues":["INVENTORY"]]
+        for fields: [String:Any] in [["operation":"APPROVE"],["customer":"other"],["organizationId":"new"],
+            ["order":confirmHeader(["version":3])],["reviewToken":NSNull()],["readOnly":false],["canConfirm":false],
+            ["impact":blocked],["impactHash":"1"],["asOf":"later"]] {
+            XCTAssertFalse(try preview(fields).valid("a+b",expected,origin))
+        }
+        let held=try preview(["canConfirm":false,"reviewToken":NSNull(),"impact":blocked])
+        XCTAssertTrue(held.valid("a+b",expected,origin)); XCTAssertFalse(held.canConfirm)
+        for text in ["", "ab", " ok", "reason ", "bad\nline",String(repeating:"u",count:501)] {
+            XCTAssertFalse(SalesActionWire.reason(text))
+        }
+    }
+
+    func testOrderConfirmationReceiptPreservesCurrencyTermsReasonAndOrderVersion() throws {
+        let origin=CreditHTTP().scope,key=UUID()
+        let preview=try JSONDecoder().decode(SalesConfirmationPreview.self,from:confirmData())
+        let intent=SalesConfirmationIntent(origin:origin,review:preview,reason:"Verificado",key:key)
+        func valid(_ fields: [String:Any]) throws -> Bool {
+            try JSONDecoder().decode(SalesConfirmationReceipt.self,from:confirmData(key:key,values:fields)).valid(intent)
+        }
+        XCTAssertTrue(try valid([:]))
+        XCTAssertFalse(try valid(["requestKey":UUID().uuidString]))
+        XCTAssertFalse(try valid(["reason":"Otro"]))
+        XCTAssertFalse(try valid(["recordedAt":"2026-12-01T12:00:00.123456Z"]))
+        for fields: [String:Any] in [["currency":"EUR"],["version":4],["status":"APPROVED"],["terms":"NET60"],["amount":"1"]] {
+            let result=confirmHeader((["status":"CONFIRMED","version":3] as [String:Any]).merging(fields) { _,v in v })
+            XCTAssertFalse(try valid(["result":["order":result]]))
+        }
+    }
+
+    #if canImport(UIKit)
+    func testOrderConfirmationKeepsOneIdempotencyKeyAndReasonAfterAnUncertainResponse() async throws {
+        let (host,session,network)=try policyConnection()
+        defer { RegistrationURLProtocol.install(host,nil); session.invalidateAndCancel() }
+        let origin=try network.currentReadContext(), order=try confirmExpected()
+        let client=AdminCustomerDirectoryClient(apiClient:network),model=SalesConfirmationModel()
+        let path=AdminCustomerDirectoryClient.confirmOrderPath,review=try confirmData()
+        RegistrationURLProtocol.install(host) { req in
+            XCTAssertEqual(req.httpMethod,"POST")
+            XCTAssertEqual(req.url?.path,path+"/preview")
+            XCTAssertNil(req.url?.query)
+            XCTAssertEqual(req.value(forHTTPHeaderField:"X-Organization-Id"),"org")
+            XCTAssertNil(req.value(forHTTPHeaderField:"Idempotency-Key"))
+            XCTAssertEqual(req.cachePolicy,.reloadIgnoringLocalCacheData)
+            return (200,review)
+        }
+        await model.load("a+b",order,origin,client)
+        XCTAssertEqual(model.review?.order,order)
+        await model.confirm(reason:" ?",origin:origin,client:client)
+        XCTAssertNil(model.pending)
+        RegistrationURLProtocol.install(host) { request in
+            XCTAssertEqual(request.url?.path,path)
+            XCTAssertNotNil(request.value(forHTTPHeaderField:"Idempotency-Key"))
+            throw URLError(.networkConnectionLost)
+        }
+        await model.confirm(reason:"Verificado",origin:origin,client:client)
+        let saved=try XCTUnwrap(model.pending)
+        model.resetReview()
+        XCTAssertEqual(model.pending?.key,saved.key)
+        XCTAssertEqual(saved.body["customerBase64"],Data("a+b".utf8).base64EncodedString())
+        let different=APICommandContext(organizationId:origin.organizationId,userId:origin.userId,sessionId:"other")
+        await model.confirm(reason:"Otro",origin:different,client:client)
+        XCTAssertNil(model.receipt)
+        let data=try confirmData(key:saved.key)
+        RegistrationURLProtocol.install(host) { request in
+            XCTAssertEqual(request.value(forHTTPHeaderField:"Idempotency-Key"),saved.key.uuidString.lowercased())
+            XCTAssertEqual(request.url?.path,path)
+            XCTAssertNil(request.url?.query)
+            return (200,data)
+        }
+        await model.confirm(reason:"Otro",origin:origin,client:client)
+        XCTAssertEqual(model.receipt?.result.order.status,.confirmed)
+        XCTAssertEqual(model.receipt?.requestKey,saved.key)
+        XCTAssertNil(model.pending)
+    }
+
+    func testOrderConfirmationTransportRejectsMissingContextKeysAndBranchOverrides() async throws {
+        let (host,session,network)=try policyConnection()
+        defer { RegistrationURLProtocol.install(host,nil); session.invalidateAndCancel() }
+        let origin=try network.currentReadContext()
+        let path=AdminCustomerDirectoryClient.confirmOrderPath
+        RegistrationURLProtocol.install(host) { _ in XCTFail("Unexpected network call"); throw URLError(.badURL) }
+        for attempt in 0..<5 {
+            let key=attempt==0 ? nil : UUID().uuidString.lowercased()
+            var endpoint=APIEndpoint(path:attempt==1 ? path+"/preview" : path,method:attempt==4 ? .get : .post,
+                                     requiresOrganization:true,idempotencyKey:key)
+            if attempt != 2 { endpoint.customerMatchContext=origin }
+            if attempt==3 { endpoint.branchId="foreign" }
+            do { let _: SalesConfirmationReceipt=try await network.send(endpoint,body:["order":"x"]); XCTFail() }
+            catch { XCTAssertEqual(error as? APICommandError,.invalidRequest) }
+        }
+    }
+    #endif
+}

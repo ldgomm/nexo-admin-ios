@@ -420,13 +420,23 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             else { throw APICommandError.invalidRequest }
             try context.validate(tokens:requestTokens,organizationId:selectedOrganization)
         }
+        let salesAction=AdminCustomerDirectoryClient.salesActionPaths.contains(endpoint.path)
+        let salesPreview=salesAction && endpoint.path.hasSuffix("/preview")
+        if salesAction {
+            guard endpoint.customerMatchContext != nil, endpoint.customerImportContext == nil,
+                  endpoint.warehouseCommandContext == nil else { throw APICommandError.invalidRequest }
+            if let key=endpoint.idempotencyKey, UUID(uuidString:key)?.uuidString.lowercased() != key {
+                throw APICommandError.invalidRequest
+            }
+        }
         if let context = endpoint.customerMatchContext {
-            guard [AdminCustomerDirectoryClient.separatePath,AdminCustomerDirectoryClient.mergePath,AdminCustomerDirectoryClient.statusPath,AdminCustomerDirectoryClient.detailsPath,AdminCustomerDirectoryClient.orderLimitPath,AdminCustomerDirectoryClient.orderTermsPath].contains(endpoint.path), endpoint.method == .post, body != nil,
+            guard salesAction || [AdminCustomerDirectoryClient.separatePath,AdminCustomerDirectoryClient.mergePath,AdminCustomerDirectoryClient.statusPath,AdminCustomerDirectoryClient.detailsPath,AdminCustomerDirectoryClient.orderLimitPath,AdminCustomerDirectoryClient.orderTermsPath].contains(endpoint.path), endpoint.method == .post, body != nil,
                   endpoint.requiresAuth, endpoint.requiresOrganization, endpoint.headers.isEmpty, endpoint.queryItems.isEmpty,
                   endpoint.branchId == nil, endpoint.catalogRevision == nil, endpoint.readContext == nil,
                   endpoint.inventoryAdjustmentContext == nil, endpoint.supplierRegistrationContext == nil,
                   endpoint.supplierChangeContext == nil, endpoint.bodylessCommandContext == nil,
-                  endpoint.idempotencyKey.flatMap(UUID.init(uuidString:)) != nil else { throw APICommandError.invalidRequest }
+                  salesPreview ? endpoint.idempotencyKey == nil : endpoint.idempotencyKey.flatMap(UUID.init(uuidString:)) != nil
+            else { throw APICommandError.invalidRequest }
             try context.validate(tokens:requestTokens,organizationId:selectedOrganization)
         }
         if let context = endpoint.supplierChangeContext {
