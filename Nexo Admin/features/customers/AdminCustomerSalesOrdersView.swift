@@ -156,6 +156,13 @@ struct CustomerOrderLinesView: View {
                 LabeledContent("Cumplimiento documentado",value:value.documented)
                 Text("Revisa la diferencia con los comprobantes.").foregroundStyle(.orange)
             }
+            if value.kind == .product {
+                NavigationLink("Envíos y comprobantes") {
+                    SalesShipmentsView(reference:reference,order:order,line:value,origin:origin,client:client)
+                        .id([origin.organizationId,origin.userId,origin.sessionId,order.id.uuidString,value.id.uuidString,
+                             String(order.version),String(value.version)])
+                }
+            }
             if value.shipmentsPending>0 { LabeledContent("Envíos sin entrega confirmada",value:String(value.shipmentsPending)) }
             if value.shipmentsDelivered>0 { LabeledContent("Envíos entregados",value:String(value.shipmentsDelivered)) }
             if value.pickups>0 { LabeledContent("Retiros",value:String(value.pickups)) }

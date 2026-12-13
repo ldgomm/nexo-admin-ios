@@ -1194,3 +1194,86 @@ extension AdminCustomerCreditTests {
         XCTAssertEqual(http.calls.count,1)
     }
 }
+
+extension AdminCustomerCreditTests {
+    private func shipmentRecord(_ changes: [String:Any]=[:]) -> [String:Any] {
+        let row: [String:Any]=["id":"40000000-0000-0000-0000-000000000003","quantity":"5",
+            "recordedAt":"2026-12-01T13:00:00.000001Z","status":"DELIVERED","handoff":"REQUESTED",
+            "shipment":"SH-13","delivery":"DL-5","scheduledAt":"2026-12-01T15:00:00.000001Z",
+            "deliveredAt":"2026-12-01T15:10:00.000001Z"]
+        return row.merging(changes) { _,value in value }
+    }
+    private func shipmentData(_ changes: [String:Any]=[:]) throws -> Data {
+        let row: [String:Any]=["order":saleHeader(),"customer":"a+b","readOnly":true,
+           "line":"20000000-0000-0000-0000-000000000002","lineVersion":4,"shipments":[shipmentRecord()]]
+        return try JSONSerialization.data(withJSONObject:row.merging(changes) { _,new in new })
+    }
+
+    func testShipmentStatusDistinguishesTheRequestFromTheVerifiedDelivery() throws {
+        func read(_ changes: [String:Any]) throws -> OrderShipment {
+            try JSONDecoder().decode(OrderShipment.self,from:JSONSerialization.data(withJSONObject:shipmentRecord(changes)))
+        }
+        let row=try read([:])
+        XCTAssertTrue(row.valid); XCTAssertEqual(row.handoff,"REQUESTED"); XCTAssertEqual(row.status,.delivered)
+        let unknown: [String:Any]=["status":"UNLINKED","shipment":NSNull(),"delivery":NSNull(),
+            "scheduledAt":NSNull(),"deliveredAt":NSNull()]
+        XCTAssertTrue(try read(unknown).valid)
+        XCTAssertTrue(try read(["status":"REVIEW","deliveredAt":NSNull()]).valid)
+        for changes: [String:Any] in [["status":"SCHEDULED"],["quantity":"0"],["deliveredAt":NSNull()],["handoff":"FAILED"],
+            ["delivery":NSNull()],["handoff":"UNKNOWN"],["scheduledAt":"yesterday"],["status":"UNLINKED","deliveredAt":NSNull()]] {
+            XCTAssertFalse(try read(changes).valid)
+        }
+    }
+
+    func testShipmentPagingRequiresTheSameOrderLineCustomerAndUniqueRecords() throws {
+        let value=try deliverySelection()
+        func valid(_ fields: [String:Any]) throws -> Bool {
+            try JSONDecoder().decode(SalesShipmentsPage.self,from:shipmentData(fields)).valid("a+b",value.order,value.line,nil)
+        }
+        XCTAssertTrue(try valid([:]))
+        XCTAssertTrue(try valid(["shipments":[]]))
+        for fields: [String:Any] in [["order":saleHeader(["version":6])],["line":UUID().uuidString],
+            ["lineVersion":5],["customer":"foreign"],["readOnly":false],["nextCursor":UUID().uuidString],
+            ["shipments":[shipmentRecord(),shipmentRecord()]]] { XCTAssertFalse(try valid(fields)) }
+    }
+
+    func testShipmentReadsDiscardAResponseAfterAnAccountChange() async throws {
+        let input=try deliverySelection(),http=CreditHTTP()
+        let client=AdminCustomerDirectoryClient(apiClient:http)
+        http.data=try shipmentData()
+        http.switchAfter=true
+        do { _=try await client.orderShipments(input.customer,input.order,input.line,nil,http.scope); XCTFail() }
+        catch { XCTAssertTrue(error is APICommandError) }
+        do { _=try await client.orderShipments(input.customer,input.order,input.line,nil,http.scope); XCTFail() } catch {}
+        XCTAssertEqual(http.calls.count,1)
+    }
+
+    #if canImport(UIKit)
+    func testShipmentReadTransportRejectsOverridesAndStaleVersionsBeforeSending() async throws {
+        let (host,session,network)=try policyConnection()
+        defer { RegistrationURLProtocol.install(host,nil); session.invalidateAndCancel() }
+        let input=try deliverySelection(),origin=try network.currentReadContext()
+        let route=AdminCustomerDirectoryClient.salesShipmentsPath
+        let body=try shipmentData()
+        RegistrationURLProtocol.install(host) { req in
+            XCTAssertEqual(req.httpMethod,"GET")
+            XCTAssertEqual(req.url?.path,route)
+            XCTAssertEqual(req.url?.query,"customer=a%2Bb&order=10000000-0000-0000-0000-000000000001&version=5&line=20000000-0000-0000-0000-000000000002&lineVersion=4")
+            XCTAssertNil(req.value(forHTTPHeaderField:"Idempotency-Key"))
+            XCTAssertNil(req.httpBody)
+            XCTAssertEqual(req.cachePolicy,.reloadIgnoringLocalCacheData)
+            return (200,body)
+        }
+        let client=AdminCustomerDirectoryClient(apiClient:network)
+        _=try await client.orderShipments(input.customer,input.order,input.line,nil,origin)
+        for value in ["04","0","-1","4.0"] {
+            let items=[URLQueryItem(name:"customer",value:"a+b"),.init(name:"order",value:input.order.id.uuidString.lowercased()),
+                .init(name:"version",value:"5"),.init(name:"line",value:input.line.id.uuidString.lowercased()),.init(name:"lineVersion",value:value)]
+            var endpoint=APIEndpoint(path:route,method:.get,queryItems:items,requiresOrganization:true)
+            endpoint.readContext=origin
+            do { let _: SalesShipmentsPage=try await network.send(endpoint); XCTFail() }
+            catch { XCTAssertEqual(error as? APICommandError,.invalidRequest) }
+        }
+    }
+    #endif
+}
