@@ -1779,3 +1779,64 @@ extension AdminInventoryViewModelTests {
         XCTAssertThrowsError(try refusal.validate(outcome:rejected))
     }
 }
+
+extension AdminInventoryViewModelTests {
+    private func setupStockProduct(_ version: Int=4) -> SetupStockProduct {
+        SetupStockProduct(itemId:"item_1",expectedVersion:version,name:"Café",itemType:"PRODUCT",sourceType:"MANUAL",
+            activityId:"act_1",status:"ACTIVE",unitCode:"kg",unitName:"Kilogramo",unitVersion:1,scale:3)
+    }
+    private func setupWarehouse(_ id: String="wh_1",_ branch: String="br_1") -> SetupStockWarehouse {
+        SetupStockWarehouse(id:id,name:"Bodega",version:1,branchId:branch,branchName:"Centro",branchDefault:false)
+    }
+    private func setupImpact(threshold: String="1.25",initial: String="0",negative: Bool=false,
+            movement: Bool=false,existing: Bool=false) -> InventoryProductSetup {
+        .init(itemId:"item_1",product:setupStockProduct(),warehouse:setupWarehouse(),threshold:threshold,valuation:.average,
+              tracking:true,allowNegative:negative,blockInsufficient:true,stockStatus:"OUT_OF_STOCK",initialQuantity:initial,
+              createsMovement:movement,changesExistingBalance:existing)
+    }
+
+    func testInventorySetupDirectoryRequiresDistinctScopedRowsAndAnExplicitlyEmptyBlockedResult() throws {
+        let item=countItem()
+        func page(_ rows: [SetupStockWarehouse],_ block: InventorySetupPage.Block?=nil,_ next: String?=nil) -> InventorySetupPage {
+            .init(itemId:item.id,product:setupStockProduct(),blocked:block,after:"",warehouses:rows,next:next)
+        }
+        try page([setupWarehouse(),setupWarehouse("wh_2")]).validate(item:item,cursor:"")
+        try page([],.configured).validate(item:item,cursor:"")
+        for invalid in [page([setupWarehouse(),setupWarehouse()]),page([setupWarehouse("wh_2"),setupWarehouse()]),
+                        page([setupWarehouse("wh_3","br_2")]),page([setupWarehouse()],.configured),
+                        page([setupWarehouse()],.unit),page([setupWarehouse()],nil,"wh_1")] {
+            XCTAssertThrowsError(try invalid.validate(item:item,cursor:""))
+        }
+        XCTAssertThrowsError(try page([]).validate(item:item,cursor:"wh_0"))
+        XCTAssertThrowsError(try setupStockProduct(5).validate(item,ready:true))
+    }
+
+    func testInventorySetupCannotSupplyAnOpeningQuantityAllowOverdraftOrModifyExistingBalances() throws {
+        let item=countItem(); let valid=setupImpact()
+        try valid.validate(item:item,at:Date())
+        XCTAssertEqual(valid.input,["expectedVersion":"4","unitVersion":"1","warehouseId":"wh_1","warehouseVersion":"1",
+                                    "threshold":"1.25","valuation":"AVERAGE_COST_LIGHT"])
+        for value in [setupImpact(threshold:"1.0001"),setupImpact(threshold:"-1"),setupImpact(initial:"1"),
+                      setupImpact(negative:true),setupImpact(movement:true),setupImpact(existing:true)] {
+            XCTAssertThrowsError(try value.validate(item:item,at:Date()))
+        }
+        for value in ["0","0.001","12345678901234567890123456.123"] {
+            try setupImpact(threshold:value).validate(item:item,at:Date())
+        }
+    }
+
+    func testInventorySetupReceiptNeedsDistinctIdentifiersNoMovementsAndSaleBlocked() throws {
+        let effect=setupImpact()
+        let id=UUID().uuidString.lowercased()
+        func event(_ available: String="0", _ movement: Bool=false, _ sale: Bool=false,
+                   version: Int=1, duplicate: Bool=false) -> InventoryProductSetup.Outcome {
+            .init(policyId:id,balanceId:duplicate ? id : UUID().uuidString.lowercased(),revisionId:UUID().uuidString.lowercased(),
+                policyVersion:1,balanceVersion:version,appliedAt:countDate,available:available,stockStatus:"OUT_OF_STOCK",
+                movementCreated:movement,saleAllowed:sale)
+        }
+        XCTAssertNoThrow(try effect.validate(outcome:event()))
+        for bad in [event("1"),event("0",true),event("0",false,true),event(version:2),event(duplicate:true)] {
+            XCTAssertThrowsError(try effect.validate(outcome:bad))
+        }
+    }
+}

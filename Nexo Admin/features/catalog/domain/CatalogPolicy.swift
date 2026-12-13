@@ -14,6 +14,8 @@ enum CatalogPolicyPath: String, Codable, Sendable {
     case countContext = "count-context"
     case physicalCount = "physical-count"
     case importActivation = "import-activation"
+    case inventorySetupContext = "inventory-setup-context"
+    case inventorySetup = "inventory-setup"
 }
 enum CatalogPolicyOperation: String, Sendable {
     case review = "previews", confirm = "confirmations", history
