@@ -320,8 +320,14 @@ struct AdminBusinessHomeView: View {
                         AdminProcurementHomeView(
                             foundationRepository: foundationRepository,
                             procurementRepository: procurementRepository,
-                            permissions: sessionStore.effectivePermissions
+                            permissions: sessionStore.effectivePermissions,
+                            expected: APICommandContext(organizationId: sessionStore.activeOrganization?.id ?? "",
+                                userId: sessionStore.currentUser?.id ?? "", sessionId: sessionStore.currentSession?.id ?? "")
                         )
+                        .id((sessionStore.activeOrganization?.id ?? "") + "|" +
+                            (sessionStore.currentUser?.id ?? "") + "|" +
+                            (sessionStore.currentSession?.id ?? "") + "|" +
+                            sessionStore.effectivePermissions.sorted().joined(separator: ","))
                     }
                 }
 

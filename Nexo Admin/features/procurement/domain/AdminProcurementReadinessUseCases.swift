@@ -460,9 +460,12 @@ struct AdminProcurementReadinessEvaluator: Sendable {
         foundation: AdminFoundationSnapshot
     ) -> (ready: Bool, problems: [String]) {
         let normalized = code.nexoNormalizedKey
-        let module = foundation.modules.first { $0.code.nexoNormalizedKey == normalized }
-        let readiness = foundation.readiness.first { $0.code.nexoNormalizedKey == normalized }
-        let active = foundation.context.activeModules.contains { $0.nexoNormalizedKey == normalized } || module?.active == true
+        let modules = foundation.modules.filter { $0.code.nexoNormalizedKey == normalized }
+        let states = foundation.readiness.filter { $0.code.nexoNormalizedKey == normalized }
+        let module = modules.first
+        let readiness = states.first
+        let active = foundation.context.activeModuleSet.contains(code) && modules.count == 1 && states.count == 1 &&
+            module?.active == true && readiness?.active == true
         let problems = (module?.blockedReasons ?? []) +
             (readiness?.missingDependencies ?? []) +
             (readiness?.blockers ?? [])

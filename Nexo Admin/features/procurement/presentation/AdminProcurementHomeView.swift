@@ -9,7 +9,79 @@
 
 import SwiftUI
 
+/// The role in memory and the selected organisation's current context must both permit an action.
+enum AdminPurchasingEntry: Equatable {
+    case checking
+    case unavailable
+    case inactive
+    case ready(permissions: Set<String>, reports: Bool)
+
+    static func checked(_ context: AdminBusinessContext, expected: APICommandContext, after: APICommandContext?,
+                        permissions: Set<String>) -> Self {
+        guard !expected.organizationId.isEmpty, !expected.sessionId.isEmpty, !expected.userId.isEmpty,
+              expected == after, context.organization.id == expected.organizationId, context.user.id == expected.userId
+        else { return .unavailable }
+        guard context.activeModuleSet.contains("module.purchases") else { return .inactive }
+        let current = context.effectivePermissions
+        let allowed: Set<String>
+        if permissions.contains(PermissionCatalog.all) { allowed = current }
+        else if current.contains(PermissionCatalog.all) { allowed = permissions }
+        else { allowed = permissions.intersection(current) }
+        return .ready(permissions: allowed, reports: context.activeModuleSet.contains("core.reports"))
+    }
+}
+
 struct AdminProcurementHomeView: View {
+    let foundationRepository: any AdminFoundationRepository
+    let procurementRepository: any AdminProcurementRepository
+    let permissions: Set<String>
+    let expected: APICommandContext
+    @State private var entry = AdminPurchasingEntry.checking
+    @State private var revision = UUID()
+
+    var body: some View {
+        Group {
+            switch entry {
+            case .checking:
+                ProgressView("Comprobando compras…")
+            case .inactive, .unavailable:
+                VStack(spacing: 16) {
+                    Image(systemName: "shippingbox").font(.largeTitle).foregroundStyle(.secondary)
+                    Text(entry == .inactive ? "Compras no está activo" : "No se pudo verificar el acceso")
+                        .font(.headline)
+                    Text(entry == .inactive
+                        ? "Comprueba que el negocio seleccionado tenga el módulo de compras activo."
+                        : "Revisa tu sesión y el negocio seleccionado antes de continuar.")
+                        .foregroundStyle(.secondary)
+                    Button("Volver a consultar") { revision = UUID() }.buttonStyle(.bordered)
+                }
+                .multilineTextAlignment(.center)
+                .padding()
+            case let .ready(allowed, reports):
+                AdminPurchasingControls(reportsActive: reports, foundationRepository: foundationRepository,
+                    procurementRepository: procurementRepository, permissions: allowed)
+            }
+        }
+        .navigationTitle("Compras y proveedores")
+        .task(id: revision) {
+            let request = revision
+            entry = .checking
+            do {
+                guard try procurementRepository.supplierReadContext() == expected else { throw APICommandError.contextChanged }
+                let context = try await foundationRepository.getBusinessContext(branchId: nil)
+                guard !Task.isCancelled, request == revision else { return }
+                entry = AdminPurchasingEntry.checked(context, expected: expected,
+                    after: try procurementRepository.supplierReadContext(), permissions: permissions)
+            } catch {
+                guard !Task.isCancelled, request == revision else { return }
+                entry = .unavailable
+            }
+        }
+    }
+}
+
+private struct AdminPurchasingControls: View {
+    let reportsActive: Bool
     let foundationRepository: any AdminFoundationRepository
     let procurementRepository: any AdminProcurementRepository
     let permissions: Set<String>
@@ -147,7 +219,7 @@ struct AdminProcurementHomeView: View {
                             }
                         }
 
-                        if AdminProcurementExportAccess.canViewCatalog(permissions) {
+                        if reportsActive && AdminProcurementExportAccess.canViewCatalog(permissions) {
                             NexoAdminUXNavigationTile(
                                 title: "Exportaciones operativas",
                                 subtitle: "Descargar los nueve reportes reconciliados publicados por el catálogo backend.",
@@ -191,7 +263,6 @@ struct AdminProcurementHomeView: View {
             .padding(16)
         }
         .background(Color(.systemGroupedBackground))
-        .navigationTitle("Compras y proveedores")
     }
 
     private var canAccessAnySurface: Bool {
@@ -202,7 +273,7 @@ struct AdminProcurementHomeView: View {
             || AdminPayableAccess.canEnter(permissions)
             || AdminSupplierPaymentAccess.canView(permissions)
             || AdminSupplierStatementAccess.canView(permissions)
-            || AdminProcurementExportAccess.canViewCatalog(permissions)
+            || (reportsActive && AdminProcurementExportAccess.canViewCatalog(permissions))
             || AdminProcurementReadinessAccess.allows(permissions)
     }
 }

@@ -166,3 +166,81 @@ class AdminProcurementReadinessEvaluatorTests: XCTestCase {
         ).execute()
     }
 }
+
+extension AdminProcurementReadinessEvaluatorTests {
+    private var procurementOrigin: APICommandContext {
+        APICommandContext(organizationId: "org_1", userId: "usr_1", sessionId: "ses_1")
+    }
+
+    private func purchaseContext(_ modules: [String], _ grants: Set<String>) -> AdminBusinessContext {
+        let context = AdminFoundationTestRepository.procurementReady().contextResult
+        return AdminBusinessContext(user: context.user, organization: context.organization, branches: context.branches,
+            activeBranchId: context.activeBranchId, activities: context.activities, activeModules: modules,
+            effectivePermissions: grants, catalogRevision: context.catalogRevision,
+            taxConfigurationRevision: context.taxConfigurationRevision, realtime: context.realtime)
+    }
+
+    func testPurchasingControlsRequireTheCurrentOrganisationUserSessionAndModule() {
+        let origin = procurementOrigin
+        let grants: Set<String> = [PermissionCatalog.all]
+        for codes in [[], ["core.reports"], ["module.purchases.old"], ["module.purchases "]] {
+            XCTAssertEqual(AdminPurchasingEntry.checked(purchaseContext(codes, grants), expected: origin,
+                after: origin, permissions: grants), .inactive)
+        }
+        let context = purchaseContext(["module.purchases"], grants)
+        for changed in [APICommandContext(organizationId: "org_2", userId: "usr_1", sessionId: "ses_1"),
+                        APICommandContext(organizationId: "org_1", userId: "usr_2", sessionId: "ses_1"),
+                        APICommandContext(organizationId: "org_1", userId: "usr_1", sessionId: "ses_2")] {
+            XCTAssertEqual(AdminPurchasingEntry.checked(context, expected: origin, after: changed, permissions: grants), .unavailable)
+        }
+        let other = APICommandContext(organizationId: "org_2", userId: "usr_1", sessionId: "ses_1")
+        XCTAssertEqual(AdminPurchasingEntry.checked(context, expected: other, after: other, permissions: grants), .unavailable)
+        XCTAssertEqual(AdminPurchasingEntry.checked(context, expected: origin, after: nil, permissions: grants), .unavailable)
+    }
+
+    func testPurchasingControlsCanOnlyNarrowPermissionsWhenRefreshingTheBusinessContext() {
+        let origin = procurementOrigin
+        let limited: Set<String> = ["suppliers.view"]
+        let all: Set<String> = [PermissionCatalog.all]
+        let context = purchaseContext(["module.purchases"], limited)
+        XCTAssertEqual(AdminPurchasingEntry.checked(context, expected: origin, after: origin, permissions: all),
+                       .ready(permissions: limited, reports: false))
+        XCTAssertEqual(AdminPurchasingEntry.checked(context, expected: origin, after: origin,
+            permissions: ["suppliers.view", "suppliers.create"]), .ready(permissions: limited, reports: false))
+        XCTAssertEqual(AdminPurchasingEntry.checked(context, expected: origin, after: origin, permissions: ["payables.view"]),
+                       .ready(permissions: [], reports: false))
+        let broad = purchaseContext(["module.purchases", "core.reports"], all)
+        XCTAssertEqual(AdminPurchasingEntry.checked(broad, expected: origin, after: origin, permissions: limited),
+                       .ready(permissions: limited, reports: true))
+    }
+
+    func testPurchasingReadinessDoesNotTreatAStaleModuleListAsAnActiveContext() async throws {
+        let foundation = AdminFoundationTestRepository.procurementReady()
+        let procurement = AdminProcurementTestRepository()
+        foundation.contextResult = purchaseContext(["core.reports"], [PermissionCatalog.all])
+        let report = try await GetAdminProcurementReadinessReportUseCase(foundationRepository: foundation,
+            procurementRepository: procurement).execute()
+        XCTAssertFalse(report.isReady)
+        XCTAssertTrue(procurement.requests.isEmpty)
+    }
+
+    func testPurchasingReadinessRejectsMissingInactiveOrDuplicateModuleAndReadinessRecords() {
+        let foundation = AdminFoundationTestRepository.procurementReady()
+        let modules = foundation.modulesResult.modules
+        let states = foundation.readinessResult.readiness
+        func valid(_ entries: [AdminResolvedModule], _ readiness: [AdminModuleReadinessItem]) -> Bool {
+            AdminProcurementReadinessEvaluator().canQueryBackend(foundation: .init(context: foundation.contextResult,
+                modules: entries, readiness: readiness))
+        }
+        XCTAssertTrue(valid(modules, states))
+        XCTAssertFalse(valid([], states))
+        XCTAssertFalse(valid(modules, []))
+        XCTAssertFalse(valid(modules + modules, states))
+        XCTAssertFalse(valid(modules, states + states))
+        XCTAssertFalse(valid(modules.map { $0.code == "module.purchases" ? $0.copy(active: false) : $0 }, states))
+        XCTAssertFalse(valid(modules, states.map {
+            $0.code == "core.reports" ? AdminModuleReadinessItem(code: $0.code, ready: true, active: false,
+                missingDependencies: [], warnings: [], blockers: []) : $0
+        }))
+    }
+}
