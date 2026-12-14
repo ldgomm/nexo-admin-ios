@@ -222,6 +222,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
                 throw CustomerMatchRequestError.rejected(httpResponse.statusCode)
             }
             if endpoint.supplierChangeContext != nil, [400,409].contains(httpResponse.statusCode) {
+                if let code = decodeAPIError(data).error, let failure = SupplierLinkFailure(rawValue: code) { throw failure }
                 switch decodeAPIError(data).error {
                 case "SUPPLIER_MATCH_RETRY": throw AppError.transport("La revisión sigue en curso. Reintenta la misma decisión.")
                 case "SUPPLIER_MATCH_CHANGED", "SUPPLIER_MATCH_ALREADY_REVIEWED", "SUPPLIER_MATCH_KEY_REUSED": throw SupplierMatchFailure.changed
@@ -288,6 +289,8 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             }
         } catch let warehouseError as WarehouseCommandFailure {
             throw warehouseError
+        } catch let linkError as SupplierLinkFailure {
+            throw linkError
         } catch let matchError as SupplierMatchFailure {
             throw matchError
         } catch let editError as SupplierEditError {
@@ -457,7 +460,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             let preview = endpoint.path.hasSuffix("/preview")
             let root = #"^/api/v1/admin/procurement/suppliers/sup_[A-Za-z0-9][A-Za-z0-9._-]{0,123}"#
             let write = endpoint.method == .put && endpoint.path.range(of: root + #"\z"#, options: .regularExpression) != nil
-            let pattern = root + #"/((status|payment-terms)(/preview)?|profile/preview|matches/keep-separate)\z"#
+            let pattern = root + #"/((status|payment-terms)(/preview)?|profile/preview|matches/keep-separate|matches/link(/preview)?)\z"#
             let change = endpoint.method == .post && endpoint.path.range(of: pattern, options: .regularExpression) != nil
             guard write || change, body != nil, endpoint.requiresAuth, endpoint.requiresOrganization,
                   endpoint.warehouseCommandContext == nil, endpoint.customerImportContext == nil, endpoint.customerMatchContext == nil,

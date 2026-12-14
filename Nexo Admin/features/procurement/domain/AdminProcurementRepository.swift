@@ -149,6 +149,18 @@ struct RemoteAdminProcurementRepository: AdminProcurementRepository {
         ).toDomain()
     }
 
+    func supplierLinks(id: String, cursor: String?, origin: APICommandContext) async throws -> SupplierLinkPage {
+        try await api.supplierLinks(id: id, cursor: cursor, origin: origin)
+    }
+
+    func previewLink(id: String, request: SupplierLinkRequest, origin: APICommandContext) async throws -> SupplierLinkPreview {
+        try await api.previewLink(id: id, request: request, origin: origin)
+    }
+
+    func confirmLink(id: String, request: SupplierLinkRequest, key: UUID, origin: APICommandContext) async throws -> SupplierLinkReceipt {
+        try await api.confirmLink(id: id, request: request, key: key, origin: origin)
+    }
+
     func supplierMatches(id: String, cursor: String?, origin: APICommandContext) async throws -> SupplierMatchPage {
         try await api.supplierMatches(id: id, cursor: cursor, origin: origin)
     }

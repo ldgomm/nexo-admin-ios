@@ -786,3 +786,207 @@ extension AdminSupplierRegistrationTests {
         } catch SupplierMatchFailure.changed {}
     }
 }
+
+private final class SupplierLinkTestRepository: AdminSupplierRepository, @unchecked Sendable {
+    var origin = APICommandContext(organizationId: "org", userId: "actor", sessionId: "s")
+    let row = AdminSupplier.fixture(id: "sup_001", status: .inactive, version: 2)
+    var page: SupplierMatchPage?
+    var links: [SupplierLinkPage] = []
+    var plan: SupplierLinkPreview?
+    var requests = [SupplierLinkRequest]()
+    var keys = [UUID]()
+    var confirm: (SupplierLinkRequest) throws -> SupplierLinkReceipt = { _ in throw AppError.transport("Lost response") }
+    func supplierReadContext() throws -> APICommandContext? { origin }
+    func listSuppliers(query: AdminSupplierListQuery) async throws -> AdminSupplierPage { .init(suppliers: [row], nextCursor: nil, hasMore: false) }
+    func getSupplier(id: String) async throws -> AdminSupplier { row }
+    func createSupplier(_ input: AdminSupplierWriteInput) async throws -> AdminSupplierMutationResult { throw AppError.forbidden }
+    func changeSupplierStatus(id: String, input: AdminSupplierStatusInput) async throws -> AdminSupplierMutationResult { throw AppError.forbidden }
+    func updateSupplier(id: String, input: AdminSupplierWriteInput) async throws -> AdminSupplierMutationResult { throw AppError.forbidden }
+    func supplierMatches(id: String, cursor: String?, origin: APICommandContext) async throws -> SupplierMatchPage {
+        guard self.origin == origin, let page else { throw AppError.forbidden }
+        return page
+    }
+    func supplierLinks(id: String, cursor: String?, origin: APICommandContext) async throws -> SupplierLinkPage {
+        guard self.origin == origin, !links.isEmpty else { throw AppError.forbidden }
+        return links.removeFirst()
+    }
+    func previewLink(id: String, request: SupplierLinkRequest, origin: APICommandContext) async throws -> SupplierLinkPreview {
+        guard self.origin == origin, id == row.id, let plan else { throw AppError.forbidden }
+        requests.append(request)
+        return plan
+    }
+    func confirmLink(id: String, request: SupplierLinkRequest, key: UUID, origin: APICommandContext) async throws -> SupplierLinkReceipt {
+        guard self.origin == origin, id == row.id else { throw AppError.forbidden }
+        requests.append(request)
+        keys.append(key)
+        return try confirm(request)
+    }
+}
+
+extension AdminSupplierRegistrationTests {
+    private func linkExample(_ repo: SupplierLinkTestRepository, moves: Bool = false, orders: Int = 4) -> SupplierLinkPreview {
+        let source = SupplierMatchSummary(id: repo.row.id, name: repo.row.legalName, status: "INACTIVE", version: 2)
+        let pair = candidate()
+        let counts = SupplierReferenceCounts(orders: orders, receipts: 2, documents: 1, payables: 1, payments: 1, imports: 1, provenance: 0)
+        let plan = SupplierLinkPreview(source: source, primary: pair.supplier, reviewToken: pair.reviewToken!,
+            impactToken: String(repeating: "d", count: 64), previousLinks: 0, sourceReferences: counts,
+            primaryReferences: .init(orders: 1, receipts: 0, documents: 0, payables: 0, payments: 0, imports: 0, provenance: 0),
+            movesReferences: moves)
+        repo.plan = plan
+        repo.page = .init(source: source, candidates: [pair], nextCursor: nil, sensitiveVisible: true, canDecide: true)
+        return plan
+    }
+
+    private func linkSession(_ repo: SupplierLinkTestRepository) async -> SupplierMatchSession {
+        let vm = AdminSupplierViewModel(repository: repo, permissions: ["business.full_access"])
+        await vm.loadDetail(id: repo.row.id)
+        let session = vm.matchSession(repo.row)
+        await session.load()
+        return session
+    }
+
+    func testSupplierLinkPreviewRejectsMovingReferencesStaleProfilesAndInvalidCounts() throws {
+        let repo = SupplierLinkTestRepository()
+        let pair = candidate()
+        let plan = linkExample(repo)
+        try plan.verify(row: repo.row, pair: pair)
+        let proposed = try SupplierLinkRequest(pair)
+        let reviewed = try SupplierLinkRequest(confirming: plan, row: repo.row, pair: pair)
+        func keys(_ request: SupplierLinkRequest) throws -> Set<String> {
+            Set(try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(request)) as? [String:String]).keys)
+        }
+        XCTAssertEqual(try keys(proposed), ["candidate","reviewToken"])
+        XCTAssertEqual(try keys(reviewed), ["candidate","reviewToken","confirmation","impactToken"])
+        XCTAssertThrowsError(try plan.verify(row: .fixture(id: repo.row.id, status: .inactive, version: 3), pair: pair))
+        XCTAssertThrowsError(try plan.verify(row: repo.row, pair: candidate("sup_003")))
+        XCTAssertThrowsError(try linkExample(repo, moves: true).verify(row: repo.row, pair: pair))
+        XCTAssertThrowsError(try linkExample(repo, orders: -1).verify(row: repo.row, pair: pair))
+        XCTAssertThrowsError(try SupplierLinkRequest(pair.reviewed))
+        let wrong = SupplierLinkReceipt(source: repo.row.id, candidate: pair.id, reviewToken: plan.reviewToken,
+            impactToken: String(repeating: "e", count: 64), decisionId: UUID(), decision: "MERGED", idempotencyReplayed: false)
+        XCTAssertThrowsError(try wrong.verify(id: repo.row.id, command: reviewed))
+    }
+
+    func testSupplierLinkNeedsExplicitDirectionAndRecoversOneDecisionOnRetry() async throws {
+        let repo = SupplierLinkTestRepository()
+        let plan = linkExample(repo)
+        let session = await linkSession(repo)
+        await session.confirmLink()
+        XCTAssertTrue(repo.requests.isEmpty)
+        await session.reviewLink(candidate())
+        XCTAssertEqual(session.linkPlan, plan)
+        XCTAssertEqual(repo.requests.count, 1)
+        XCTAssertNil(repo.requests.first?.confirmation)
+        XCTAssertTrue(repo.keys.isEmpty)
+        await session.decide(reason: .distinct)
+        XCTAssertNil(session.pending)
+        await session.confirmLink()
+        XCTAssertTrue(session.linkPending)
+        session.cancelSelection()
+        XCTAssertEqual(session.linkPlan, plan)
+        let receipt = SupplierLinkReceipt(source: repo.row.id, candidate: plan.primary.id, reviewToken: plan.reviewToken,
+            impactToken: plan.impactToken, decisionId: UUID(), decision: "MERGED", idempotencyReplayed: true)
+        repo.confirm = { _ in receipt }
+        await session.confirmLink()
+        XCTAssertEqual(repo.keys.count, 2)
+        XCTAssertEqual(Set(repo.keys).count, 1)
+        XCTAssertEqual(repo.requests[1], repo.requests[2])
+        XCTAssertEqual(repo.requests[1].confirmation, "SAME_SUPPLIER_VERIFIED")
+        XCTAssertNil(session.linkPlan)
+        XCTAssertEqual(session.linkReceipt, receipt)
+        XCTAssertTrue(session.candidates.isEmpty)
+    }
+
+    func testSupplierLinkRejectsDifferentSessionsAndServerConflictBeforeTrustingAReceipt() async throws {
+        let repo = SupplierLinkTestRepository()
+        _ = linkExample(repo)
+        let session = await linkSession(repo)
+        await session.reviewLink(candidate())
+        repo.confirm = { _ in throw SupplierLinkFailure.identifiers }
+        await session.confirmLink()
+        XCTAssertEqual(session.errorMessage, SupplierLinkFailure.identifiers.errorDescription)
+        XCTAssertNil(session.linkPlan)
+        XCTAssertNil(session.linkReceipt)
+        XCTAssertFalse(session.linkPending)
+        await session.load()
+        await session.reviewLink(candidate())
+        repo.origin = APICommandContext(organizationId: "org", userId: "actor", sessionId: "renewal")
+        await session.confirmLink()
+        XCTAssertNil(session.selected)
+        XCTAssertNil(session.linkPlan)
+        XCTAssertEqual(repo.keys.count, 1)
+    }
+
+    func testSupplierLinkDirectoryValidatesAliasDirectionPagesAndRevocation() async throws {
+        let repo = SupplierLinkTestRepository()
+        let draft = linkExample(repo)
+        let session = await linkSession(repo)
+        let directory = SupplierLinkDirectory(session: session)
+        let rows = (3...32).map { SupplierMatchSummary(id: String(format: "sup_%03d", $0), name: "Trade", status: "INACTIVE", version: 2) }
+        let cursor = String(repeating: "d", count: 64) + ":sup_031"
+        repo.links = [.init(source: draft.source, primary: draft.primary, aliases: [draft.source] + rows.dropLast(), nextCursor: cursor),
+                      .init(source: draft.source, primary: draft.primary, aliases: [rows.last!], nextCursor: nil)]
+        await directory.load()
+        XCTAssertTrue(directory.isAlias)
+        XCTAssertEqual(directory.nextCursor, cursor)
+        await directory.load(more: true)
+        XCTAssertEqual(directory.aliases.count, 31)
+        XCTAssertNil(directory.nextCursor)
+        await directory.load()
+        XCTAssertNil(directory.primary)
+        XCTAssertTrue(directory.aliases.isEmpty)
+        for aliases in [[draft.primary],[draft.source, draft.source],[]] {
+            let invalid = SupplierLinkPage(source: draft.source, primary: draft.primary, aliases: aliases, nextCursor: nil)
+            XCTAssertThrowsError(try invalid.verify(id: repo.row.id, cursor: nil))
+        }
+    }
+
+    func testSupplierLinkHTTPSeparatesReadsPreviewsAndAuthenticatedConfirmation() async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [RegistrationURLProtocol.self]
+        let session = URLSession(configuration: cfg)
+        defer { RegistrationURLProtocol.install(host, nil); session.invalidateAndCancel() }
+        let token = SessionTokens(accessToken: "fixture", accessTokenExpiresAt: "2099-01-01T00:00:00Z", refreshToken: "fixture-r",
+                                  refreshTokenExpiresAt: "2099-01-01T00:00:00Z", sessionId: "s", userId: "u", mustChangePassword: false)
+        let env = AppEnvironment(baseURL: URL(string: "https://" + host)!, appName: "Nexo Admin", apiVersion: "v1", buildConfiguration: .debug)
+        let client = DefaultAPIClient(environment: env, session: session, tokenStore: InMemoryAuthTokenStore(tokens: token),
+            organizationSelectionStore: InMemoryOrganizationSelectionStore(selectedOrganizationId: "org"), tokenRefreshCoordinator: TokenRefreshCoordinator())
+        let api = RemoteAdminProcurementAPI(apiClient: client)
+        let repo = RemoteAdminProcurementRepository(api: api)
+        let sample = SupplierLinkTestRepository()
+        let plan = linkExample(sample)
+        let pair = candidate()
+        let key = UUID()
+        let origin = APICommandContext(organizationId: "org", userId: "u", sessionId: "s")
+        let page = SupplierLinkPage(source: plan.source, primary: plan.source, aliases: [], nextCursor: nil)
+        let receipt = SupplierLinkReceipt(source: plan.source.id, candidate: pair.id, reviewToken: plan.reviewToken,
+            impactToken: plan.impactToken, decisionId: UUID(), decision: "MERGED", idempotencyReplayed: false)
+        let base = "/api/v1/admin/procurement/suppliers/sup_001"
+        let link = base + "/matches/link"
+        let encoder = JSONEncoder()
+        let replies = try [base + "/links": encoder.encode(page), link + "/preview": encoder.encode(plan), link: encoder.encode(receipt)]
+        RegistrationURLProtocol.install(host) { request in
+            let path = try XCTUnwrap(request.url?.path)
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Organization-Id"), "org")
+            XCTAssertNil(request.value(forHTTPHeaderField: "X-Branch-Id"))
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Idempotency-Key"), path == link ? key.uuidString.lowercased() : nil)
+            XCTAssertEqual(request.httpMethod, path.hasSuffix("/links") ? "GET" : "POST")
+            XCTAssertEqual(request.url?.query, path.hasSuffix("/links") ? "limit=30" : nil)
+            return (200, try XCTUnwrap(replies[path]))
+        }
+        let loaded = try await repo.supplierLinks(id: plan.source.id, cursor: nil, origin: origin)
+        XCTAssertEqual(loaded, page)
+        let checked = try await repo.previewLink(id: plan.source.id, request: SupplierLinkRequest(pair), origin: origin)
+        XCTAssertEqual(checked, plan)
+        let cmd = try SupplierLinkRequest(confirming: checked, row: sample.row, pair: pair)
+        let received = try await repo.confirmLink(id: plan.source.id, request: cmd, key: key, origin: origin)
+        XCTAssertEqual(received, receipt)
+        RegistrationURLProtocol.install(host) { _ in (409, Data(#"{"error":"SUPPLIER_LINK_IDENTIFIERS"}"#.utf8)) }
+        do {
+            _ = try await repo.confirmLink(id: plan.source.id, request: cmd, key: key, origin: origin)
+            XCTFail("A conflicting identifier must prevent a link")
+        } catch SupplierLinkFailure.identifiers {}
+    }
+}

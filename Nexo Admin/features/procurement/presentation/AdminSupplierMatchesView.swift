@@ -24,9 +24,17 @@ struct AdminSupplierMatchesView: View {
             if let message = session.errorMessage {
                 Section {
                     NexoAdminUXInlineMessage(title: "Revisa las coincidencias", message: message, tone: .danger)
-                    if session.pending == nil {
+                    if session.pending == nil && !session.linkPending {
                         Button("Volver a consultar") { Task { await session.load() } }.disabled(session.busy)
                     }
+                }
+            }
+            if let receipt = session.linkReceipt {
+                Section(receipt.idempotencyReplayed ? "Vínculo recuperado" : "Vínculo registrado") {
+                    LabeledContent("Ficha conservada", value: receipt.source)
+                    LabeledContent("Proveedor principal", value: receipt.candidate)
+                    Text("Los pedidos, documentos, saldos y pagos siguen en sus fichas originales.")
+                    Text(receipt.decisionId.uuidString).font(.caption).textSelection(.enabled)
                 }
             }
             if let receipt = session.confirmation {
@@ -69,7 +77,18 @@ struct AdminSupplierMatchesView: View {
         case .separate: Label("Revisados y separados", systemImage: "checkmark.circle")
         case .previous: Label("Revisión anterior", systemImage: "clock")
         case .pending:
-            if session.selected == candidate {
+            if session.selected == candidate, let plan = session.linkPlan {
+                SupplierLinkComparison(plan: plan)
+                Button(session.linkPending ? "Reintentar el vínculo" : "Es el mismo proveedor. Confirmar vínculo") {
+                    Task { await session.confirmLink() }
+                }
+                .buttonStyle(.borderedProminent).disabled(session.busy)
+                if !session.linkPending {
+                    Button("Cancelar", role: .cancel) { session.cancelSelection() }.disabled(session.busy)
+                } else if !session.busy {
+                    Text("Reintenta para recuperar la respuesta de esta misma decisión.")
+                }
+            } else if session.selected == candidate {
                 Text("Comprueba ambas fichas. Esta decisión conserva los documentos por separado e impide revertir una importación vinculada.")
                     .font(.footnote)
                 if let pending = session.pending {
@@ -85,6 +104,14 @@ struct AdminSupplierMatchesView: View {
                     Button("Cancelar", role: .cancel) { session.cancelSelection() }.disabled(session.busy)
                 }
             } else if session.canDecide {
+                if supplier.status == .inactive && candidate.supplier.status == "ACTIVE" {
+                    Button("Revisar como proveedor principal…") { Task { await session.reviewLink(candidate) } }
+                        .disabled(session.busy || session.selected != nil)
+                        .buttonStyle(.bordered)
+                } else if supplier.status == .active && candidate.supplier.status == "ACTIVE" {
+                    Text("Para vincular un duplicado, revisa su estado por separado y abre la ficha inactiva.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
                 Button("Mantener separados…") { session.select(candidate) }
                     .disabled(session.busy || session.selected != nil)
             } else { Text("Pendiente de revisión") }

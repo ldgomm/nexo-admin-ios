@@ -105,6 +105,43 @@ struct AdminSupplierDirectoryClient: Sendable {
         return result
     }
 
+    func supplierLinks(id: String, cursor: String?, origin: APICommandContext) async throws -> SupplierLinkPage {
+        guard SupplierMatchSummary.validID(id), cursor == nil || cursor.flatMap(SupplierMatchPage.after) != nil
+        else { throw SupplierMatchFailure.invalid }
+        try Task.checkCancellation()
+        guard try context() == origin else { throw APICommandError.contextChanged }
+        var items = [URLQueryItem(name: "limit", value: String(SupplierMatchPage.limit))]
+        if let cursor { items.append(URLQueryItem(name: "cursor", value: cursor)) }
+        var endpoint = APIEndpoint(path: AdminProcurementRoutes.supplier(id) + "/links", method: .get,
+                                   queryItems: items, requiresOrganization: true)
+        endpoint.readContext = origin
+        let page: SupplierLinkPage = try await apiClient.send(endpoint)
+        try Task.checkCancellation()
+        guard try context() == origin else { throw APICommandError.contextChanged }
+        try page.verify(id: id, cursor: cursor)
+        return page
+    }
+
+    func previewLink(id: String, request: SupplierLinkRequest, origin: APICommandContext) async throws -> SupplierLinkPreview {
+        guard SupplierMatchSummary.validID(id), id != request.candidate, request.confirmation == nil, request.impactToken == nil
+        else { throw SupplierMatchFailure.invalid }
+        let plan: SupplierLinkPreview = try await profileRequest(id: id,
+            path: AdminProcurementRoutes.supplier(id) + "/matches/link", input: request, origin: origin, key: nil)
+        guard plan.source.id == id, plan.primary.id == request.candidate, !plan.movesReferences,
+              plan.reviewToken == request.reviewToken else { throw SupplierMatchFailure.invalid }
+        return plan
+    }
+
+    func confirmLink(id: String, request: SupplierLinkRequest, key: UUID, origin: APICommandContext) async throws -> SupplierLinkReceipt {
+        guard SupplierMatchSummary.validID(id), id != request.candidate, request.confirmation == "SAME_SUPPLIER_VERIFIED",
+              request.impactToken != nil else { throw SupplierMatchFailure.invalid }
+        let receipt: SupplierLinkReceipt = try await profileRequest(id: id,
+            path: AdminProcurementRoutes.supplier(id) + "/matches/link", input: request, origin: origin,
+            key: key.uuidString.lowercased())
+        try receipt.verify(id: id, command: request)
+        return receipt
+    }
+
     func supplierMatches(id: String, cursor: String?, origin: APICommandContext) async throws -> SupplierMatchPage {
         guard SupplierMatchSummary.validID(id), cursor == nil || cursor.flatMap(SupplierMatchPage.after) != nil
         else { throw SupplierMatchFailure.invalid }

@@ -129,7 +129,7 @@ struct SupplierSeparationReceipt: Codable, Sendable, Equatable {
     }
 }
 
-protocol SupplierMatchSource: Sendable {
+protocol SupplierMatchSource: SupplierLinkSource {
     func supplierMatches(id: String, cursor: String?, origin: APICommandContext) async throws -> SupplierMatchPage
     func keepSeparate(id: String, command: SupplierSeparation, key: UUID, origin: APICommandContext) async throws -> SupplierSeparationReceipt
 }

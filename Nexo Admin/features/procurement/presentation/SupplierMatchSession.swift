@@ -35,7 +35,65 @@ final class SupplierMatchSession: ObservableObject {
         return origin
     }
 
+    @Published private(set) var linkPlan: SupplierLinkPreview?
+    @Published private(set) var linkReceipt: SupplierLinkReceipt?
+    @Published private(set) var linkPending = false
+    private var linkKey: UUID?
+
+    private func clearLink() {
+        linkKey = nil
+        linkPlan = nil
+        linkPending = false
+    }
+
+    func reviewLink(_ candidate: SupplierMatchCandidate) async {
+        guard !busy, canDecide, fullAccess, selected == nil, candidates.contains(candidate),
+              row.status == .inactive, candidate.supplier.status == "ACTIVE", linkReceipt == nil else { return }
+        let turn = generation
+        busy = true
+        errorMessage = nil
+        confirmation = nil
+        defer { if turn == generation { busy = false } }
+        do {
+            let origin = try context()
+            let request = try SupplierLinkRequest(candidate)
+            let plan = try await repository.previewLink(id: row.id, request: request, origin: origin)
+            guard turn == generation else { return }
+            guard try context() == origin else { throw APICommandError.contextChanged }
+            try plan.verify(row: row, pair: candidate)
+            selected = candidate
+            linkPlan = plan
+            linkKey = UUID()
+        } catch {
+            if turn == generation { handle(error) }
+        }
+    }
+
+    func confirmLink() async {
+        guard !busy, canDecide, fullAccess, let selected, let plan = linkPlan, let linkKey,
+              pending == nil, candidates.contains(selected) else { return }
+        let turn = generation
+        busy = true
+        errorMessage = nil
+        defer { if turn == generation { busy = false } }
+        do {
+            let origin = try context()
+            let request = try SupplierLinkRequest(confirming: plan, row: row, pair: selected)
+            linkPending = true
+            let receipt = try await repository.confirmLink(id: row.id, request: request, key: linkKey, origin: origin)
+            guard turn == generation else { return }
+            guard try context() == origin else { throw APICommandError.contextChanged }
+            try receipt.verify(id: row.id, command: request)
+            reset()
+            linkReceipt = receipt
+        } catch {
+            if turn == generation { handle(error) }
+        }
+    }
+
     func reset() {
+        clearLink()
+        linkReceipt = nil
         generation += 1
         busy = false
         candidates = []
@@ -52,7 +110,7 @@ final class SupplierMatchSession: ObservableObject {
 
     private func handle(_ failure: Error) {
         let lostContext = (try? context()) == nil
-        if lostContext || failure is APICommandError || failure is SupplierMatchFailure ||
+        if lostContext || failure is APICommandError || failure is SupplierMatchFailure || failure is SupplierLinkFailure ||
             (failure as? AppError).map({ [.forbidden, .unauthorized, .missingSession, .notFound].contains($0) }) == true {
             reset()
         }
@@ -60,7 +118,7 @@ final class SupplierMatchSession: ObservableObject {
     }
 
     func load(more: Bool = false) async {
-        guard !busy, pending == nil, !more || nextCursor != nil else { return }
+        guard !busy, pending == nil, !linkPending, !more || nextCursor != nil else { return }
         if !more { reset() }
         let turn = generation
         let cursor = nextCursor
@@ -89,7 +147,7 @@ final class SupplierMatchSession: ObservableObject {
     }
 
     func select(_ candidate: SupplierMatchCandidate) {
-        guard !busy, pending == nil, canDecide, candidate.state == .pending, candidates.contains(candidate) else { return }
+        guard !busy, pending == nil, linkPlan == nil, canDecide, candidate.state == .pending, candidates.contains(candidate) else { return }
         do {
             _ = try context()
             selected = candidate
@@ -99,11 +157,11 @@ final class SupplierMatchSession: ObservableObject {
     }
 
     func cancelSelection() {
-        if !busy && pending == nil { selected = nil }
+        if !busy && pending == nil && !linkPending { clearLink(); selected = nil }
     }
 
     func decide(reason: SupplierSeparation.Reason) async {
-        guard !busy, let selected, canDecide, candidates.contains(selected) else { return }
+        guard !busy, linkPlan == nil, let selected, canDecide, candidates.contains(selected) else { return }
         let turn = generation
         busy = true
         errorMessage = nil

@@ -180,6 +180,7 @@ struct AdminSupplierDetailView: View {
     @ObservedObject var viewModel: AdminSupplierViewModel
     let supplierId: String
 
+    @State private var linkedSupplier: String?
     @State private var editingSupplier: AdminSupplier?
     @State private var termsSupplier: AdminSupplier?
     @State private var statusSupplier: AdminSupplier?
@@ -235,7 +236,7 @@ struct AdminSupplierDetailView: View {
 
             Section("Condiciones de pago") {
                 LabeledContent("Condición", value: supplier.paymentTerms.title)
-                if viewModel.canChangeTerms {
+                if viewModel.canChangeTerms && linkedSupplier != supplier.id {
                     Button("Cambiar condiciones de pago") {
                         viewModel.beginTermsChange()
                         termsSupplier = supplier
@@ -290,6 +291,8 @@ struct AdminSupplierDetailView: View {
                 }
             }
 
+            SupplierLinkSection(viewModel: viewModel, supplier: supplier, linkedSupplier: $linkedSupplier)
+                .id(supplier.id)
             Section("Posibles duplicados") {
                 NavigationLink {
                     AdminSupplierMatchesView(viewModel: viewModel, supplier: supplier)
@@ -305,7 +308,7 @@ struct AdminSupplierDetailView: View {
                 LabeledContent("Actualizado por", value: supplier.updatedBy)
             }
 
-            if viewModel.canUpdate || viewModel.canManageStatus {
+            if linkedSupplier != supplier.id && (viewModel.canUpdate || viewModel.canManageStatus) {
                 Section("Acciones") {
                     if viewModel.canUpdate && supplier.sensitiveFieldsAvailable {
                         Button("Editar proveedor") { editingSupplier = supplier }
