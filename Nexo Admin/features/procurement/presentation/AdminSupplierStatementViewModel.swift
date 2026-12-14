@@ -141,8 +141,13 @@ class AdminSupplierStatementViewModel: ObservableObject {
         downloadedFile = nil
         defer { isExporting = false }
 
+        let generation = statementGeneration
         do {
+            let origin = try repository.supplierReadContext()
+            guard activeQuery == nil || statementOrigin == origin else { throw APICommandError.contextChanged }
             let file = try await repository.downloadSupplierStatementCSV(query: query)
+            guard generation == statementGeneration else { return }
+            guard !Task.isCancelled, try repository.supplierReadContext() == origin else { throw APICommandError.contextChanged }
             guard file.exportType == "supplier_statement",
                   file.exportVersion == "27R.J.v1",
                   file.localURL.isFileURL,
@@ -152,6 +157,10 @@ class AdminSupplierStatementViewModel: ObservableObject {
             downloadedFile = file
             infoMessage = "CSV canónico listo para compartir."
         } catch {
+            guard generation == statementGeneration else { return }
+            if error is APICommandError || error as? AppError == .forbidden || error as? AppError == .unauthorized {
+                clearStatement()
+            }
             errorMessage = error.userFriendlyMessage
         }
     }

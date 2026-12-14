@@ -144,6 +144,10 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
                !(200..<300).contains(httpResponse.statusCode), httpResponse.statusCode != 401 {
                 throw APICommandError.rejected(httpResponse.statusCode)
             }
+            if httpResponse.statusCode == 403, isSupplierDirectory(endpoint.path),
+               endpoint.path.hasSuffix("/statement.csv"), decodeAPIError(data).error == "step_up_required" {
+                throw AppError.validation("Vuelve a iniciar sesión y descarga el estado de cuenta en los siguientes cinco minutos.")
+            }
             try validate(httpResponse: httpResponse, data: data, requiresAuth: endpoint.requiresAuth)
 
             return APIDataResponse(

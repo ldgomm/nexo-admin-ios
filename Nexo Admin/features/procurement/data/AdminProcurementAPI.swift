@@ -189,13 +189,20 @@ struct RemoteAdminProcurementAPI: AdminProcurementAPI {
         guard let dataClient = apiClient as? any APIDataClient else {
             throw AppError.transport("El cliente HTTP no soporta descarga de archivos.")
         }
-        return try await dataClient.sendData(
-            endpoint(
-                path: AdminProcurementRoutes.supplierStatementCSV(request.supplierId),
-                method: .get,
-                queryItems: supplierStatementQueryItems(request, includePagination: false)
-            )
+        guard request.supplierId.range(of: #"^sup_[A-Za-z0-9][A-Za-z0-9._-]{0,123}\z"#, options: .regularExpression) != nil
+        else { throw AppError.validation("Identificador de proveedor no válido.") }
+        try Task.checkCancellation()
+        let provider = apiClient as? APIReadContextProviding
+        var download = endpoint(
+            path: AdminProcurementRoutes.supplierStatementCSV(request.supplierId),
+            method: .get,
+            queryItems: supplierStatementQueryItems(request, includePagination: false)
         )
+        download.readContext = try provider?.currentReadContext()
+        let response = try await dataClient.sendData(download)
+        try Task.checkCancellation()
+        guard try provider?.currentReadContext() == download.readContext else { throw APICommandError.contextChanged }
+        return response
     }
 
     func downloadOperationalReportCSV(

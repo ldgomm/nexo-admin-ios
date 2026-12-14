@@ -91,7 +91,14 @@ struct RemoteAdminProcurementRepository: AdminProcurementRepository {
     func downloadSupplierStatementCSV(
         query: AdminSupplierStatementQuery
     ) async throws -> AdminProcurementDownloadedFile {
-        let response = try await api.downloadSupplierStatementCSV(query.toDTO())
+        let request = query.toDTO()
+        guard request.supplierId == query.supplierId else { throw AppError.validation("Identificador de proveedor no válido.") }
+        let origin = try supplierReadContext()
+        let response = try await api.downloadSupplierStatementCSV(request)
+        guard await SupplierStatementCSV.accepts(response, currency: request.currency, from: request.from, to: request.to, asOf: request.asOf)
+        else { throw AppError.decoding("El CSV de movimientos no coincide con el estado de cuenta solicitado.") }
+        try Task.checkCancellation()
+        guard try supplierReadContext() == origin else { throw APICommandError.contextChanged }
         return try storeCSV(
             response,
             expectedType: "supplier_statement",
