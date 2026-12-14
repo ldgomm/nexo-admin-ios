@@ -238,11 +238,11 @@ struct AdminSupplierPaymentVoidInput: Equatable, Sendable {
 
 enum AdminSupplierPaymentAccess {
     static func canView(_ permissions: Set<String>) -> Bool {
-        PermissionSet(permissions).can(PermissionCatalog.supplierPaymentsView)
+        permissions.contains("business.full_access") || PermissionSet(permissions).can(PermissionCatalog.supplierPaymentsView)
     }
 
     static func canViewSensitive(_ permissions: Set<String>) -> Bool {
-        PermissionSet(permissions).can(PermissionCatalog.supplierPaymentsSensitiveView)
+        permissions.contains("business.full_access") || PermissionSet(permissions).can(PermissionCatalog.supplierPaymentsSensitiveView)
     }
 
     static func canVoid(_ status: AdminSupplierPaymentStatus, permissions: Set<String>) -> Bool {
@@ -250,6 +250,6 @@ enum AdminSupplierPaymentAccess {
     }
 
     static func canViewAudit(_ permissions: Set<String>) -> Bool {
-        PermissionSet(permissions).can(PermissionCatalog.procurementAuditView)
+        permissions.contains("business.full_access") || PermissionSet(permissions).can(PermissionCatalog.procurementAuditView)
     }
 }

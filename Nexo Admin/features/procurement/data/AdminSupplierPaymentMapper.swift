@@ -40,6 +40,9 @@ extension AdminSupplierPaymentEnvelopeDTO {
 extension AdminSupplierPaymentDTO {
     func toDomain() throws -> AdminSupplierPayment {
         let normalizedCurrency = try AdminSupplierPaymentMapperSupport.currency(currency)
+        if verifiedAllocations != nil || auditVisible != nil || sensitiveVisible != nil {
+            guard verifiedRead else { throw AppError.decoding("No se pudo cotejar el pago con sus reversiones.") }
+        }
         guard let mappedStatus = AdminSupplierPaymentStatus(rawValue: status) else {
             throw AppError.decoding("Estado de pago a proveedor no soportado: \(status).")
         }
@@ -91,13 +94,20 @@ extension AdminSupplierPaymentDTO {
         }
 
         let mappedAllocations = try allocations.map {
-            try $0.toDomain(validatingCurrency: normalizedCurrency)
+            try $0.toDomain(validatingCurrency: normalizedCurrency,
+                auditVisible: auditVisible != false, sensitiveVisible: sensitiveVisible != false)
         }
         guard Set(mappedAllocations.map(\.id)).count == mappedAllocations.count,
               Set(mappedAllocations.map(\.payableId)).count == mappedAllocations.count else {
             throw AppError.decoding("Las aplicaciones del pago deben ser únicas por identidad y cuenta por pagar.")
         }
-        let allocatedAmount = mappedAllocations.reduce(Decimal.zero) { $0 + $1.amount.amount }
+        var allocatedAmount = Decimal.zero
+        for item in mappedAllocations {
+            var previous = allocatedAmount, value = item.amount.amount
+            guard NSDecimalAdd(&allocatedAmount, &previous, &value, .plain) == .noError else {
+                throw AppError.decoding("No se pudo comprobar el total exacto del pago.")
+            }
+        }
         guard allocatedAmount == mappedAmount.amount else {
             throw AppError.decoding("El importe del pago no reconcilia con sus aplicaciones.")
         }
@@ -116,6 +126,7 @@ extension AdminSupplierPaymentDTO {
         let normalizedVoidedBy = voidedBy?.trimmedOrNil
 
         try AdminSupplierPaymentMapperSupport.validateLifecycle(
+            auditVisible: auditVisible != false, sensitiveVisible: sensitiveVisible != false,
             status: mappedStatus,
             createdAt: createdDate,
             recordedAt: recordedDate,
@@ -156,7 +167,7 @@ extension AdminSupplierPaymentDTO {
 }
 
 extension AdminSupplierPaymentAllocationDTO {
-    func toDomain(validatingCurrency currency: String) throws -> AdminSupplierPaymentAllocation {
+    func toDomain(validatingCurrency currency: String, auditVisible: Bool = true, sensitiveVisible: Bool = true) throws -> AdminSupplierPaymentAllocation {
         guard let mappedStatus = AdminSupplierPaymentAllocationStatus(rawValue: status) else {
             throw AppError.decoding("Estado de aplicación de pago no soportado: \(status).")
         }
@@ -191,8 +202,8 @@ extension AdminSupplierPaymentAllocationDTO {
             }
         case .reversed:
             guard let reversedDate, reversedDate >= createdDate,
-                  normalizedReversedBy != nil,
-                  normalizedReason != nil else {
+                  !auditVisible || normalizedReversedBy != nil,
+                  !sensitiveVisible || normalizedReason != nil else {
                 throw AppError.decoding("Una aplicación revertida requiere fecha, actor y motivo válidos.")
             }
         }
@@ -244,7 +255,8 @@ private extension AdminProcurementMoneyDTO {
         guard normalizedCurrency == expectedCurrency else {
             throw AppError.decoding("La moneda de una aplicación no coincide con el pago a proveedor.")
         }
-        guard let decimal = Decimal(
+        guard amount.range(of: #"^(0|[1-9][0-9]{0,31})(\.[0-9]{1,6})?\z"#, options: .regularExpression) != nil,
+              let decimal = Decimal(
             string: amount,
             locale: Locale(identifier: "en_US_POSIX")
         ) else {
@@ -312,6 +324,7 @@ private enum AdminSupplierPaymentMapperSupport {
     }
 
     static func validateLifecycle(
+        auditVisible: Bool, sensitiveVisible: Bool,
         status: AdminSupplierPaymentStatus,
         createdAt: Date,
         recordedAt: Date?,
@@ -321,7 +334,7 @@ private enum AdminSupplierPaymentMapperSupport {
         voidReason: String?,
         allocations: [AdminSupplierPaymentAllocation]
     ) throws {
-        let hasRecordedEvidence = recordedAt != nil && recordedBy != nil
+        let hasRecordedEvidence = recordedAt != nil && (!auditVisible || recordedBy != nil)
         let hasAnyRecordedEvidence = recordedAt != nil || recordedBy != nil
         let hasFinalVoidEvidence = voidedAt != nil || voidedBy != nil
 
@@ -348,11 +361,11 @@ private enum AdminSupplierPaymentMapperSupport {
                 throw AppError.decoding("Un pago registrado requiere todas sus aplicaciones activas.")
             }
         case .voiding:
-            guard hasRecordedEvidence, !hasFinalVoidEvidence, voidReason != nil else {
+            guard hasRecordedEvidence, !hasFinalVoidEvidence, !sensitiveVisible || voidReason != nil else {
                 throw AppError.decoding("Un pago en anulación requiere registro y motivo, sin cierre final todavía.")
             }
         case .voided:
-            guard hasRecordedEvidence, voidedAt != nil, voidedBy != nil, voidReason != nil else {
+            guard hasRecordedEvidence, voidedAt != nil, !auditVisible || voidedBy != nil, !sensitiveVisible || voidReason != nil else {
                 throw AppError.decoding("Un pago anulado requiere actor, fecha y motivo de anulación.")
             }
             guard allocations.allSatisfy({ $0.status == .reversed }) else {

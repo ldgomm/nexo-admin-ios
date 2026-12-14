@@ -210,3 +210,92 @@ private extension AdminSupplierPaymentAllocationDTO {
         )
     }
 }
+
+extension AdminSupplierPaymentMapperTests {
+    private func limitedPayment() -> AdminSupplierPaymentDTO {
+        let allocation = AdminSupplierPaymentAllocationDTO(id: "palloc_1", payableId: "pbl_1",
+            amount: AdminSupplierPaymentDTO.money("50"), payableBalanceBefore: AdminSupplierPaymentDTO.money("112"),
+            payableBalanceAfter: AdminSupplierPaymentDTO.money("62"), status: "REVERSED",
+            createdAt: "2026-07-24T14:00:00Z", createdBy: "restricted", reversedAt: "2026-07-24T16:00:00Z",
+            reversedBy: nil, reversalReason: nil)
+        return AdminSupplierPaymentDTO(verifiedAllocations: true, auditVisible: false, sensitiveVisible: false,
+            id: "spay_1", branchId: "br_1", supplierId: "sup_1", paymentNumber: "SP-202607-000001",
+            paymentDate: "2026-07-24", currency: "USD", amount: AdminSupplierPaymentDTO.money("50"),
+            method: nil, reference: nil, status: "VOIDED", allocations: [allocation], attachmentIds: nil,
+            cashMovementId: nil, notes: nil, createdAt: "2026-07-24T13:00:00Z", createdBy: "restricted",
+            updatedAt: "2026-07-24T16:00:00Z", updatedBy: "restricted", recordedAt: "2026-07-24T15:00:00Z",
+            recordedBy: nil, voidedAt: "2026-07-24T16:00:00Z", voidedBy: nil, voidReason: nil, version: 4)
+    }
+
+    func testProtectedReversalRetainsTheApplicationWithoutInventingAReasonOrActor() throws {
+        let dto=limitedPayment()
+        XCTAssertTrue(dto.verifiedRead)
+        let payment=try dto.toDomain()
+        XCTAssertEqual(payment.status,.voided)
+        XCTAssertNil(payment.recordedBy)
+        XCTAssertNil(payment.voidReason)
+        XCTAssertNil(payment.method)
+        XCTAssertEqual(payment.allocations.count,1)
+        XCTAssertEqual(payment.allocations.first?.status,.reversed)
+        XCTAssertNil(payment.allocations.first?.reversalReason)
+        XCTAssertEqual(payment.allocations.first?.payableBalanceBefore.amount,112)
+        XCTAssertEqual(payment.allocations.first?.payableBalanceAfter.amount,62)
+        XCTAssertEqual(payment.amount.amount,50)
+    }
+
+    func testPaymentRejectsInconsistentVisibilityInvalidDecimalsAndMismatchedReversalEvidence() {
+        var marked=limitedPayment()
+        marked.auditVisible=true
+        XCTAssertThrowsError(try marked.toDomain())
+        marked=limitedPayment()
+        marked.sensitiveVisible=true
+        XCTAssertThrowsError(try marked.toDomain())
+        marked=limitedPayment()
+        marked.verifiedAllocations=false
+        XCTAssertThrowsError(try marked.toDomain())
+        marked = .fixture()
+        marked.verifiedAllocations=true
+        marked.sensitiveVisible=false
+        marked.auditVisible=true
+        XCTAssertThrowsError(try marked.toDomain())
+        marked = .fixture(status:"VOIDED",allocations:[.fixture(status:"REVERSED")],
+            voidedAt:"2026-07-24T16:01:00Z",voidedBy:"usr_void",voidReason:"Another reason",version:4)
+        marked.verifiedAllocations=true
+        marked.sensitiveVisible=true
+        marked.auditVisible=true
+        XCTAssertThrowsError(try marked.toDomain())
+        for amount in ["50x","50.00\n","50.0000001","50e0"] {
+            XCTAssertThrowsError(try AdminSupplierPaymentDTO.fixture(amount:amount).toDomain())
+        }
+    }
+
+    func testPaymentPageHonoursBranchDateMethodAndCursor() {
+        func query(_ branch:String="br_1",_ date:String="2026-07-24",_ method:String?=nil) -> AdminSupplierPaymentListRequestDTO {
+            .init(branchId:branch,supplierId:"sup_1",status:"VOIDED",paymentFrom:date,paymentTo:"2026-07-31",
+                method:method,query:"sp-202607",limit:1,cursor:"previous")
+        }
+        let row=limitedPayment()
+        let page=AdminSupplierPaymentListResponseDTO(supplierPayments:[row],nextCursor:"next",hasMore:true)
+        XCTAssertTrue(page.matches(query()))
+        XCTAssertFalse(page.matches(query("br_other")))
+        XCTAssertFalse(page.matches(query("br_1","2026-07-25")))
+        XCTAssertFalse(page.matches(query("br_1","2026-07-24","CASH")))
+        XCTAssertFalse(AdminSupplierPaymentListResponseDTO(supplierPayments:[row],nextCursor:"previous",hasMore:true).matches(query()))
+        XCTAssertFalse(AdminSupplierPaymentListResponseDTO(supplierPayments:[row,row],nextCursor:nil,hasMore:false).matches(query()))
+    }
+
+    @MainActor func testDeniedRefreshClearsPreviouslyVisiblePaymentsAndReferences() async {
+        let repository=AdminProcurementTestRepository()
+        let model=AdminSupplierPaymentViewModel(repository:repository,permissions:["business.full_access"])
+        await model.refresh()
+        await model.refreshDetail(id:"spay_1")
+        XCTAssertNotNil(model.paymentPresentation(id:"spay_1"))
+        XCTAssertFalse(model.canVoid(paymentId:"spay_1"))
+        repository.supplierPaymentDetailResult = .failure(AppError.forbidden)
+        await model.refreshDetail(id:"spay_1")
+        XCTAssertTrue(model.supplierPayments.isEmpty)
+        XCTAssertNil(model.paymentPresentation(id:"spay_1"))
+        XCTAssertTrue(model.payableReferenceTitles.isEmpty)
+        XCTAssertNotNil(model.detailErrorMessage)
+    }
+}

@@ -31,6 +31,7 @@ struct AdminSupplierPaymentListView: View {
             resultSection
         }
         .listStyle(.insetGrouped)
+        .privacySensitive()
         .navigationTitle("Pagos a proveedores")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -224,6 +225,7 @@ struct AdminSupplierPaymentDetailView: View {
                 .padding(20)
             }
         }
+        .privacySensitive()
         .navigationTitle("Pago a proveedor")
         .task(id: paymentId) { await viewModel.refreshDetail(id: paymentId) }
         .sheet(isPresented: $showsVoidSheet) {
@@ -332,7 +334,11 @@ struct AdminSupplierPaymentDetailView: View {
 
                     if allocation.status == .reversed {
                         LabeledContent("Revertida", value: allocation.reversedAt ?? "Servidor")
-                        LabeledContent("Motivo", value: allocation.reversalReason ?? "No informado")
+                        if let reason = allocation.reversalReason {
+                            LabeledContent("Motivo", value: reason)
+                        } else { Text("Motivo de reversión protegido.").foregroundStyle(.secondary) }
+                        Text("El importe y los saldos muestran la aplicación original. La reversión se registra por separado.")
+                            .font(.footnote).foregroundStyle(.secondary)
                     }
 
                     if viewModel.canViewAudit {

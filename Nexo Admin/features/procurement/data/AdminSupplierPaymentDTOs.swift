@@ -41,6 +41,9 @@ struct AdminSupplierPaymentAllocationDTO: Decodable, Sendable {
 }
 
 struct AdminSupplierPaymentDTO: Decodable, Sendable {
+    var verifiedAllocations: Bool? = nil
+    var auditVisible: Bool? = nil
+    var sensitiveVisible: Bool? = nil
     let id: String
     let branchId: String
     let supplierId: String

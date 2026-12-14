@@ -392,19 +392,22 @@ struct RemoteAdminProcurementAPI: AdminProcurementAPI {
     func listSupplierPayments(
         _ request: AdminSupplierPaymentListRequestDTO
     ) async throws -> AdminSupplierPaymentListResponseDTO {
-        try await apiClient.send(
-            endpoint(
-                path: AdminProcurementRoutes.supplierPayments,
-                method: .get,
-                queryItems: supplierPaymentQueryItems(request)
-            )
-        )
+        let page: AdminSupplierPaymentListResponseDTO = try await apiClient.adminProcurementRead(
+            path: AdminProcurementRoutes.supplierPayments, items: supplierPaymentQueryItems(request))
+        guard page.matches(request) else { throw AppError.decoding("La lista de pagos no corresponde a los filtros solicitados.") }
+        return page
     }
 
     func getSupplierPayment(id: String) async throws -> AdminSupplierPaymentEnvelopeDTO {
-        try await apiClient.send(
-            endpoint(path: AdminProcurementRoutes.supplierPayment(id), method: .get)
-        )
+        guard id.range(of: #"^spay_[A-Za-z0-9][A-Za-z0-9._-]{0,121}\z"#, options: .regularExpression) != nil else {
+            throw AppError.validation("Identificador de pago no válido.")
+        }
+        let receipt: AdminSupplierPaymentEnvelopeDTO = try await apiClient.adminProcurementRead(
+            path: AdminProcurementRoutes.supplierPayment(id), items: [])
+        guard receipt.data.id == id, receipt.data.verifiedRead else {
+            throw AppError.decoding("No se pudo verificar el pago y sus aplicaciones.")
+        }
+        return receipt
     }
 
     func voidSupplierPayment(

@@ -20,9 +20,42 @@ class AdminSupplierPaymentViewModel: ObservableObject {
     @Published var statusFilter: AdminSupplierPaymentStatusFilter = .all
     @Published var methodFilter: AdminSupplierPaymentMethodFilter = .all
 
-    @Published private(set) var supplierPayments: [AdminSupplierPaymentPresentation] = []
-    @Published private(set) var detailPayments: [String: AdminSupplierPaymentPresentation] = [:]
-    @Published private(set) var payableReferenceTitles: [String: String] = [:]
+    @Published private var rows: [AdminSupplierPaymentPresentation] = []
+    @Published private var details: [String: AdminSupplierPaymentPresentation] = [:]
+    @Published private var titles: [String: String] = [:]
+    private var session: APICommandContext?
+    private var generation = 0
+    private var sameSession: Bool {
+        do { return try repository.supplierReadContext() == session } catch { return false }
+    }
+    private(set) var supplierPayments: [AdminSupplierPaymentPresentation] {
+        get { sameSession ? rows : [] }
+        set { rows = newValue }
+    }
+    private(set) var detailPayments: [String: AdminSupplierPaymentPresentation] {
+        get { sameSession ? details : [:] }
+        set { details = newValue }
+    }
+    private(set) var payableReferenceTitles: [String: String] {
+        get { sameSession ? titles : [:] }
+        set { titles = newValue }
+    }
+    private func discard() {
+        generation += 1
+        rows = []; details = [:]; titles = [:]; session = nil
+        supplierNameCache = [:]; payableReferenceTitleCache = [:]; voidIdempotencyKeys = [:]
+        nextCursor = nil; hasMore = false; hasLoaded = false; activeQuery = nil
+        isLoading = false; isLoadingDetail = false; isLoadingMore = false
+        detailInfoMessage = nil
+    }
+    private func valid(_ captured: Int) -> Bool {
+        guard generation == captured else { return false }
+        guard sameSession, !Task.isCancelled else { discard(); return false }
+        return true
+    }
+    private func accessError(_ error: Error) {
+        if !sameSession || error as? AppError == .unauthorized || error as? AppError == .forbidden { discard() }
+    }
     @Published private(set) var isLoading = false
     @Published private(set) var isLoadingMore = false
     @Published private(set) var isLoadingDetail = false
@@ -67,7 +100,8 @@ class AdminSupplierPaymentViewModel: ObservableObject {
     }
 
     func payableReferenceTitle(for allocation: AdminSupplierPaymentAllocation, index: Int) -> String {
-        payableReferenceTitles[allocation.payableId]
+        guard sameSession else { return "Cuenta protegida" }
+        return payableReferenceTitles[allocation.payableId]
             ?? payableReferenceTitleCache[allocation.payableId]
             ?? "Cuenta por pagar \(index + 1)"
     }
@@ -82,7 +116,7 @@ class AdminSupplierPaymentViewModel: ObservableObject {
     }
 
     func loadIfNeeded() async {
-        guard !hasLoaded else { return }
+        guard !hasLoaded || !sameSession else { return }
         await refresh()
     }
 
@@ -93,8 +127,15 @@ class AdminSupplierPaymentViewModel: ObservableObject {
             errorMessage = "Tu usuario no tiene permiso para consultar pagos a proveedores."
             return
         }
+        if !sameSession { discard() }
         guard let values = validatedFilterValues() else { return }
-        guard !isLoading else { return }
+        guard !isLoading, isVoidingPaymentId == nil else { return }
+        do { session = try repository.supplierReadContext() }
+        catch { discard(); errorMessage = error.userFriendlyMessage; return }
+        generation += 1
+        let captured = generation
+        isLoadingMore = false
+        isLoadingDetail = false
 
         let listQuery = AdminSupplierPaymentListQuery(
             branchId: values.branchId,
@@ -111,20 +152,23 @@ class AdminSupplierPaymentViewModel: ObservableObject {
         isLoading = true
         errorMessage = nil
         referenceWarning = nil
-        defer { isLoading = false }
+        defer { if generation == captured { isLoading = false } }
 
         do {
             let page = try await repository.listSupplierPayments(query: listQuery)
-            supplierPayments = await presentations(for: page.supplierPayments, detail: false)
+            guard valid(captured) else { return }
+            let mapped = await presentations(for: page.supplierPayments, detail: false)
+            guard valid(captured) else { return }
+            supplierPayments = mapped
+            detailPayments = [:]
+            payableReferenceTitles = [:]
             nextCursor = page.nextCursor
             hasMore = page.hasMore && page.nextCursor?.trimmedOrNil != nil
             activeQuery = listQuery
             hasLoaded = true
         } catch {
-            supplierPayments = []
-            nextCursor = nil
-            hasMore = false
-            activeQuery = nil
+            guard generation == captured else { return }
+            discard()
             errorMessage = error.userFriendlyMessage
         }
     }
@@ -139,9 +183,11 @@ class AdminSupplierPaymentViewModel: ObservableObject {
               let cursor = nextCursor?.trimmedOrNil,
               let activeQuery else { return }
 
+        let captured = generation
+        guard valid(captured) else { return }
         isLoadingMore = true
         errorMessage = nil
-        defer { isLoadingMore = false }
+        defer { if generation == captured { isLoadingMore = false } }
 
         do {
             let page = try await repository.listSupplierPayments(
@@ -157,11 +203,15 @@ class AdminSupplierPaymentViewModel: ObservableObject {
                     cursor: cursor
                 )
             )
+            guard valid(captured) else { return }
             let mapped = await presentations(for: page.supplierPayments, detail: false)
+            guard valid(captured) else { return }
             appendUnique(mapped)
             nextCursor = page.nextCursor
             hasMore = page.hasMore && page.nextCursor?.trimmedOrNil != nil
         } catch {
+            guard generation == captured else { return }
+            accessError(error)
             errorMessage = error.userFriendlyMessage
         }
     }
@@ -171,27 +221,36 @@ class AdminSupplierPaymentViewModel: ObservableObject {
             detailErrorMessage = "Tu usuario no tiene permiso para consultar este pago a proveedor."
             return
         }
-        guard !isLoadingDetail else { return }
+        guard !isLoadingDetail, !isLoading, isVoidingPaymentId == nil else { return }
+        if !sameSession { discard() }
+        do { session = try repository.supplierReadContext() }
+        catch { discard(); detailErrorMessage = error.userFriendlyMessage; return }
+        let captured = generation
 
         isLoadingDetail = true
         detailErrorMessage = nil
         detailInfoMessage = nil
         detailReferenceWarning = nil
-        defer { isLoadingDetail = false }
+        defer { if generation == captured { isLoadingDetail = false } }
 
         do {
             let payment = try await repository.getSupplierPayment(id: id)
+            guard valid(captured) else { return }
             guard payment.id == id else {
                 throw AppError.decoding("El backend respondió otro pago a proveedor.")
             }
             let result = await presentation(for: payment)
+            guard valid(captured) else { return }
             detailPayments[id] = result.presentation
             if result.referenceUnavailable {
                 detailReferenceWarning = supplierReferenceWarning
             }
             replaceInList(payment)
             await hydratePayableReferences(for: payment)
+            _ = valid(captured)
         } catch {
+            guard generation == captured else { return }
+            accessError(error)
             detailErrorMessage = error.userFriendlyMessage
         }
     }
@@ -201,7 +260,8 @@ class AdminSupplierPaymentViewModel: ObservableObject {
             detailErrorMessage = "Tu usuario no tiene permiso para consultar este pago a proveedor."
             return nil
         }
-        guard isVoidingPaymentId == nil else { return nil }
+        let captured = generation
+        guard valid(captured), isVoidingPaymentId == nil, !isLoadingDetail, !isLoading else { return nil }
         guard let payment = paymentPresentation(id: id)?.payment else {
             detailErrorMessage = "Actualiza el detalle antes de anular el pago."
             return nil
@@ -240,19 +300,24 @@ class AdminSupplierPaymentViewModel: ObservableObject {
 
         do {
             let result = try await repository.voidSupplierPayment(id: payment.id, input: input)
+            guard valid(captured) else { return nil }
             guard result.supplierPayment.id == payment.id else {
                 throw AppError.decoding("El backend respondió otro pago después de la anulación.")
             }
             let presentationResult = await presentation(for: result.supplierPayment)
+            guard valid(captured) else { return nil }
             detailPayments[payment.id] = presentationResult.presentation
             replaceInList(result.supplierPayment)
             await hydratePayableReferences(for: result.supplierPayment)
+            guard valid(captured) else { return nil }
             detailInfoMessage = voidSuccessMessage(
                 status: result.supplierPayment.status,
                 replayed: result.idempotencyReplayed == true
             )
             return result.supplierPayment
         } catch {
+            guard generation == captured else { return nil }
+            accessError(error)
             detailErrorMessage = error.userFriendlyMessage
             return nil
         }
@@ -293,8 +358,9 @@ class AdminSupplierPaymentViewModel: ObservableObject {
     private func presentation(
         for payment: AdminSupplierPayment
     ) async -> (presentation: AdminSupplierPaymentPresentation, referenceUnavailable: Bool) {
+        let captured = generation
         if supplierNameCache[payment.supplierId] == nil {
-            guard PermissionSet(permissions).can(PermissionCatalog.suppliersView) else {
+            guard AdminSupplierAccess.canView(permissions) else {
                 return (
                     AdminSupplierPaymentPresentation(payment: payment, supplierName: nil),
                     true
@@ -302,7 +368,7 @@ class AdminSupplierPaymentViewModel: ObservableObject {
             }
             do {
                 let supplier = try await repository.getSupplier(id: payment.supplierId)
-                guard supplier.id == payment.supplierId else {
+                guard valid(captured), supplier.id == payment.supplierId else {
                     return (
                         AdminSupplierPaymentPresentation(payment: payment, supplierName: nil),
                         true
@@ -330,7 +396,8 @@ class AdminSupplierPaymentViewModel: ObservableObject {
         payableReferenceTitles = [:]
         var unavailableReference = false
 
-        guard PermissionSet(permissions).can(PermissionCatalog.payablesView) else {
+        let captured = generation
+        guard AdminPayableAccess.canViewList(permissions) else {
             if !payment.allocations.isEmpty {
                 detailReferenceWarning = payableReferenceWarning
             }
@@ -339,6 +406,7 @@ class AdminSupplierPaymentViewModel: ObservableObject {
 
         var attemptedPayableIds = Set<String>()
         for allocation in payment.allocations {
+            guard valid(captured) else { return }
             guard attemptedPayableIds.insert(allocation.payableId).inserted else { continue }
             if let cached = payableReferenceTitleCache[allocation.payableId] {
                 payableReferenceTitles[allocation.payableId] = cached
@@ -346,12 +414,13 @@ class AdminSupplierPaymentViewModel: ObservableObject {
             }
             do {
                 let payable = try await repository.getPayable(id: allocation.payableId, asOf: nil)
-                guard payable.id == allocation.payableId,
+                guard valid(captured), payable.id == allocation.payableId, payable.branchId == payment.branchId, payable.currency == payment.currency,
                       payable.supplierId == payment.supplierId else {
                     unavailableReference = true
                     continue
                 }
                 let title = await payableTitle(for: payable, payment: payment)
+                guard valid(captured) else { return }
                 payableReferenceTitleCache[allocation.payableId] = title
                 payableReferenceTitles[allocation.payableId] = title
             } catch {
@@ -369,10 +438,10 @@ class AdminSupplierPaymentViewModel: ObservableObject {
         payment: AdminSupplierPayment
     ) async -> String {
         if payable.sourceType.uppercased() == "SUPPLIER_DOCUMENT",
-           PermissionSet(permissions).can(PermissionCatalog.supplierDocumentsView) {
+           payable.sourceVisible != false, AdminSupplierDocumentAccess.canView(permissions) {
             do {
                 let document = try await repository.getSupplierDocument(id: payable.sourceId)
-                if document.id == payable.sourceId,
+                if document.id == payable.sourceId, document.branchId == payment.branchId, document.currency == payment.currency,
                    document.supplierId == payment.supplierId {
                     return "Documento \(document.documentNumber)"
                 }
