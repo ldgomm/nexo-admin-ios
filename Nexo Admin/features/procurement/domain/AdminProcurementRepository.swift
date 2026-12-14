@@ -149,11 +149,20 @@ struct RemoteAdminProcurementRepository: AdminProcurementRepository {
         ).toDomain()
     }
 
+    func reviewProfile(_ draft: AdminSupplierProfileDraft, origin: APICommandContext) async throws -> AdminSupplierProfileReview {
+        try await api.reviewProfile(draft, origin: origin)
+    }
+
     func updateSupplier(
         id: String,
         input: AdminSupplierWriteInput
     ) async throws -> AdminSupplierMutationResult {
-        try await api.updateSupplier(id: id, request: input.toDTO()).toDomain()
+        guard let approval = input.profileApproval, approval.original.id == id else { throw SupplierEditError.locked }
+        let command = try AdminSupplierProfileDraft(approval.original, input, reason: approval.reason, reviewToken: approval.token)
+        let response = try await api.updateSupplier(command, key: approval.key, origin: approval.origin)
+        let result = try response.toDomain()
+        try command.verify(result)
+        return result
     }
 
     func reviewTerms(id: String, draft: AdminSupplierTermsDraft, origin: APICommandContext) async throws -> AdminSupplierTermsReview {

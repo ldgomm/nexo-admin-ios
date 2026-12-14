@@ -105,6 +105,25 @@ struct AdminSupplierDirectoryClient: Sendable {
         return result
     }
 
+    func reviewProfile(_ draft: AdminSupplierProfileDraft, origin: APICommandContext) async throws -> AdminSupplierProfileReview {
+        guard draft.reviewToken == nil else { throw SupplierEditError.invalid }
+        let review: AdminSupplierProfileReview = try await profileRequest(id: draft.id,
+            path: AdminProcurementRoutes.supplier(draft.id) + "/profile", input: draft, origin: origin, key: nil)
+        try review.verify(draft)
+        return review
+    }
+
+    func updateProfile(_ draft: AdminSupplierProfileDraft, key: String, origin: APICommandContext) async throws -> AdminSupplierEnvelopeDTO {
+        guard let token = draft.reviewToken, token.utf8.count == 64,
+              token.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil, UUID(uuidString: key) != nil
+        else { throw SupplierEditError.locked }
+        let result: AdminSupplierEnvelopeDTO = try await profileRequest(id: draft.id,
+            path: AdminProcurementRoutes.supplier(draft.id), input: draft, origin: origin, key: key)
+        guard result.meta.appliedVersion == draft.version + 1, result.meta.reviewToken == token else { throw SupplierEditError.receipt }
+        try draft.verify(result.toDomain())
+        return result
+    }
+
     func reviewTerms(id: String, draft: AdminSupplierTermsDraft, origin: APICommandContext) async throws -> AdminSupplierTermsReview {
         let result: AdminSupplierTermsReview = try await profileRequest(id: id, path: AdminProcurementRoutes.supplierTerms(id),
             input: draft, origin: origin, key: nil)
@@ -132,7 +151,8 @@ struct AdminSupplierDirectoryClient: Sendable {
         guard id.range(of: #"^sup_[A-Za-z0-9][A-Za-z0-9._-]{0,123}$"#, options: .regularExpression) != nil,
               let current = try context(), origin == nil || current == origin else { throw APICommandError.contextChanged }
         var endpoint = APIEndpoint(path: path + (key == nil ? "/preview" : ""),
-                                   method: .post, requiresOrganization: true, idempotencyKey: key)
+                                   method: key != nil && path == AdminProcurementRoutes.supplier(id) ? .put : .post,
+                                   requiresOrganization: true, idempotencyKey: key)
         endpoint.supplierChangeContext = current
         let result: Response = try await apiClient.send(endpoint, body: input)
         try Task.checkCancellation()

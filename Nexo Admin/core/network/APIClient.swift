@@ -223,6 +223,12 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             }
             if endpoint.supplierChangeContext != nil, [400,409].contains(httpResponse.statusCode) {
                 switch decodeAPIError(data).error {
+                case "SUPPLIER_PROFILE_VERSION_CHANGED", "SUPPLIER_PROFILE_REVIEW_CHANGED", "SUPPLIER_PROFILE_KEY_REUSED": throw SupplierEditError.stale
+                case "SUPPLIER_PROFILE_SHARED_PARTY": throw SupplierEditError.shared
+                case "SUPPLIER_PROFILE_CONTACT_REVIEW": throw SupplierEditError.contacts
+                case "SUPPLIER_PROFILE_CATEGORY_REMOVAL": throw SupplierEditError.categories
+                case "SUPPLIER_PROFILE_INPUT_INVALID": throw SupplierEditError.invalid
+                case "SUPPLIER_PROFILE_UNCHANGED": throw SupplierEditError.unchanged
                 case "SUPPLIER_TERMS_VERSION_CHANGED": throw AdminSupplierTermsError.outdated
                 case "SUPPLIER_TERMS_UNCHANGED": throw AdminSupplierTermsError.unchanged
                 case "SUPPLIER_TERMS_KEY_REUSED": throw AdminSupplierTermsError.keyReused
@@ -279,6 +285,8 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             }
         } catch let warehouseError as WarehouseCommandFailure {
             throw warehouseError
+        } catch let editError as SupplierEditError {
+            throw editError
         } catch let termsError as AdminSupplierTermsError {
             throw termsError
         } catch let statusError as AdminSupplierStatusError {
@@ -442,9 +450,12 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
         }
         if let context = endpoint.supplierChangeContext {
             let preview = endpoint.path.hasSuffix("/preview")
-            let pattern = #"^/api/v1/admin/procurement/suppliers/sup_[A-Za-z0-9][A-Za-z0-9._-]{0,123}/(status|payment-terms)(/preview)?$"#
-            guard endpoint.path.range(of: pattern, options: .regularExpression) != nil,
-                  endpoint.method == .post, body != nil, endpoint.requiresAuth, endpoint.requiresOrganization,
+            let root = #"^/api/v1/admin/procurement/suppliers/sup_[A-Za-z0-9][A-Za-z0-9._-]{0,123}"#
+            let write = endpoint.method == .put && endpoint.path.range(of: root + #"\z"#, options: .regularExpression) != nil
+            let pattern = root + #"/((status|payment-terms)(/preview)?|profile/preview)\z"#
+            let change = endpoint.method == .post && endpoint.path.range(of: pattern, options: .regularExpression) != nil
+            guard write || change, body != nil, endpoint.requiresAuth, endpoint.requiresOrganization,
+                  endpoint.warehouseCommandContext == nil, endpoint.customerImportContext == nil, endpoint.customerMatchContext == nil,
                   endpoint.queryItems.isEmpty, endpoint.headers.isEmpty, endpoint.branchId == nil, endpoint.catalogRevision == nil,
                   endpoint.readContext == nil, endpoint.bodylessCommandContext == nil, endpoint.inventoryAdjustmentContext == nil,
                   endpoint.supplierRegistrationContext == nil,

@@ -123,7 +123,8 @@ protocol AdminProcurementAPI: AdminSupplierContextProviding {
         _ request: AdminSupplierWriteRequestDTO,
         idempotencyKey: String
     ) async throws -> AdminSupplierEnvelopeDTO
-    func updateSupplier(id: String, request: AdminSupplierWriteRequestDTO) async throws -> AdminSupplierEnvelopeDTO
+    func reviewProfile(_ draft: AdminSupplierProfileDraft, origin: APICommandContext) async throws -> AdminSupplierProfileReview
+    func updateSupplier(_ draft: AdminSupplierProfileDraft, key: String, origin: APICommandContext) async throws -> AdminSupplierEnvelopeDTO
     func previewStatus(id: String, request: AdminSupplierStatusRequestDTO) async throws -> AdminSupplierStatusReview
     func changeSupplierStatus(
         id: String,
@@ -293,14 +294,12 @@ struct RemoteAdminProcurementAPI: AdminProcurementAPI {
         try await directory.create(input, key: idempotencyKey, review: reviewToken)
     }
 
-    func updateSupplier(
-        id: String,
-        request: AdminSupplierWriteRequestDTO
-    ) async throws -> AdminSupplierEnvelopeDTO {
-        try await apiClient.send(
-            endpoint(path: AdminProcurementRoutes.supplier(id), method: .put),
-            body: request
-        )
+    func reviewProfile(_ draft: AdminSupplierProfileDraft, origin: APICommandContext) async throws -> AdminSupplierProfileReview {
+        try await directory.reviewProfile(draft, origin: origin)
+    }
+
+    func updateSupplier(_ draft: AdminSupplierProfileDraft, key: String, origin: APICommandContext) async throws -> AdminSupplierEnvelopeDTO {
+        try await directory.updateProfile(draft, key: key, origin: origin)
     }
 
     func reviewTerms(id: String, draft: AdminSupplierTermsDraft, origin: APICommandContext) async throws -> AdminSupplierTermsReview {

@@ -245,6 +245,7 @@ class AdminSupplierViewModel: ObservableObject {
     }
 
     private func clearDirectory() {
+        endProfileChange()
         suppliers = []
         activeQuery = nil
         nextCursor = nil
@@ -258,6 +259,7 @@ class AdminSupplierViewModel: ObservableObject {
     }
 
     func loadDetail(id: String) async {
+        endProfileChange()
         detailGeneration += 1
         let generation = detailGeneration
         detail = nil
@@ -336,6 +338,113 @@ class AdminSupplierViewModel: ObservableObject {
             // A network failure may follow a committed create. Keep the same operation key for the retry.
             if error is AdminSupplierRegistrationError || error is APICommandError { discardRegistrationReview() }
             errorMessage = error.userFriendlyMessage
+            return false
+        }
+    }
+
+    @Published private(set) var profileReview: AdminSupplierProfileReview?
+    private var reviewedProfile: (draft: AdminSupplierProfileDraft, approval: SupplierEditApproval)?
+    private var profileOrigin: APICommandContext?
+    private var profileGeneration = 0
+
+    func beginProfileChange() {
+        endProfileChange()
+        clearMessages()
+        guard canUpdate, detail?.sensitiveFieldsAvailable == true, let context = detailContext,
+              (try? repository.supplierReadContext()) == context,
+              directoryContext == nil || directoryContext == context else {
+            errorMessage = SupplierEditError.locked.errorDescription
+            return
+        }
+        profileOrigin = context
+    }
+
+    func discardProfileReview() {
+        profileGeneration += 1
+        profileReview = nil
+        reviewedProfile = nil
+    }
+
+    func endProfileChange() {
+        discardProfileReview()
+        profileOrigin = nil
+    }
+
+    private func profileContext(_ row: AdminSupplier) throws -> APICommandContext {
+        guard canUpdate, detail == row, let context = profileOrigin,
+              detailContext == context, directoryContext == nil || directoryContext == context,
+              try repository.supplierReadContext() == context else { throw APICommandError.contextChanged }
+        return context
+    }
+
+    private func profileFailure(_ error: Error, original: AdminSupplier) async {
+        if error is APICommandError || (error as? AppError).map({ [.forbidden, .unauthorized, .missingSession].contains($0) }) == true {
+            clearDirectory()
+            detailError = error.userFriendlyMessage
+        } else if (error as? SupplierEditError) == .stale || (error as? AppError) == .notFound {
+            await loadDetail(id: original.id)
+        } else if error is SupplierEditError {
+            discardProfileReview()
+        }
+        errorMessage = error.userFriendlyMessage
+    }
+
+    func reviewProfile(_ row: AdminSupplier, input: AdminSupplierWriteInput, reason: String) async {
+        guard !isSaving else { return }
+        clearMessages()
+        discardProfileReview()
+        let generation = profileGeneration
+        isSaving = true
+        defer { isSaving = false }
+        do {
+            let origin = try profileContext(row)
+            if let message = validate(input) { errorMessage = message; return }
+            let draft = try AdminSupplierProfileDraft(row, input, reason: reason)
+            let review = try await repository.reviewProfile(draft, origin: origin)
+            guard generation == profileGeneration else { return }
+            try Task.checkCancellation()
+            guard try profileContext(row) == origin else { throw APICommandError.contextChanged }
+            try review.verify(draft)
+            let approval = SupplierEditApproval(original: row, reason: draft.reason, origin: origin,
+                token: review.reviewToken, key: UUID().uuidString.lowercased())
+            reviewedProfile = (draft, approval)
+            profileReview = review
+        } catch {
+            if generation == profileGeneration { await profileFailure(error, original: row) }
+        }
+    }
+
+    func confirmProfile(_ row: AdminSupplier, input: AdminSupplierWriteInput, reason: String) async -> Bool {
+        guard !isSaving, let review = profileReview, let saved = reviewedProfile else { return false }
+        guard row == saved.draft.original, input == saved.draft.input, reason.trimmedOrNil == saved.draft.reason,
+              review.reviewToken == saved.approval.token else {
+            discardProfileReview()
+            return false
+        }
+        let generation = profileGeneration
+        clearMessages()
+        isSaving = true
+        defer { isSaving = false }
+        do {
+            let origin = try profileContext(row)
+            guard origin == saved.approval.origin else { throw APICommandError.contextChanged }
+            try review.verify(saved.draft)
+            var command = input
+            command.profileApproval = saved.approval
+            let result = try await repository.updateSupplier(id: row.id, input: command)
+            guard generation == profileGeneration else { return false }
+            try Task.checkCancellation()
+            guard try profileContext(row) == origin else { throw APICommandError.contextChanged }
+            try saved.draft.verify(result)
+            endProfileChange()
+            upsert(result.supplier)
+            successMessage = result.idempotencyReplayed == true
+                ? "El cambio ya estaba registrado. La ficha muestra los datos vigentes."
+                : "Se actualizó la ficha del proveedor."
+            if activeQuery != nil { await refresh() }
+            return true
+        } catch {
+            if generation == profileGeneration { await profileFailure(error, original: row) }
             return false
         }
     }

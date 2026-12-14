@@ -180,7 +180,7 @@ struct AdminSupplierDetailView: View {
     @ObservedObject var viewModel: AdminSupplierViewModel
     let supplierId: String
 
-    @State private var showingEdit = false
+    @State private var editingSupplier: AdminSupplier?
     @State private var termsSupplier: AdminSupplier?
     @State private var statusSupplier: AdminSupplier?
 
@@ -200,12 +200,8 @@ struct AdminSupplierDetailView: View {
         }
         .task(id: supplierId) { await viewModel.loadDetail(id: supplierId) }
         .navigationTitle(viewModel.detail.flatMap { $0.id == supplierId ? $0.displayName : nil } ?? "Proveedor")
-        .sheet(isPresented: $showingEdit) {
-            if let supplier = viewModel.detail, supplier.id == supplierId {
-                NavigationStack {
-                    AdminSupplierEditorView(viewModel: viewModel, supplier: supplier)
-                }
-            }
+        .sheet(item: $editingSupplier) { supplier in
+            NavigationStack { AdminSupplierEditorView(viewModel: viewModel, supplier: supplier) }
         }
         .sheet(item: $termsSupplier) { supplier in
             NavigationStack { AdminSupplierTermsView(viewModel: viewModel, supplier: supplier) }
@@ -218,6 +214,9 @@ struct AdminSupplierDetailView: View {
 
     private func supplierList(_ supplier: AdminSupplier) -> some View {
         List {
+            if let message = viewModel.errorMessage, message == SupplierEditError.stale.errorDescription {
+                Section { NexoAdminUXInlineMessage(title: "Revisa la ficha actual", message: message, tone: .danger) }
+            }
             Section("Identidad") {
                 LabeledContent("Razón social", value: supplier.legalName)
                 if let tradeName = supplier.tradeName {
@@ -301,8 +300,8 @@ struct AdminSupplierDetailView: View {
 
             if viewModel.canUpdate || viewModel.canManageStatus {
                 Section("Acciones") {
-                    if viewModel.canUpdate {
-                        Button("Editar proveedor") { showingEdit = true }
+                    if viewModel.canUpdate && supplier.sensitiveFieldsAvailable {
+                        Button("Editar proveedor") { editingSupplier = supplier }
                     }
                     if viewModel.canManageStatus {
                         Button("Cambiar estado") { viewModel.beginStatusChange(); statusSupplier = supplier }
@@ -340,6 +339,7 @@ struct AdminSupplierEditorView: View {
     @State private var notes: String
     @State private var contacts: [AdminSupplierContactInput]
     @State private var idempotencyKey: String
+    @State private var editReason = ""
 
     init(viewModel: AdminSupplierViewModel, supplier: AdminSupplier?) {
         self.viewModel = viewModel
@@ -386,16 +386,22 @@ struct AdminSupplierEditorView: View {
             Section("Identidad") {
                 TextField("Razón social", text: $legalName)
                 TextField("Nombre comercial", text: $tradeName)
-                Picker("Tipo de identificación", selection: $identificationType) {
-                    Text("Sin identificación").tag("NONE")
-                    ForEach(AdminSupplierIdentificationType.allCases) { type in
-                        Text(type.title).tag(type.rawValue)
+                if let supplier {
+                    LabeledContent("Identificación", value: supplier.identificationNumber ?? "Sin identificación")
+                    Text("Este cambio conserva la identificación, la moneda, las condiciones de pago y los documentos anteriores.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                } else {
+                    Picker("Tipo de identificación", selection: $identificationType) {
+                        Text("Sin identificación").tag("NONE")
+                        ForEach(AdminSupplierIdentificationType.allCases) { type in
+                            Text(type.title).tag(type.rawValue)
+                        }
                     }
-                }
-                if identificationType != "NONE" {
-                    TextField("Número de identificación", text: $identificationNumber)
-                        .textInputAutocapitalization(.characters)
-                        .autocorrectionDisabled()
+                    if identificationType != "NONE" {
+                        TextField("Número de identificación", text: $identificationNumber)
+                            .textInputAutocapitalization(.characters)
+                            .autocorrectionDisabled()
+                    }
                 }
             }
 
@@ -410,6 +416,9 @@ struct AdminSupplierEditorView: View {
             }
 
             Section("Clasificación") {
+                if let supplier, !supplier.categories.isEmpty {
+                    Text("Añade categorías sin retirar las existentes.").font(.footnote).foregroundStyle(.secondary)
+                }
                 TextField("Categorías separadas por coma", text: $categories, axis: .vertical)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -451,8 +460,10 @@ struct AdminSupplierEditorView: View {
                             }
                         TextField("Notas", text: $contact.notes, axis: .vertical)
                             .lineLimit(1...3)
-                        Button("Eliminar contacto", role: .destructive) {
-                            contacts.removeAll(where: { $0.localId == contact.localId })
+                        if contact.serverId == nil {
+                            Button("Quitar contacto nuevo", role: .destructive) {
+                                contacts.removeAll(where: { $0.localId == contact.localId })
+                            }
                         }
                     }
                     .padding(.vertical, 5)
@@ -468,6 +479,28 @@ struct AdminSupplierEditorView: View {
             Section("Notas internas") {
                 TextField("Notas", text: $notes, axis: .vertical)
                     .lineLimit(2...5)
+            }
+
+            if supplier != nil {
+                Section("Motivo de la edición") {
+                    TextField("Motivo", text: $editReason, axis: .vertical).lineLimit(2...4)
+                    Text("Este motivo se guardará en la auditoría. Evita datos personales.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                if let review = viewModel.profileReview {
+                    Section("Revisión de la ficha") {
+                        LabeledContent("Versión revisada", value: String(review.expectedVersion))
+                        LabeledContent("Razón social anterior", value: review.previousLegalName)
+                        LabeledContent("Razón social propuesta", value: review.legalName)
+                        Text(review.labels.joined(separator: " · "))
+                        if review.matchCount > 0 {
+                            Text("Otros proveedores con el mismo nombre (\(review.matchCount))").font(.headline)
+                            ForEach(review.matches) { match in LabeledContent(match.name, value: match.id) }
+                            Text("Comprueba que estos proveedores son distintos. Se conservarán todas las fichas.")
+                        }
+                        Button("Volver a editar") { viewModel.discardProfileReview() }
+                    }
+                }
             }
 
             if supplier == nil, let review = viewModel.nameReview {
@@ -497,12 +530,13 @@ struct AdminSupplierEditorView: View {
                     HStack {
                         Spacer()
                         if viewModel.isSaving { ProgressView().padding(.trailing, 6) }
-                        Text(supplier == nil ? "Crear proveedor" : "Guardar proveedor")
+                        Text(saveTitle)
                             .fontWeight(.semibold)
                         Spacer()
                     }
                 }
-                .disabled(viewModel.isSaving || (supplier != nil && !viewModel.canViewSensitive))
+                .disabled(viewModel.isSaving || (supplier != nil && (!viewModel.canUpdate ||
+                    supplier != viewModel.detail || editReason.trimmedOrNil == nil)))
             }
         }
         .navigationTitle(supplier == nil ? "Nuevo proveedor" : "Editar proveedor")
@@ -512,9 +546,19 @@ struct AdminSupplierEditorView: View {
             }
         }
         .onAppear {
-            if supplier == nil { viewModel.beginRegistration() } else { viewModel.clearMessages() }
+            if supplier == nil { viewModel.beginRegistration() } else { viewModel.beginProfileChange() }
         }
-        .onChange(of: draft) { _, _ in viewModel.discardRegistrationReview() }
+        .onDisappear { if supplier != nil { viewModel.endProfileChange() } }
+        .onChange(of: draft) { _, _ in
+            if supplier == nil { viewModel.discardRegistrationReview() } else { viewModel.discardProfileReview() }
+        }
+        .onChange(of: editReason) { _, _ in viewModel.discardProfileReview() }
+        .onChange(of: viewModel.detail) { _, current in
+            if let supplier, current != supplier && !viewModel.isSaving { dismiss() }
+        }
+        .onChange(of: viewModel.isSaving) { _, saving in
+            if let supplier, !saving && viewModel.detail != supplier { dismiss() }
+        }
         .interactiveDismissDisabled(viewModel.isSaving)
     }
 
@@ -550,11 +594,21 @@ struct AdminSupplierEditorView: View {
 
     }
 
+    private var saveTitle: String {
+        guard supplier != nil else { return "Crear proveedor" }
+        guard let review = viewModel.profileReview else { return "Revisar cambios" }
+        return review.matchCount == 0 ? "Confirmar cambios" : "Son proveedores distintos. Confirmar cambios"
+    }
+
     private func save(confirmingName: Bool = false) async {
         let input = draft
         let saved: Bool
         if let supplier {
-            saved = await viewModel.update(id: supplier.id, input: input)
+            guard viewModel.profileReview != nil else {
+                await viewModel.reviewProfile(supplier, input: input, reason: editReason)
+                return
+            }
+            saved = await viewModel.confirmProfile(supplier, input: input, reason: editReason)
         } else {
             saved = await viewModel.create(input, confirmingName: confirmingName)
         }

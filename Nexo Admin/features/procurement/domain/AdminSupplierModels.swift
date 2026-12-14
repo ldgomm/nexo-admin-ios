@@ -214,6 +214,7 @@ struct AdminSupplierWriteInput: Equatable, Sendable {
     var expectedVersion: Int64?
     let idempotencyKey: String
     var importSource: SupplierImportSource? = nil
+    var profileApproval: SupplierEditApproval? = nil
 }
 
 struct AdminSupplierStatusInput: Equatable, Sendable {
@@ -238,7 +239,7 @@ enum AdminSupplierAccess {
     }
 
     static func canUpdate(_ permissions: Set<String>) -> Bool {
-        PermissionSet(permissions).can(PermissionCatalog.suppliersUpdate)
+        canViewSensitive(permissions) && (PermissionSet(permissions).can(PermissionCatalog.suppliersUpdate) || permissions.contains("business.full_access"))
     }
 
     static func canManageStatus(_ permissions: Set<String>) -> Bool {
@@ -255,6 +256,7 @@ extension AdminSupplierContextProviding {
 }
 
 protocol AdminSupplierRepository: AdminSupplierContextProviding {
+    func reviewProfile(_ draft: AdminSupplierProfileDraft, origin: APICommandContext) async throws -> AdminSupplierProfileReview
     func reviewTerms(id: String, draft: AdminSupplierTermsDraft, origin: APICommandContext) async throws -> AdminSupplierTermsReview
     func applyTerms(id: String, draft: AdminSupplierTermsDraft, key: String, origin: APICommandContext) async throws -> AdminSupplierMutationResult
 
@@ -309,6 +311,10 @@ enum AdminSupplierRegistrationError: Error, LocalizedError {
 }
 
 extension AdminSupplierRepository {
+    func reviewProfile(_ draft: AdminSupplierProfileDraft, origin: APICommandContext) async throws -> AdminSupplierProfileReview {
+        throw SupplierEditError.locked
+    }
+
     func reviewTerms(id: String, draft: AdminSupplierTermsDraft, origin: APICommandContext) async throws -> AdminSupplierTermsReview {
         throw AdminSupplierTermsError.invalidResponse
     }

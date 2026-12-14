@@ -374,3 +374,222 @@ final class AdminSupplierTermsTests: XCTestCase {
         catch AdminSupplierTermsError.outdated {}
     }
 }
+
+private final class SupplierProfileTestRepository: AdminSupplierRepository, @unchecked Sendable {
+    var origin = APICommandContext(organizationId: "org", userId: "owner", sessionId: "profile")
+    var current = AdminSupplier.fixture(id: "sup_001")
+    var answers = 0
+    var keys: [String] = []
+    var confirm: (AdminSupplierWriteInput) throws -> AdminSupplierMutationResult = { _ in throw AppError.transport("Lost response") }
+
+    func supplierReadContext() throws -> APICommandContext? { origin }
+    func getSupplier(id: String) async throws -> AdminSupplier { current }
+    func listSuppliers(query: AdminSupplierListQuery) async throws -> AdminSupplierPage {
+        .init(suppliers: [current], nextCursor: nil, hasMore: false)
+    }
+    func createSupplier(_ input: AdminSupplierWriteInput) async throws -> AdminSupplierMutationResult { throw AppError.forbidden }
+    func changeSupplierStatus(id: String, input: AdminSupplierStatusInput) async throws -> AdminSupplierMutationResult { throw AppError.forbidden }
+    func reviewProfile(_ draft: AdminSupplierProfileDraft, origin: APICommandContext) async throws -> AdminSupplierProfileReview {
+        answers += 1
+        return .init(supplierId: draft.id, expectedVersion: draft.version, changedFields: ["legalName"],
+                     previousLegalName: draft.original.legalName, legalName: draft.input.legalName, tradeName: draft.original.tradeName,
+                     matchCount: 1, matches: [.init(id: "sup_002", name: "Market")], reviewToken: String(repeating: "a", count: 64))
+    }
+    func updateSupplier(id: String, input: AdminSupplierWriteInput) async throws -> AdminSupplierMutationResult {
+        guard let approval = input.profileApproval else { throw AppError.forbidden }
+        keys.append(approval.key)
+        return try confirm(input)
+    }
+}
+
+extension AdminSupplierRegistrationTests {
+    private func profileInput(_ row: AdminSupplier) -> AdminSupplierWriteInput {
+        var input = draft()
+        input.legalName = "Market"
+        input.tradeName = row.tradeName ?? ""
+        input.expectedVersion = row.version
+        input.identificationType = row.identificationType
+        input.identificationNumber = row.identificationNumber ?? ""
+        input.phone = row.phone ?? ""
+        input.email = row.email ?? ""
+        input.address = row.address ?? ""
+        input.notes = row.notes ?? ""
+        input.categories = row.categories
+        input.contacts = (row.contacts ?? []).map {
+            AdminSupplierContactInput(serverId: $0.id, name: $0.name, role: $0.role ?? "",
+                email: $0.email ?? "", phone: $0.phone ?? "", isPrimary: $0.isPrimary, notes: $0.notes ?? "")
+        }
+        input.paymentTermsMode = row.paymentTerms.mode
+        input.netDays = row.paymentTerms.netDays
+        input.paymentTermsLabel = row.paymentTerms.label ?? ""
+        input.paymentTermsNotes = row.paymentTerms.notes ?? ""
+        return input
+    }
+
+    func testSupplierEditExcludesProtectedFieldsAndRequiresAnUnmaskedOriginalAndStableContacts() throws {
+        let original = AdminSupplier.fixture()
+        let input = profileInput(original)
+        let change = try AdminSupplierProfileDraft(original, input, reason: "  Correction  ")
+        let data = try JSONEncoder().encode(change)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String:Any])
+        let profile = try XCTUnwrap(json["profile"] as? [String:Any])
+        XCTAssertEqual(Set(json.keys), ["profile","expectedVersion","reason"])
+        XCTAssertEqual(json["reason"] as? String, "Correction")
+        XCTAssertEqual(Set(profile.keys), ["legalName","tradeName","notes","paymentTermsNotes","categories","address","email","phone","contacts"])
+        XCTAssertTrue(profile["paymentTermsNotes"] is NSNull)
+        XCTAssertEqual((profile["contacts"] as? [[String:Any]])?.first?["id"] as? String, "scon_1")
+        XCTAssertThrowsError(try AdminSupplierProfileDraft(.fixture(contacts: nil), input, reason: "Review"))
+        var altered = input
+        altered.contacts.removeAll()
+        XCTAssertThrowsError(try AdminSupplierProfileDraft(original, altered, reason: "Review"))
+        altered = input
+        altered.netDays = 45
+        XCTAssertThrowsError(try AdminSupplierProfileDraft(original, altered, reason: "Review"))
+        altered = input
+        altered.identificationNumber = "EC-10"
+        XCTAssertThrowsError(try AdminSupplierProfileDraft(original, altered, reason: "Review"))
+        altered = input
+        altered.categories = []
+        XCTAssertThrowsError(try AdminSupplierProfileDraft(original, altered, reason: "Review"))
+        XCTAssertThrowsError(try AdminSupplierProfileDraft(original, input, reason: "  "))
+        XCTAssertFalse(AdminSupplierAccess.canUpdate(["suppliers.update","suppliers.view"]))
+        XCTAssertFalse(AdminSupplierAccess.canUpdate(["suppliers.update","suppliers.sensitive_view"]))
+        XCTAssertTrue(AdminSupplierAccess.canUpdate(["suppliers.view","suppliers.update","suppliers.sensitive_view"]))
+    }
+
+    func testSupplierEditShowsMatchesRequiresASeparateDecisionAndKeepsTheSameRetryKey() async throws {
+        let source = SupplierProfileTestRepository()
+        let row = source.current
+        let vm = AdminSupplierViewModel(repository: source, permissions: ["business.full_access"])
+        await vm.refresh()
+        await vm.loadDetail(id: row.id)
+        vm.beginProfileChange()
+        let input = profileInput(row)
+        let early = await vm.confirmProfile(row, input: input, reason: "Review")
+        XCTAssertFalse(early)
+        await vm.reviewProfile(row, input: input, reason: "Review")
+        XCTAssertEqual(vm.profileReview?.matches.first?.id, "sup_002")
+        XCTAssertTrue(source.keys.isEmpty)
+        let lost = await vm.confirmProfile(row, input: input, reason: "Review")
+        XCTAssertFalse(lost)
+        XCTAssertNotNil(vm.profileReview)
+        source.confirm = { command in
+            XCTAssertEqual(command.profileApproval?.token, String(repeating: "a", count: 64))
+            source.current = .fixture(id: row.id, legalName: "Market", version: 2)
+            return .init(supplier: source.current, requestId: UUID().uuidString, idempotencyReplayed: true)
+        }
+        let recovered = await vm.confirmProfile(row, input: input, reason: "Review")
+        XCTAssertTrue(recovered)
+        XCTAssertEqual(source.keys.count, 2)
+        XCTAssertEqual(Set(source.keys).count, 1)
+        XCTAssertEqual(source.answers, 1)
+        XCTAssertNil(vm.profileReview)
+        XCTAssertEqual(vm.detail?.version, 2)
+        XCTAssertEqual(vm.suppliers.first?.legalName, "Market")
+    }
+
+
+    func testSupplierEditDiscardsAChangedFormOrAnotherSessionBeforeAnyRequest() async throws {
+        let source = SupplierProfileTestRepository()
+        let row = source.current
+        let input = profileInput(row)
+        let vm = AdminSupplierViewModel(repository: source, permissions: ["business.full_access"])
+        await vm.loadDetail(id: row.id)
+        vm.beginProfileChange()
+        await vm.reviewProfile(row, input: input, reason: "Review")
+        var edited = input
+        edited.notes = "Changed after preview"
+        let altered = await vm.confirmProfile(row, input: edited, reason: "Review")
+        XCTAssertFalse(altered)
+        XCTAssertNil(vm.profileReview)
+        await vm.reviewProfile(row, input: input, reason: "Review")
+        XCTAssertNotNil(vm.profileReview)
+        source.origin = .init(organizationId: "other", userId: "owner", sessionId: "next")
+        let switched = await vm.confirmProfile(row, input: input, reason: "Review")
+        XCTAssertFalse(switched)
+        XCTAssertNil(vm.detail)
+        XCTAssertTrue(source.keys.isEmpty)
+        XCTAssertNil(vm.profileReview)
+    }
+
+    func testSupplierEditRejectsAnUnrelatedOrStaleReceipt() async throws {
+        let source = SupplierProfileTestRepository()
+        let row = source.current
+        let input = profileInput(row)
+        let vm = AdminSupplierViewModel(repository: source, permissions: ["business.full_access"])
+        await vm.loadDetail(id: row.id)
+        vm.beginProfileChange()
+        let draft = try AdminSupplierProfileDraft(row, input, reason: "Review")
+        for other in [AdminSupplier.fixture(id: "sup_hidden", legalName: "Market", version: 2),
+                      .fixture(id: row.id, legalName: "Other", version: 2),
+                      .fixture(id: row.id, legalName: "Market", version: 3),
+                      .fixture(id: row.id, legalName: "Market", version: 2, contacts: []),
+                      .fixture(id: row.id, legalName: "Market", status: .blocked, version: 2)] {
+            XCTAssertThrowsError(try draft.verify(.init(supplier: other, requestId: UUID().uuidString, idempotencyReplayed: false)))
+        }
+        await vm.reviewProfile(row, input: input, reason: "Review")
+        source.current = .fixture(id: row.id, legalName: "New version", version: 2)
+        source.confirm = { _ in throw SupplierEditError.stale }
+        let saved = await vm.confirmProfile(row, input: input, reason: "Review")
+        XCTAssertFalse(saved)
+        XCTAssertNil(vm.profileReview)
+        XCTAssertEqual(vm.detail?.legalName, "New version")
+        XCTAssertEqual(vm.errorMessage, SupplierEditError.stale.errorDescription)
+    }
+
+
+    func testSupplierEditHTTPUsesScopedPreviewThenAnAuthenticatedPutWithMatchingReceipt() async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [RegistrationURLProtocol.self]
+        let session = URLSession(configuration: cfg)
+        defer { RegistrationURLProtocol.install(host, nil); session.invalidateAndCancel() }
+        let token = SessionTokens(accessToken: "fixture", accessTokenExpiresAt: "2099-01-01T00:00:00Z", refreshToken: "fixture-r",
+                                  refreshTokenExpiresAt: "2099-01-01T00:00:00Z", sessionId: "s", userId: "u", mustChangePassword: false)
+        let env = AppEnvironment(baseURL: URL(string: "https://" + host)!, appName: "Nexo Admin", apiVersion: "v1", buildConfiguration: .debug)
+        let client = DefaultAPIClient(environment: env, session: session, tokenStore: InMemoryAuthTokenStore(tokens: token),
+            organizationSelectionStore: InMemoryOrganizationSelectionStore(selectedOrganizationId: "org"), tokenRefreshCoordinator: TokenRefreshCoordinator())
+        let api = RemoteAdminProcurementAPI(apiClient: client)
+        let row = AdminSupplier.fixture(id: "sup_001", contacts: [])
+        let origin = APICommandContext(organizationId: "org", userId: "u", sessionId: "s")
+        let key = UUID().uuidString
+        let review = String(repeating: "b", count: 64)
+        let preview: [String:Any] = ["supplierId": row.id, "expectedVersion": 1, "changedFields": ["legalName"],
+            "previousLegalName": row.legalName, "legalName": "Market", "tradeName": row.tradeName!, "matchCount": 0, "matches": [], "reviewToken": review]
+        let record: [String:Any] = ["id": row.id, "legalName": "Market", "tradeName": row.tradeName!,
+            "identificationType": row.identificationType!.rawValue, "identificationNumber": row.identificationNumber!,
+            "email": row.email!, "phone": row.phone!, "address": row.address!, "notes": row.notes!,
+            "categories": row.categories, "contacts": [], "paymentTerms": ["mode": "NET_DAYS","netDays": 30] as [String:Any],
+            "defaultCurrency": "USD", "status": "ACTIVE", "createdAt": row.createdAt, "createdBy": row.createdBy,
+            "updatedAt": row.updatedAt, "updatedBy": row.updatedBy, "version": 2]
+        let receipt: [String:Any] = ["requestId": UUID().uuidString,"idempotencyReplayed": false,"appliedVersion": 2,"reviewToken": review]
+        let evidence = try JSONSerialization.data(withJSONObject: ["data": record, "meta": receipt])
+        let plan = try JSONSerialization.data(withJSONObject: preview)
+        RegistrationURLProtocol.install(host) { request in
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Organization-Id"), "org")
+            XCTAssertNil(request.value(forHTTPHeaderField: "X-Branch-Id"))
+            XCTAssertNil(request.url?.query)
+            if request.httpMethod == "POST" {
+                XCTAssertEqual(request.url?.path, "/api/v1/admin/procurement/suppliers/sup_001/profile/preview")
+                XCTAssertNil(request.value(forHTTPHeaderField: "Idempotency-Key"))
+                return (200, plan)
+            }
+            XCTAssertEqual(request.httpMethod, "PUT")
+            XCTAssertEqual(request.url?.path, "/api/v1/admin/procurement/suppliers/sup_001")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Idempotency-Key"), key)
+            return (200, evidence)
+        }
+        let input = profileInput(row)
+        let draft = try AdminSupplierProfileDraft(row, input, reason: "Correction")
+        let result = try await api.reviewProfile(draft, origin: origin)
+        let command = try AdminSupplierProfileDraft(row, input, reason: "Correction", reviewToken: result.reviewToken)
+        let edited = try await api.updateSupplier(command, key: key, origin: origin)
+        XCTAssertEqual(edited.data.version, 2)
+        RegistrationURLProtocol.install(host) { _ in (409, Data(#"{"error":"SUPPLIER_PROFILE_REVIEW_CHANGED"}"#.utf8)) }
+        do {
+            _ = try await api.updateSupplier(command, key: key, origin: origin)
+            XCTFail("An obsolete review must be rejected")
+        } catch SupplierEditError.stale {}
+    }
+}
