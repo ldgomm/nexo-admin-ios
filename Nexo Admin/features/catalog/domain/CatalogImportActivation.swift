@@ -28,6 +28,8 @@ struct CatalogImportActivation: CatalogPolicyImpact {
     let unitVersion: Int
     let amount, currency, originalAmount: String
     let priceChanges: Int
+    let categoryChanges: Int?
+    let categoryPath: [AdminCatalogClassificationCategory]?
     let batchId: String
     let line: Int
     let registrationAuditId, previousStatus, status, visibility: String
@@ -47,7 +49,9 @@ struct CatalogImportActivation: CatalogPolicyImpact {
     func validate(item: AdminCatalogControlItem?, at: Date) throws {
         guard itemType=="PRODUCT", sourceType=="IMPORTED", previousStatus=="DRAFT", status=="ACTIVE", visibility=="PRIVATE",
               !stockChanges, !externalPublication, !undoBatchAvailableAfterActivation, expectedVersion>0, expectedVersion<Int.max,
-              priceChanges==expectedVersion-1, unitVersion>0, line>=2, !name.isEmpty, name.count<=256,
+              priceChanges>=0, priceChanges<expectedVersion,
+              (categoryChanges ?? 0)==expectedVersion-1-priceChanges,
+              unitVersion>0, line>=2, !name.isEmpty, name.count<=256,
               [itemId,branchId,activityId,taxProfileId].allSatisfy(AdminCatalogControlWire.id),
               [batchId,registrationAuditId].allSatisfy({ $0.utf8.count==36 && AdminCatalogPriceWire.uuid($0) }),
               sku.range(of:"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",options:.regularExpression) != nil,
@@ -56,6 +60,16 @@ struct CatalogImportActivation: CatalogPolicyImpact {
               AdminCatalogControlWire.money(amount) != nil, AdminCatalogControlWire.money(originalAmount) != nil,
               priceChanges>0 || amount==originalAmount, Set(blockers).count==blockers.count
         else { throw AdminCatalogControlError.invalidResponse }
+        if let count=categoryChanges {
+            guard count>0, let path=categoryPath, (1...17).contains(path.count),
+                  Set(path.map(\.id)).count==path.count, path.allSatisfy({ $0.status=="ACTIVE" })
+            else { throw AdminCatalogControlError.invalidResponse }
+            for level in path {
+                do { try level.validate() } catch { throw AdminCatalogControlError.invalidResponse }
+            }
+        } else if categoryPath != nil {
+            throw AdminCatalogControlError.invalidResponse
+        }
         if let item {
             guard Self.hasHistoryOrDraft(item), item.id==itemId, item.name==name, item.localName==name, item.sku==sku,
                   item.status==previousStatus, item.version==expectedVersion, item.visibility==visibility,

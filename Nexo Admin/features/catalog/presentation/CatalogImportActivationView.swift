@@ -111,6 +111,12 @@ struct CatalogImportActivationView: View {
         LabeledContent("Precio importado",value:effect.currency+" "+effect.originalAmount)
         if effect.priceChanges>0 { LabeledContent("Cambios de precio",value:String(effect.priceChanges)) }
         LabeledContent("Precio al activar",value:effect.currency+" "+effect.amount)
+        if let count=effect.categoryChanges,let path=effect.categoryPath {
+            LabeledContent("Cambios de categoría",value:String(count))
+            LabeledContent("Categoría al activar") {
+                Text(verbatim:path.reversed().map { $0.name+" · v"+String($0.version) }.joined(separator:" › "))
+            }
+        }
         LabeledContent("Lote",value:effect.batchId).font(.caption).textSelection(.enabled)
     }
     @ViewBuilder private func details(_ event: CatalogPolicyReceipt<CatalogImportActivation>) -> some View {

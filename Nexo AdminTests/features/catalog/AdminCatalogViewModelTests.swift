@@ -4429,3 +4429,58 @@ extension AdminCatalogCategoryPreservationTests {
         XCTAssertEqual(r.keys.count,2); XCTAssertEqual(r.keys.first,r.keys.last)
     }
 }
+
+extension AdminCatalogProductImportTests {
+    private func activationLevel(_ id:String="food",status:String="ACTIVE",version:Int=2) -> [String:Any] {
+        ["id":id,"code":"test","name":"Alimentos","status":status,"version":version]
+    }
+
+    func testClassifiedDraftActivationReconcilesPriceAndCategoryChangesAndRetainsThePathInTheReceipt() throws {
+        let path=[activationLevel(),activationLevel("parent")]
+        let (target,review)=try importActivationReview(changes:["priceChanges":1,"categoryChanges":1,"categoryPath":path])
+        try review.validate(target,input:review.impact.input)
+        let command=try CatalogPolicyCommand(target,review:review,input:review.impact.input,reason:"Clasificación revisada")
+        let receipt=importActivationEvent(command)
+        try command.check(receipt,for:target)
+        XCTAssertEqual(receipt.impact.categoryChanges,1)
+        XCTAssertEqual(receipt.impact.categoryPath?.map(\.id),["food","parent"])
+        XCTAssertEqual(receipt.impact.priceChanges,1)
+        let (_,other)=try importActivationReview(changes:["priceChanges":1,"categoryChanges":1,"categoryPath":[activationLevel("other")]])
+        let changed=try CatalogPolicyCommand(target,review:other,input:other.impact.input,reason:"Clasificación revisada")
+        XCTAssertThrowsError(try changed.check(receipt,for:target))
+    }
+
+    func testClassifiedDraftActivationRejectsMissingPartialRepeatedOrInactiveCategoryPaths() throws {
+        let base:[String:Any]=["priceChanges":1,"categoryChanges":1]
+        let (target,incomplete)=try importActivationReview(changes:base)
+        XCTAssertThrowsError(try incomplete.validate(target,input:incomplete.impact.input))
+        let paths=[[],[activationLevel(),activationLevel()],[activationLevel(status:"INACTIVE")],
+            [activationLevel(version:0)],(0..<18).map { activationLevel("level"+String($0)) }]
+        for path in paths {
+            var changes=base; changes["categoryPath"]=path
+            let (_,review)=try importActivationReview(changes:changes)
+            XCTAssertThrowsError(try review.validate(target,input:review.impact.input))
+        }
+    }
+
+    func testClassifiedDraftActivationRejectsImpossibleVersionCountsAndRequiresExactMoney() throws {
+        let path=[activationLevel()]
+        for values:[String:Any] in [["categoryChanges":1],["categoryChanges":Int.max],["priceChanges":Int.min],
+            ["priceChanges":Int.max],["priceChanges":0,"categoryChanges":2],["priceChanges":1,"categoryChanges":-1],
+            ["priceChanges":2,"categoryChanges":0],["priceChanges":1]] {
+            var changes=values; changes["categoryPath"]=path
+            let (target,review)=try importActivationReview(changes:changes)
+            XCTAssertThrowsError(try review.validate(target,input:review.impact.input))
+        }
+        let (target,review)=try importActivationReview(changes:["priceChanges":0,"categoryChanges":2,
+            "categoryPath":path,"originalAmount":"12345678901234567890123456789012.123456"])
+        try review.validate(target,input:review.impact.input)
+    }
+
+    func testClassifiedDraftActivationStillVerifiesOldReceiptsWithNoCategoryFields() throws {
+        let (target,review)=try importActivationReview()
+        XCTAssertNil(review.impact.categoryPath); XCTAssertNil(review.impact.categoryChanges)
+        let command=try CatalogPolicyCommand(target,review:review,input:review.impact.input,reason:"Comprobante previo")
+        try command.check(importActivationEvent(command),for:target)
+    }
+}
