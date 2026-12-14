@@ -85,6 +85,24 @@ extension AdminSupplierStatementResponseDTO {
               mappedLines.allSatisfy({ $0.runningBalance.amount >= .zero }) else {
             throw AppError.decoding("El estado de cuenta contiene un saldo negativo no permitido por el contrato operativo.")
         }
+        guard mappedLines.count <= 100, !hasMore || !mappedLines.isEmpty else {
+            throw AppError.decoding("Página de estado de cuenta no válida.")
+        }
+        var previous = mappedOpening.amount
+        var last: AdminSupplierStatementLine?
+        for row in mappedLines {
+            if let last, !AdminSupplierStatementSequence.precedes(last, row) {
+                throw AppError.decoding("Los movimientos llegaron fuera de orden.")
+            }
+            var change = row.charge.amount > 0 ? row.charge.amount : -row.credit.amount
+            var result = Decimal.zero
+            guard NSDecimalAdd(&result, &previous, &change, .plain) == .noError,
+                  result == row.runningBalance.amount else {
+                throw AppError.decoding("El movimiento no coincide con el saldo corriente.")
+            }
+            previous = row.runningBalance.amount
+            last = row
+        }
         let expectedClosing = mappedLines.last?.runningBalance ?? mappedOpening
         guard expectedClosing == mappedClosing else {
             throw AppError.decoding("El saldo final no coincide con el último saldo corriente del backend.")
@@ -167,6 +185,10 @@ private extension AdminSupplierStatementLineDTO {
             throw AppError.decoding("Los cargos y abonos del estado de cuenta no pueden ser negativos.")
         }
 
+        let isCharge = mappedSourceType == .supplierDocument || mappedSourceType == .paymentAllocationReversal
+        guard isCharge == (mappedCharge.amount > 0) else {
+            throw AppError.decoding("El cargo o abono no corresponde a su origen.")
+        }
         return AdminSupplierStatementLine(
             id: normalizedId,
             occurredAt: occurredAt,
@@ -180,6 +202,15 @@ private extension AdminSupplierStatementLineDTO {
             auditResourceType: normalizedAuditResourceType,
             auditResourceId: normalizedAuditResourceId
         )
+    }
+}
+
+enum AdminSupplierStatementSequence {
+    static func precedes(_ lhs: AdminSupplierStatementLine, _ rhs: AdminSupplierStatementLine) -> Bool {
+        guard let a = AdminSupplierStatementMapperSupport.timestamp(lhs.occurredAt),
+              let b = AdminSupplierStatementMapperSupport.timestamp(rhs.occurredAt) else { return false }
+        if lhs.occurredAt == rhs.occurredAt { return lhs.id < rhs.id }
+        return a <= b
     }
 }
 
@@ -212,6 +243,10 @@ private enum AdminSupplierStatementMapperSupport {
         currency expectedCurrency: String,
         field: String
     ) throws -> AdminProcurementMoney {
+        guard dto.amount.range(of: #"^(0|[1-9][0-9]{0,37})(\.[0-9]{1,6})?\z"#, options: .regularExpression) != nil,
+              dto.amount.filter(\.isNumber).count <= 38 else {
+            throw AppError.decoding("Importe no válido en el estado de cuenta.")
+        }
         let mapped = try dto.toDomain()
         let normalizedCurrency = try currency(mapped.currency)
         guard normalizedCurrency == expectedCurrency else {

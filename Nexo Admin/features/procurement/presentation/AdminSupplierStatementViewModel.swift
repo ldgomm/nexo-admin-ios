@@ -46,6 +46,8 @@ class AdminSupplierStatementViewModel: ObservableObject {
     private let permissions: Set<String>
     private var nextCursor: String?
     private var activeQuery: AdminSupplierStatementQuery?
+    private var statementGeneration = UUID()
+    private var statementOrigin: APICommandContext?
     private var hasLoadedSuppliers = false
 
     init(
@@ -199,15 +201,23 @@ class AdminSupplierStatementViewModel: ObservableObject {
             isLoadingMore = false
         }
 
+        let generation = statementGeneration
         do {
+            let origin = try repository.supplierReadContext()
+            guard reset || origin == statementOrigin else { throw APICommandError.contextChanged }
             let statement = try await repository.getSupplierStatement(query: query)
-            guard accepts(statement, query: query) else {
+            guard generation == statementGeneration else { return }
+            guard !Task.isCancelled, try repository.supplierReadContext() == origin else { throw APICommandError.contextChanged }
+            guard accepts(statement, query: query),
+                  !statement.hasMore || (!statement.lines.isEmpty && statement.nextCursor != query.cursor),
+                  reset || statement.asOf == statementAsOf else {
                 throw AppError.decoding(
                     "El servidor devolvió un estado de cuenta de otro contexto; no se mezclaron saldos."
                 )
             }
 
             if reset {
+                statementOrigin = origin
                 lines = statement.lines
                 openingBalance = statement.openingBalance
             } else {
@@ -228,6 +238,10 @@ class AdminSupplierStatementViewModel: ObservableObject {
             hasMore = statement.hasMore
             infoMessage = lines.isEmpty ? "No hay movimientos para los filtros seleccionados." : nil
         } catch {
+            guard generation == statementGeneration else { return }
+            if error is APICommandError || error as? AppError == .forbidden || error as? AppError == .unauthorized {
+                clearStatement()
+            }
             errorMessage = error.userFriendlyMessage
         }
     }
@@ -291,10 +305,15 @@ class AdminSupplierStatementViewModel: ObservableObject {
                 "La página siguiente repite movimientos ya cargados; no se alteró el estado de cuenta."
             )
         }
+        if let previous = lines.last, let first = page.first, !AdminSupplierStatementSequence.precedes(previous, first) {
+            throw AppError.decoding("La página no continúa en el orden anterior.")
+        }
         lines.append(contentsOf: page)
     }
 
     private func clearStatement() {
+        statementGeneration = UUID()
+        statementOrigin = nil
         lines = []
         openingBalance = nil
         closingBalance = nil
@@ -311,7 +330,7 @@ class AdminSupplierStatementViewModel: ObservableObject {
 
     private func invalidateDownloadedFile(_ oldValue: String, _ newValue: String) {
         guard oldValue != newValue else { return }
-        downloadedFile = nil
+        clearStatement()
     }
 }
 

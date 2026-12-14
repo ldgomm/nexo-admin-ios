@@ -126,3 +126,44 @@ class AdminSupplierStatementMapperTests: XCTestCase {
         AdminProcurementMoneyDTO(amount: amount, currency: currency)
     }
 }
+
+extension AdminSupplierStatementMapperTests {
+    func testStatementRejectsAnInvalidIntermediateAmountEvenWhenTheLastBalanceMatches() {
+        let rows = [
+            line(id: "s1", sourceType: "SUPPLIER_DOCUMENT", running: "109"),
+            line(id: "s2", sourceType: "PAYMENT_ALLOCATION", charge: "0", credit: "30", running: "80")
+        ]
+        XCTAssertThrowsError(try response(lines: rows).toDomain())
+    }
+
+    func testStatementRequiresPreciseUnsignedAmountsAndTheRightSideOfEachEntry() {
+        for invalid in ["1x", "100,00", "1e2", "100.0000000", "+100", "-0", " 100", "100\n"] {
+            let row = line(id: "s1", sourceType: "SUPPLIER_DOCUMENT", charge: invalid)
+            XCTAssertThrowsError(try response(lines: [row], closingAmount: "110").toDomain(), invalid)
+        }
+        let incorrect = line(id: "s1", sourceType: "PAYMENT_ALLOCATION", charge: "1", credit: "0", running: "11")
+        XCTAssertThrowsError(try response(lines: [incorrect], closingAmount: "11").toDomain())
+    }
+
+    func testStatementKeepsOriginalAndReversedAllocationsAndTheEmbeddedSourceCreditSeparate() throws {
+        let rows = [
+            line(id: "s1", sourceType: "SUPPLIER_DOCUMENT"),
+            line(id: "s2", sourceType: "SOURCE_PAYMENT", charge: "0", credit: "30", running: "80"),
+            line(id: "s3", sourceType: "PAYMENT_ALLOCATION", charge: "0", credit: "0.000001", running: "79.999999"),
+            line(id: "s4", sourceType: "PAYMENT_ALLOCATION_REVERSAL", charge: "0.000001", credit: "0", running: "80")
+        ]
+        let value = try response(lines: rows).toDomain()
+        XCTAssertEqual(value.lines.map(\.sourceType), [.supplierDocument, .sourcePayment, .paymentAllocation, .paymentAllocationReversal])
+        XCTAssertEqual(value.lines[2].runningBalance.amount, Decimal(string: "79.999999"))
+        XCTAssertEqual(value.closingBalance.amount, 80)
+    }
+
+    func testStatementRejectsReorderedEntriesWithIdenticalTimesAndAnEmptyContinuation() {
+        let rows = [
+            line(id: "s2", sourceType: "SUPPLIER_DOCUMENT"),
+            line(id: "s1", sourceType: "SOURCE_PAYMENT", charge: "0", credit: "30", running: "80")
+        ]
+        XCTAssertThrowsError(try response(lines: rows).toDomain())
+        XCTAssertThrowsError(try response(lines: [], closingAmount: "10").toDomain())
+    }
+}

@@ -168,13 +168,19 @@ struct RemoteAdminProcurementAPI: AdminProcurementAPI {
     func getSupplierStatement(
         _ request: AdminSupplierStatementRequestDTO
     ) async throws -> AdminSupplierStatementResponseDTO {
-        try await apiClient.send(
-            endpoint(
-                path: AdminProcurementRoutes.supplierStatement(request.supplierId),
-                method: .get,
-                queryItems: supplierStatementQueryItems(request, includePagination: true)
-            )
+        guard request.supplierId.range(of: #"^sup_[A-Za-z0-9][A-Za-z0-9._-]{0,123}\z"#, options: .regularExpression) != nil
+        else { throw AppError.validation("Identificador de proveedor no válido.") }
+        let result: AdminSupplierStatementResponseDTO = try await apiClient.adminProcurementRead(
+            path: AdminProcurementRoutes.supplierStatement(request.supplierId),
+            items: supplierStatementQueryItems(request, includePagination: true)
         )
+        guard result.supplierId == request.supplierId, result.branchId == request.branchId,
+              result.currency == request.currency, result.from == request.from, result.to == request.to,
+              request.asOf == nil || result.asOf == request.asOf,
+              result.lines.count <= request.limit,
+              !result.hasMore || (result.nextCursor != request.cursor && result.lines.count == request.limit)
+        else { throw AppError.decoding("El estado de cuenta no corresponde a la consulta.") }
+        return result
     }
 
     func downloadSupplierStatementCSV(
