@@ -593,3 +593,196 @@ extension AdminSupplierRegistrationTests {
         } catch SupplierEditError.stale {}
     }
 }
+
+private final class SupplierMatchTestRepository: AdminSupplierRepository, @unchecked Sendable {
+    var origin = APICommandContext(organizationId: "org", userId: "actor", sessionId: "s")
+    let row = AdminSupplier.fixture(id: "sup_001")
+    var pages: [SupplierMatchPage] = []
+    var cursors: [String?] = []
+    var keys: [UUID] = []
+    var confirm: (SupplierSeparation) throws -> SupplierSeparationReceipt = { _ in throw AppError.transport("Lost response") }
+    func supplierReadContext() throws -> APICommandContext? { origin }
+    func listSuppliers(query: AdminSupplierListQuery) async throws -> AdminSupplierPage { .init(suppliers: [row], nextCursor: nil, hasMore: false) }
+    func getSupplier(id: String) async throws -> AdminSupplier { row }
+    func createSupplier(_ input: AdminSupplierWriteInput) async throws -> AdminSupplierMutationResult { throw AppError.forbidden }
+    func changeSupplierStatus(id: String, input: AdminSupplierStatusInput) async throws -> AdminSupplierMutationResult { throw AppError.forbidden }
+    func updateSupplier(id: String, input: AdminSupplierWriteInput) async throws -> AdminSupplierMutationResult { throw AppError.forbidden }
+    func supplierMatches(id: String, cursor: String?, origin: APICommandContext) async throws -> SupplierMatchPage {
+        guard self.origin == origin, id == row.id, !pages.isEmpty else { throw AppError.forbidden }
+        cursors.append(cursor)
+        return pages.removeFirst()
+    }
+    func keepSeparate(id: String, command: SupplierSeparation, key: UUID, origin: APICommandContext) async throws -> SupplierSeparationReceipt {
+        guard self.origin == origin, id == row.id else { throw AppError.forbidden }
+        keys.append(key)
+        return try confirm(command)
+    }
+}
+
+extension AdminSupplierRegistrationTests {
+    private func candidate(_ id: String = "sup_002", signals: [SupplierMatchSignal] = [.name, .email],
+                           token: String? = String(repeating: "a", count: 64)) -> SupplierMatchCandidate {
+        .init(supplier: .init(id: id, name: "Market", status: "ACTIVE", version: 4), signals: signals, state: .pending, reviewToken: token)
+    }
+    private func matchPage(_ rows: [SupplierMatchCandidate], cursor: String? = nil,
+                           sensitive: Bool = true, decisions: Bool = true, version: Int64 = 1) -> SupplierMatchPage {
+        .init(source: .init(id: "sup_001", name: AdminSupplier.fixture().legalName, status: "ACTIVE", version: version),
+              candidates: rows, nextCursor: cursor, sensitiveVisible: sensitive, canDecide: decisions)
+    }
+
+    private func matchSession(_ repo: SupplierMatchTestRepository, grants: Set<String> = ["business.full_access"]) async -> SupplierMatchSession {
+        let vm = AdminSupplierViewModel(repository: repo, permissions: grants)
+        await vm.refresh()
+        await vm.loadDetail(id: repo.row.id)
+        return vm.matchSession(repo.row)
+    }
+
+    func testSupplierMatchValidatesScopedPagesSignalsAndMaskedReceipts() throws {
+        let row = candidate()
+        let masked = candidate(signals: [.name], token: nil)
+        try matchPage([masked], sensitive: false, decisions: false).verify(id: "sup_001", cursor: nil)
+        for page in [matchPage([candidate("sup_001")]), matchPage([row, row]), matchPage([candidate("sup_003"), row]),
+                     matchPage([candidate("sup_x\n")]), matchPage([candidate(signals: [])]), matchPage([candidate(signals: [.email, .email])]),
+                     matchPage([candidate(token: "bad")]), matchPage([masked]), matchPage([row], cursor: "bad"),
+                     matchPage([row], decisions: false), matchPage([candidate(token: nil)], sensitive: false, decisions: false)] {
+            XCTAssertThrowsError(try page.verify(id: "sup_001", cursor: nil))
+        }
+        XCTAssertThrowsError(try SupplierSeparation(row.reviewed, reason: .distinct))
+        XCTAssertThrowsError(try SupplierSeparation(candidate(signals: [.identifier]), reason: .shared))
+        let command = try SupplierSeparation(row, reason: .shared)
+        let data = try JSONEncoder().encode(command)
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String:String])
+        XCTAssertEqual(Set(fields.keys), ["candidate","reviewToken","reason"])
+        let wrong = SupplierSeparationReceipt(source: "sup_001", candidate: "sup_003", reviewToken: command.reviewToken,
+            reason: .shared, decisionId: UUID(), decision: "KEPT_SEPARATE", idempotencyReplayed: false)
+        XCTAssertThrowsError(try wrong.verify(id: "sup_001", command: command))
+    }
+
+    func testSupplierMatchReadsAllPagesRefusesStaleDetailsAndClearsAfterSessionSwitch() async throws {
+        let repo = SupplierMatchTestRepository()
+        let cursor = String(repeating: "b", count: 64) + ":sup_031"
+        repo.pages = [matchPage((2...31).map { candidate(String(format: "sup_%03d", $0)) }, cursor: cursor),
+                      matchPage([candidate("sup_032")]), matchPage([candidate()], version: 2), matchPage([candidate()])]
+        let session = await matchSession(repo)
+        await session.load()
+        XCTAssertEqual(session.nextCursor, cursor)
+        await session.load(more: true)
+        XCTAssertEqual(repo.cursors, [nil, cursor])
+        XCTAssertEqual(session.candidates.count, 31)
+        XCTAssertNil(session.nextCursor)
+        await session.load()
+        XCTAssertTrue(session.candidates.isEmpty)
+        XCTAssertEqual(session.errorMessage, SupplierMatchFailure.changed.errorDescription)
+        await session.load()
+        session.select(candidate())
+        XCTAssertNotNil(session.selected)
+        repo.origin = APICommandContext(organizationId: "other", userId: "actor", sessionId: "s")
+        await session.decide(reason: .distinct)
+        XCTAssertNil(session.selected)
+        XCTAssertTrue(session.candidates.isEmpty)
+        XCTAssertTrue(repo.keys.isEmpty)
+    }
+
+    func testSupplierMatchExplicitDecisionRecoversOneReceiptAfterLostResponse() async throws {
+        let repo = SupplierMatchTestRepository()
+        let row = candidate()
+        repo.pages = [matchPage([row])]
+        let session = await matchSession(repo)
+        await session.load()
+        await session.decide(reason: .shared)
+        XCTAssertTrue(repo.keys.isEmpty)
+        session.select(row)
+        XCTAssertTrue(repo.keys.isEmpty)
+        await session.decide(reason: .shared)
+        XCTAssertEqual(session.pending?.reason, .shared)
+        let receiptID = UUID()
+        repo.confirm = { command in
+            .init(source: "sup_001", candidate: command.candidate, reviewToken: command.reviewToken, reason: command.reason,
+                  decisionId: receiptID, decision: "KEPT_SEPARATE", idempotencyReplayed: true)
+        }
+        session.cancelSelection()
+        XCTAssertEqual(session.selected, row)
+        await session.decide(reason: .shared)
+        XCTAssertEqual(repo.keys.count, 2)
+        XCTAssertEqual(Set(repo.keys).count, 1)
+        XCTAssertNil(session.pending)
+        XCTAssertEqual(session.confirmation?.decisionId, receiptID)
+        XCTAssertEqual(session.candidates, [row.reviewed])
+        session.select(row)
+        XCTAssertNil(session.selected)
+    }
+
+    func testSupplierMatchReadOnlyAndRevokedAccessPreventDecisionsAndRemovePrivateInformation() async throws {
+        let repo = SupplierMatchTestRepository()
+        let row = candidate()
+        let masked = candidate(signals: [.name], token: nil)
+        repo.pages = [matchPage([masked], sensitive: false, decisions: false), matchPage([row]), matchPage([row])]
+        let limited = await matchSession(repo, grants: ["suppliers.view"])
+        await limited.load()
+        XCTAssertEqual(limited.candidates, [masked])
+        limited.select(masked)
+        XCTAssertNil(limited.selected)
+        await limited.load()
+        XCTAssertTrue(limited.candidates.isEmpty)
+        let full = await matchSession(repo)
+        await full.load()
+        full.select(row)
+        repo.confirm = { _ in throw AppError.forbidden }
+        await full.decide(reason: .distinct)
+        XCTAssertEqual(repo.keys.count, 1)
+        XCTAssertNil(full.selected)
+        XCTAssertNil(full.pending)
+        XCTAssertTrue(full.candidates.isEmpty)
+        XCTAssertFalse(full.canDecide)
+    }
+
+    func testSupplierMatchHTTPPinsTheOrganisationAndChecksTheDecisionReceiptAndStaleResponse() async throws {
+        let host = UUID().uuidString.lowercased() + ".invalid"
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [RegistrationURLProtocol.self]
+        let session = URLSession(configuration: cfg)
+        defer { RegistrationURLProtocol.install(host, nil); session.invalidateAndCancel() }
+        let token = SessionTokens(accessToken: "fixture", accessTokenExpiresAt: "2099-01-01T00:00:00Z", refreshToken: "fixture-r",
+                                  refreshTokenExpiresAt: "2099-01-01T00:00:00Z", sessionId: "s", userId: "u", mustChangePassword: false)
+        let env = AppEnvironment(baseURL: URL(string: "https://" + host)!, appName: "Nexo Admin", apiVersion: "v1", buildConfiguration: .debug)
+        let client = DefaultAPIClient(environment: env, session: session, tokenStore: InMemoryAuthTokenStore(tokens: token),
+            organizationSelectionStore: InMemoryOrganizationSelectionStore(selectedOrganizationId: "org"), tokenRefreshCoordinator: TokenRefreshCoordinator())
+        let api = RemoteAdminProcurementAPI(apiClient: client)
+        let repo = RemoteAdminProcurementRepository(api: api)
+        let row = candidate()
+        let cmd = try SupplierSeparation(row, reason: .distinct)
+        let origin = APICommandContext(organizationId: "org", userId: "u", sessionId: "s")
+        let key = UUID()
+        let page = matchPage([row])
+        let result = SupplierSeparationReceipt(source: "sup_001", candidate: cmd.candidate, reviewToken: cmd.reviewToken,
+            reason: cmd.reason, decisionId: UUID(), decision: "KEPT_SEPARATE", idempotencyReplayed: false)
+        let data = try JSONEncoder().encode(page)
+        let receipt = try JSONEncoder().encode(result)
+        let path = "/api/v1/admin/procurement/suppliers/sup_001/matches"
+        RegistrationURLProtocol.install(host) { request in
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Organization-Id"), "org")
+            XCTAssertNil(request.value(forHTTPHeaderField: "X-Branch-Id"))
+            if request.httpMethod == "GET" {
+                XCTAssertEqual(request.url?.path, path)
+                XCTAssertEqual(request.url?.query, "limit=30")
+                XCTAssertNil(request.value(forHTTPHeaderField: "Idempotency-Key"))
+                return (200, data)
+            }
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(request.url?.path, path + "/keep-separate")
+            XCTAssertNil(request.url?.query)
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Idempotency-Key"), key.uuidString.lowercased())
+            return (200, receipt)
+        }
+        let loaded = try await repo.supplierMatches(id: "sup_001", cursor: nil, origin: origin)
+        XCTAssertEqual(loaded, page)
+        let received = try await repo.keepSeparate(id: "sup_001", command: cmd, key: key, origin: origin)
+        XCTAssertEqual(received, result)
+        RegistrationURLProtocol.install(host) { _ in (409, Data(#"{"error":"SUPPLIER_MATCH_CHANGED"}"#.utf8)) }
+        do {
+            _ = try await repo.keepSeparate(id: "sup_001", command: cmd, key: key, origin: origin)
+            XCTFail("An old review cannot be accepted")
+        } catch SupplierMatchFailure.changed {}
+    }
+}

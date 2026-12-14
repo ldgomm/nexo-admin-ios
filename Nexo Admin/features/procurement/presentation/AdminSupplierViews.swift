@@ -290,6 +290,13 @@ struct AdminSupplierDetailView: View {
                 }
             }
 
+            Section("Posibles duplicados") {
+                NavigationLink {
+                    AdminSupplierMatchesView(viewModel: viewModel, supplier: supplier)
+                } label: {
+                    Label("Revisar coincidencias", systemImage: "person.2.magnifyingglass")
+                }
+            }
             Section("Auditoría y concurrencia") {
                 LabeledContent("Versión", value: String(supplier.version))
                 LabeledContent("Creado", value: supplier.createdAt)

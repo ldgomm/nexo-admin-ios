@@ -255,7 +255,7 @@ extension AdminSupplierContextProviding {
     func supplierReadContext() throws -> APICommandContext? { nil }
 }
 
-protocol AdminSupplierRepository: AdminSupplierContextProviding {
+protocol AdminSupplierRepository: AdminSupplierContextProviding, SupplierMatchSource {
     func reviewProfile(_ draft: AdminSupplierProfileDraft, origin: APICommandContext) async throws -> AdminSupplierProfileReview
     func reviewTerms(id: String, draft: AdminSupplierTermsDraft, origin: APICommandContext) async throws -> AdminSupplierTermsReview
     func applyTerms(id: String, draft: AdminSupplierTermsDraft, key: String, origin: APICommandContext) async throws -> AdminSupplierMutationResult

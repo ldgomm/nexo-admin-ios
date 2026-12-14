@@ -223,6 +223,9 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             }
             if endpoint.supplierChangeContext != nil, [400,409].contains(httpResponse.statusCode) {
                 switch decodeAPIError(data).error {
+                case "SUPPLIER_MATCH_RETRY": throw AppError.transport("La revisión sigue en curso. Reintenta la misma decisión.")
+                case "SUPPLIER_MATCH_CHANGED", "SUPPLIER_MATCH_ALREADY_REVIEWED", "SUPPLIER_MATCH_KEY_REUSED": throw SupplierMatchFailure.changed
+                case "SUPPLIER_MATCH_INPUT_INVALID": throw SupplierMatchFailure.invalid
                 case "SUPPLIER_PROFILE_VERSION_CHANGED", "SUPPLIER_PROFILE_REVIEW_CHANGED", "SUPPLIER_PROFILE_KEY_REUSED": throw SupplierEditError.stale
                 case "SUPPLIER_PROFILE_SHARED_PARTY": throw SupplierEditError.shared
                 case "SUPPLIER_PROFILE_CONTACT_REVIEW": throw SupplierEditError.contacts
@@ -285,6 +288,8 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             }
         } catch let warehouseError as WarehouseCommandFailure {
             throw warehouseError
+        } catch let matchError as SupplierMatchFailure {
+            throw matchError
         } catch let editError as SupplierEditError {
             throw editError
         } catch let termsError as AdminSupplierTermsError {
@@ -452,7 +457,7 @@ class DefaultAPIClient: APIDataClient, APIInventoryContextProviding, @unchecked 
             let preview = endpoint.path.hasSuffix("/preview")
             let root = #"^/api/v1/admin/procurement/suppliers/sup_[A-Za-z0-9][A-Za-z0-9._-]{0,123}"#
             let write = endpoint.method == .put && endpoint.path.range(of: root + #"\z"#, options: .regularExpression) != nil
-            let pattern = root + #"/((status|payment-terms)(/preview)?|profile/preview)\z"#
+            let pattern = root + #"/((status|payment-terms)(/preview)?|profile/preview|matches/keep-separate)\z"#
             let change = endpoint.method == .post && endpoint.path.range(of: pattern, options: .regularExpression) != nil
             guard write || change, body != nil, endpoint.requiresAuth, endpoint.requiresOrganization,
                   endpoint.warehouseCommandContext == nil, endpoint.customerImportContext == nil, endpoint.customerMatchContext == nil,

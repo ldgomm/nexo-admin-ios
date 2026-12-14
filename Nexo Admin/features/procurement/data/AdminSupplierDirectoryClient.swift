@@ -105,6 +105,32 @@ struct AdminSupplierDirectoryClient: Sendable {
         return result
     }
 
+    func supplierMatches(id: String, cursor: String?, origin: APICommandContext) async throws -> SupplierMatchPage {
+        guard SupplierMatchSummary.validID(id), cursor == nil || cursor.flatMap(SupplierMatchPage.after) != nil
+        else { throw SupplierMatchFailure.invalid }
+        try Task.checkCancellation()
+        guard try context() == origin else { throw APICommandError.contextChanged }
+        var items = [URLQueryItem(name: "limit", value: String(SupplierMatchPage.limit))]
+        if let cursor { items.append(URLQueryItem(name: "cursor", value: cursor)) }
+        var endpoint = APIEndpoint(path: AdminProcurementRoutes.supplier(id) + "/matches", method: .get,
+                                   queryItems: items, requiresOrganization: true)
+        endpoint.readContext = origin
+        let page: SupplierMatchPage = try await apiClient.send(endpoint)
+        try Task.checkCancellation()
+        guard try context() == origin else { throw APICommandError.contextChanged }
+        try page.verify(id: id, cursor: cursor)
+        return page
+    }
+
+    func keepSeparate(id: String, command: SupplierSeparation, key: UUID, origin: APICommandContext) async throws -> SupplierSeparationReceipt {
+        guard SupplierMatchSummary.validID(id), command.candidate != id else { throw SupplierMatchFailure.invalid }
+        let result: SupplierSeparationReceipt = try await profileRequest(id: id,
+            path: AdminProcurementRoutes.supplier(id) + "/matches/keep-separate", input: command, origin: origin,
+            key: key.uuidString.lowercased())
+        try result.verify(id: id, command: command)
+        return result
+    }
+
     func reviewProfile(_ draft: AdminSupplierProfileDraft, origin: APICommandContext) async throws -> AdminSupplierProfileReview {
         guard draft.reviewToken == nil else { throw SupplierEditError.invalid }
         let review: AdminSupplierProfileReview = try await profileRequest(id: draft.id,

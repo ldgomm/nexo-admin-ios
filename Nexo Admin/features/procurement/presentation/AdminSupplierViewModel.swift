@@ -244,6 +244,14 @@ class AdminSupplierViewModel: ObservableObject {
         do { return try repository.supplierReadContext() != directoryContext } catch { return true }
     }
 
+    func matchSession(_ row: AdminSupplier) -> SupplierMatchSession {
+        let origin = canView && detail == row && (directoryContext == nil || directoryContext == detailContext)
+            ? detailContext : nil
+        return SupplierMatchSession(row: row, repository: repository, origin: origin,
+                                    sensitive: canViewSensitive && row.sensitiveFieldsAvailable,
+                                    fullAccess: permissions.contains("business.full_access"))
+    }
+
     private func clearDirectory() {
         endProfileChange()
         suppliers = []

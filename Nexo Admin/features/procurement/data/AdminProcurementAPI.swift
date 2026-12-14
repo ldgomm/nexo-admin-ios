@@ -89,7 +89,7 @@ enum AdminProcurementRoutes {
     }()
 }
 
-protocol AdminProcurementAPI: AdminSupplierContextProviding {
+protocol AdminProcurementAPI: AdminSupplierContextProviding, SupplierMatchSource {
     func reviewTerms(id: String, draft: AdminSupplierTermsDraft, origin: APICommandContext) async throws -> AdminSupplierTermsReview
     func applyTerms(id: String, draft: AdminSupplierTermsDraft, key: String, origin: APICommandContext) async throws -> AdminSupplierEnvelopeDTO
 
@@ -292,6 +292,14 @@ struct RemoteAdminProcurementAPI: AdminProcurementAPI {
 
     func createSupplier(_ input: AdminSupplierWriteRequestDTO, idempotencyKey: String, reviewToken: String?) async throws -> AdminSupplierEnvelopeDTO {
         try await directory.create(input, key: idempotencyKey, review: reviewToken)
+    }
+
+    func supplierMatches(id: String, cursor: String?, origin: APICommandContext) async throws -> SupplierMatchPage {
+        try await directory.supplierMatches(id: id, cursor: cursor, origin: origin)
+    }
+
+    func keepSeparate(id: String, command: SupplierSeparation, key: UUID, origin: APICommandContext) async throws -> SupplierSeparationReceipt {
+        try await directory.keepSeparate(id: id, command: command, key: key, origin: origin)
     }
 
     func reviewProfile(_ draft: AdminSupplierProfileDraft, origin: APICommandContext) async throws -> AdminSupplierProfileReview {
