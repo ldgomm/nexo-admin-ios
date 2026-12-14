@@ -182,6 +182,13 @@ class AdminSupplierDocumentViewModel: ObservableObject {
             guard document.id == id else {
                 throw AppError.decoding("El backend respondió otro documento de proveedor.")
             }
+            guard document.version > 0 else { throw AppError.decoding("Versión de compras no válida.") }
+            if let known = supplierDocument(id: id) {
+                guard document.branchId == known.branchId, document.supplierId == known.supplierId,
+                      document.version >= known.version else {
+                    throw AppError.decoding("El detalle no corresponde a la versión consultada. Actualiza la lista.")
+                }
+            }
             upsert(document)
         } catch {
             guard generation==detailGeneration else { return }

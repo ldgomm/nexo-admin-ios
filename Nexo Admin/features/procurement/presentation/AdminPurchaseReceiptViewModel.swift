@@ -227,6 +227,13 @@ class AdminPurchaseReceiptViewModel: ObservableObject {
             guard (branchId.trimmedOrNil == nil || branchId.trimmedOrNil == receipt.branchId),
                   (purchaseOrderId.trimmedOrNil == nil || purchaseOrderId.trimmedOrNil == receipt.purchaseOrderId)
             else { throw AppError.decoding("The receipt does not match the selected branch and order.") }
+            guard receipt.version > 0 else { throw AppError.decoding("Versión de compras no válida.") }
+            if let known = self.receipt(id: id) {
+                guard receipt.branchId == known.branchId, receipt.supplierId == known.supplierId,
+                      receipt.version >= known.version else {
+                    throw AppError.decoding("El detalle no corresponde a la versión consultada. Actualiza la lista.")
+                }
+            }
             readContext = origin
             upsert(receipt)
             await loadInventoryEffects(for: receipt, generation: generation)

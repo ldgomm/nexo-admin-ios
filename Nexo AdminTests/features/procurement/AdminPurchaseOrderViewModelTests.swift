@@ -101,3 +101,41 @@ class AdminPurchaseOrderViewModelTests: XCTestCase {
         )
     }
 }
+
+extension AdminPurchaseOrderViewModelTests {
+    func testAnOlderDetailCannotReplaceTheOrderSelectedForReview() async {
+        let repository = AdminProcurementTestRepository()
+        let model = makeViewModel(repository)
+        repository.purchaseOrderPageResults = [
+            .success(.init(purchaseOrders: [.fixture(status: .sent, version: 9)], nextCursor: nil, hasMore: false))
+        ]
+        await model.refresh()
+        XCTAssertEqual(model.order(id: "po_1")?.version, 9)
+        repository.purchaseOrderDetailResult = .success(.fixture(status: .draft, version: 8))
+        await model.refreshDetail(id: "po_1")
+        XCTAssertNil(model.order(id: "po_1"))
+        XCTAssertNotNil(model.detailErrorMessage)
+    }
+
+    func testASecondAuthorisedReadAtTheSameVersionMayRemovePreviouslyVisibleCosts() async {
+        let repository = AdminProcurementTestRepository()
+        let model = makeViewModel(repository)
+        repository.purchaseOrderDetailResult = .success(.fixture(version: 4))
+        await model.refreshDetail(id: "po_1")
+        XCTAssertNotNil(model.order(id: "po_1")?.total)
+        repository.purchaseOrderDetailResult = .success(.fixture(version: 4, total: nil))
+        await model.refreshDetail(id: "po_1")
+        XCTAssertEqual(model.order(id: "po_1")?.version, 4)
+        XCTAssertNil(model.order(id: "po_1")?.total)
+        XCTAssertNil(model.detailErrorMessage)
+    }
+
+    func testARecordWithoutAPositiveVersionIsNotAvailableForReview() async {
+        let repository = AdminProcurementTestRepository()
+        let model = makeViewModel(repository)
+        repository.purchaseOrderDetailResult = .success(.fixture(version: 0))
+        await model.refreshDetail(id: "po_1")
+        XCTAssertNil(model.order(id: "po_1"))
+        XCTAssertNotNil(model.detailErrorMessage)
+    }
+}

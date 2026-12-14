@@ -239,6 +239,13 @@ class AdminSupplierPaymentViewModel: ObservableObject {
             guard payment.id == id else {
                 throw AppError.decoding("El backend respondió otro pago a proveedor.")
             }
+            guard payment.version > 0 else { throw AppError.decoding("Versión de compras no válida.") }
+            if let known = paymentPresentation(id: id)?.payment {
+                guard payment.branchId == known.branchId, payment.supplierId == known.supplierId,
+                      payment.version >= known.version else {
+                    throw AppError.decoding("El detalle no corresponde a la versión consultada. Actualiza la lista.")
+                }
+            }
             let result = await presentation(for: payment)
             guard valid(captured) else { return }
             detailPayments[id] = result.presentation

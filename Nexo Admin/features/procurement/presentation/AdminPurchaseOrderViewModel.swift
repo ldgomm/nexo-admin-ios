@@ -195,6 +195,13 @@ class AdminPurchaseOrderViewModel: ObservableObject {
             let row = try await repository.getPurchaseOrder(id: id)
             guard generation == detailGeneration else { return }
             guard row.id == id, contextMatches(origin) else { throw APICommandError.contextChanged }
+            guard row.version > 0 else { throw AppError.decoding("Versión de compras no válida.") }
+            if let known = order(id: id) {
+                guard row.branchId == known.branchId, row.supplierId == known.supplierId,
+                      row.version >= known.version else {
+                    throw AppError.decoding("El detalle no corresponde a la versión consultada. Actualiza la lista.")
+                }
+            }
             listContext = origin
             upsert(row)
         } catch {
