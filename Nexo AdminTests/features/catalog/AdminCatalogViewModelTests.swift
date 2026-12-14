@@ -4484,3 +4484,114 @@ extension AdminCatalogProductImportTests {
         try command.check(importActivationEvent(command),for:target)
     }
 }
+
+@MainActor private final class PublicationHistoryFixture: AdminCatalogDiscoveryHistoryRepository, AdminCatalogVisibilityRepository {
+    var identity="org|reviewer|session"
+    var access=visibilityTestState()
+    var approved=true
+    var switchSession=false
+    var eventsRead=0
+    var visibilityReads=0
+    func submissionContext(organizationId:String) throws -> String { identity }
+    func discoveryHistory(org:String,item:AdminCatalogControlItem,after:String?) async throws -> CatalogDiscoveryHistoryPage {
+        eventsRead+=1
+        let request=historyTestEvent(2)
+        let decision=CatalogHistoryEvent(kind:.approve,version:2,previousVisibility:"PUBLIC_PENDING_REVIEW",
+            visibility:"PUBLIC_PENDING_REVIEW",occurredAt:request.occurredAt)
+        return .init(schemaVersion:1,organizationId:org,itemId:item.id,version:item.version,visibility:item.visibility,
+            readOnly:true,events:approved ? [decision,request] : [request],nextCursor:nil)
+    }
+    func visibility(org:String,item:AdminCatalogControlItem) async throws -> CatalogVisibilityState {
+        visibilityReads+=1
+        if switchSession { identity="org|reviewer|new" }
+        return access
+    }
+    func previewVisibility(org:String,item:AdminCatalogControlItem,state:CatalogVisibilityState,
+        proposal:CatalogVisibilityProposal) async throws -> CatalogVisibilityPreview {
+        XCTFail("History must remain read-only"); throw AdminCatalogSubmissionError.invalidResponse
+    }
+    func confirmVisibility(org:String,preview:CatalogVisibilityPreview,key:String) async throws -> CatalogVisibilityReceipt {
+        XCTFail("History must remain read-only"); throw AdminCatalogSubmissionError.invalidResponse
+    }
+}
+
+extension AdminCatalogDiscoveryHistoryTests {
+    private func cardItem(_ visibility:String="PUBLIC") throws -> AdminCatalogControlItem {
+        var page=try XCTUnwrap(JSONSerialization.jsonObject(with:catalogSample()) as? [String:Any])
+        var items=try XCTUnwrap(page["items"] as? [[String:Any]])
+        items[0]["priceAmount"]="7.250000";items[0]["version"]=3;items[0]["visibility"]=visibility
+        items[0]["effectiveNow"]=true;items[0]["status"]="ACTIVE";items[0]["type"]="PRODUCT"
+        page["items"]=items
+        return try JSONDecoder().decode(AdminCatalogControlPage.self,from:JSONSerialization.data(withJSONObject:page)).items[0]
+    }
+
+    func testPublicationHistoryDistinguishesAnApprovalFromPermissionToPublish() async throws {
+        let repo=PublicationHistoryFixture()
+        let model=AdminCatalogDiscoveryHistoryModel(repository:repo,org:"org",item:try moderationTestItem())
+        await model.load()
+        XCTAssertEqual(model.publication?.stage,"APPROVED")
+        let permitted=try XCTUnwrap(model.publication?.guidance)
+        repo.access=visibilityTestState(reviewer:false)
+        await model.load()
+        XCTAssertTrue(model.loaded); XCTAssertEqual(model.publication?.stage,"APPROVED")
+        XCTAssertNotEqual(permitted,model.publication?.guidance)
+        XCTAssertEqual(repo.visibilityReads,2); XCTAssertEqual(repo.eventsRead,2)
+        XCTAssertEqual(model.events.map(\.kind),[.approve,.submit])
+    }
+
+    func testPublicationHistoryNeverJoinsANewerApprovalToAnEarlierPageAtTheSameVersion() async throws {
+        let repo=PublicationHistoryFixture()
+        repo.approved=false
+        let model=AdminCatalogDiscoveryHistoryModel(repository:repo,org:"org",item:try moderationTestItem())
+        await model.load()
+        XCTAssertFalse(model.loaded); XCTAssertNil(model.publication); XCTAssertTrue(model.events.isEmpty)
+        XCTAssertNotNil(model.message)
+        repo.approved=true
+        await model.load()
+        XCTAssertEqual(model.publication?.stage,"APPROVED"); XCTAssertNil(model.message)
+    }
+
+    func testPublicationHistoryClearsBothResponsesOnSessionChangeOrDismissal() async throws {
+        let repo=PublicationHistoryFixture()
+        let model=AdminCatalogDiscoveryHistoryModel(repository:repo,org:"org",item:try moderationTestItem())
+        await model.load()
+        XCTAssertNotNil(model.publication)
+        repo.switchSession=true
+        await model.load()
+        XCTAssertFalse(model.loaded); XCTAssertNil(model.publication); XCTAssertTrue(model.events.isEmpty)
+        repo.switchSession=false
+        await model.load()
+        XCTAssertTrue(model.loaded)
+        model.clear()
+        XCTAssertNil(model.publication); XCTAssertNil(model.next); XCTAssertTrue(model.events.isEmpty)
+    }
+
+    func testPublicationHistoryNeedsTheMatchingSubmissionDecisionAndReleaseForALiveCard() throws {
+        let item=try cardItem()
+        let request=historyTestEvent(2)
+        let decision=CatalogHistoryEvent(kind:.approve,version:2,previousVisibility:request.visibility,
+            visibility:request.visibility,occurredAt:request.occurredAt)
+        let release=CatalogHistoryEvent(kind:.publish,version:3,previousVisibility:request.visibility,
+            visibility:"PUBLIC",occurredAt:request.occurredAt)
+        let state=CatalogVisibilityState(schemaVersion:1,organizationId:"org",itemId:item.id,version:3,
+            visibility:"PUBLIC",stage:"PUBLIC",operations:[],approvalId:nil,visible:true,searchable:false,
+            card:.init(name:item.name,amount:try XCTUnwrap(AdminCatalogPriceWire.amount(item.priceAmount)),currency:item.currency))
+        let status=try CatalogPublicationReview.check(state,org:"org",item:item,events:[release,decision,request])
+        XCTAssertEqual(status.stage,"PUBLIC")
+        for set in [[],[release],[release,decision],[release,request,decision],[decision,request]] {
+            XCTAssertThrowsError(try CatalogPublicationReview.check(state,org:"org",item:item,events:set))
+        }
+        XCTAssertThrowsError(try CatalogPublicationReview.check(state,org:"other",item:item,events:[release,decision,request]))
+    }
+
+    func testPublicationHistoryDoesNotPresentStaleOrSuspendedRecordsAsAnActiveCard() throws {
+        for (visibility,stage) in [("PUBLIC","STALE"),("SUSPENDED_BY_PLATFORM","SUSPENDED_BY_PLATFORM")] {
+            let item=try cardItem(visibility)
+            let state=CatalogVisibilityState(schemaVersion:1,organizationId:"org",itemId:item.id,version:3,
+                visibility:visibility,stage:stage,operations:[],approvalId:nil,visible:stage=="STALE",searchable:false,card:nil)
+            let check=try CatalogPublicationReview.check(state,org:"org",item:item,events:[])
+            XCTAssertEqual(check.stage,stage)
+            XCTAssertNotEqual(check.symbol,"eye")
+        }
+    }
+}

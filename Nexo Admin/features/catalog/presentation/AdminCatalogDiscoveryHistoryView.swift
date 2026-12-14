@@ -6,6 +6,7 @@ final class AdminCatalogDiscoveryHistoryModel: ObservableObject {
     @Published private(set) var events: [CatalogHistoryEvent] = []
     @Published private(set) var loading = false
     @Published private(set) var loaded = false
+    @Published private(set) var publication: CatalogPublicationReview?
     @Published private(set) var message: String?
     @Published private(set) var next: String?
     private var session: String?
@@ -24,6 +25,7 @@ final class AdminCatalogDiscoveryHistoryModel: ObservableObject {
     func clear() {
         generation += 1
         events = []
+        publication = nil
         seen.removeAll()
         loading = false
         loaded = false
@@ -57,7 +59,18 @@ final class AdminCatalogDiscoveryHistoryModel: ObservableObject {
             if let token = page.nextCursor, !seen.insert(token).inserted {
                 throw AdminCatalogSubmissionError.invalidResponse
             }
+            var snapshot: CatalogPublicationReview?
+            if let reader=repository as? any AdminCatalogVisibilityRepository {
+                let state=try await reader.visibility(org:org,item:item)
+                guard ticket==generation else { return }
+                guard !Task.isCancelled,try repository.submissionContext(organizationId:org)==identity else {
+                    throw AdminCatalogSubmissionError.contextChanged
+                }
+                snapshot=try CatalogPublicationReview.check(state,org:org,item:item,events:events+page.events)
+                if more, snapshot != publication { throw AdminCatalogSubmissionError.invalidResponse }
+            }
             session = identity
+            publication = snapshot
             events += page.events
             next = page.nextCursor
             loaded = true
@@ -115,6 +128,12 @@ private struct AdminCatalogDiscoveryHistorySheet: View {
                 Section {
                     Text(item.name).font(.headline)
                     LabeledContent("Sucursal", value: item.branchName ?? "Todas las de la actividad")
+                }
+                if let status=model.publication {
+                    Section("Estado actual") {
+                        Label(status.title,systemImage:status.symbol)
+                        Text(status.guidance).font(.footnote).foregroundStyle(.secondary)
+                    }
                 }
                 if let message = model.message {
                     Section {
