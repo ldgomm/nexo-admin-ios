@@ -1186,9 +1186,11 @@ struct AdminCatalogCategoryPage:Codable,Equatable,Sendable {
 import Foundation
 
 enum AdminCatalogClassificationError:Error,LocalizedError {
+    case conflict(CatalogCategoryConflict)
     case invalidProposal,invalidResponse,contextChanged,unavailable,rejected(Int)
     var errorDescription:String? {
         switch self {
+        case .conflict(let problem):return problem.title
         case .invalidProposal:return "Selecciona un producto privado compatible, una categoría activa y un motivo de al menos tres caracteres."
         case .invalidResponse:return "No se pudo verificar la respuesta."
         case .contextChanged:return "La sesión o el negocio cambió. Vuelve a consultar el producto."
@@ -1203,7 +1205,11 @@ enum AdminCatalogClassificationError:Error,LocalizedError {
             }
         }
     }
-    var knownRejection:Bool { if case .rejected(let code)=self { return [400,401,403,409,413,415,429].contains(code) };return false }
+    var knownRejection:Bool {
+        if case .conflict=self { return true }
+        if case .rejected(let code)=self { return [400,401,403,409,413,415,429].contains(code) }
+        return false
+    }
 }
 enum AdminCatalogClassificationWire {
     static let statuses=["DRAFT","ACTIVE","PAUSED","OUT_OF_STOCK"]

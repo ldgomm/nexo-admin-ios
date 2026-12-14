@@ -11,6 +11,7 @@ enum CatalogPolicyPath: String, Codable, Sendable {
     case unit = "unit-assignment"
     case packaging = "operational-packaging"
     case dependencies = "quantity-dependencies"
+    case categoryEvidence = "category-evidence"
     case countContext = "count-context"
     case physicalCount = "physical-count"
     case importActivation = "import-activation"

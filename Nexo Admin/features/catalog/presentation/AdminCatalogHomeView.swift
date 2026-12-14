@@ -279,6 +279,7 @@ struct AdminCatalogControlView: View {
     @State private var importTarget: CatalogPolicyTarget?
     @State private var setupTarget: CatalogPolicyTarget?
     @State private var countTarget: CatalogPolicyTarget?
+    @State private var categoryEvidenceTarget: CatalogPolicyTarget?
     @State private var dependencyTarget: CatalogPolicyTarget?
     @State private var unitTarget: CatalogPolicyTarget?
     @State private var packagingTarget: CatalogPolicyTarget?
@@ -338,6 +339,12 @@ struct AdminCatalogControlView: View {
                     Section(item.name) {
                         LabeledContent("Precio registrado",value:item.priceText)
                         if let units=repository as? any CatalogPolicyRepository, let membership=model.page?.actorMembershipId {
+                            if canChangeCategory {
+                                Button("Categoría, origen e historial") {
+                                    guard let session=try? units.context(organizationId:organizationId) else { reload(); return }
+                                    categoryEvidenceTarget=CatalogPolicyTarget(organization:organizationId,membership:membership,session:session,item:item)
+                                }
+                            }
                             if canPublish, CatalogImportActivation.hasHistoryOrDraft(item) {
                                 Button(item.status=="DRAFT" ? "Activar producto importado" : "Historial de activación") {
                                     guard let session=try? units.context(organizationId:organizationId) else { reload(); return }
@@ -491,6 +498,11 @@ struct AdminCatalogControlView: View {
         .sheet(item:$countTarget,onDismiss: { reload() }) { target in
             if let policies=repository as? any CatalogPolicyRepository {
                 InventoryCountView(target:target,repository:policies)
+            }
+        }
+        .sheet(item:$categoryEvidenceTarget) { target in
+            if let units=repository as? any CatalogPolicyRepository {
+                CatalogCategoryEvidenceView(target:target,repository:units)
             }
         }
         .sheet(item:$dependencyTarget) { target in

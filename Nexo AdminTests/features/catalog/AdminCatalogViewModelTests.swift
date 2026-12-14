@@ -4345,3 +4345,87 @@ extension AdminCatalogProductImportTests {
         _=try await client.catalogPolicy(target,path:.importActivation,operation:.confirm,body:cmd.body,key:cmd.id)
     }
 }
+
+extension AdminCatalogCategoryPreservationTests {
+    private func evidence(_ item: AdminCatalogControlItem,_ changes: [String:Any]=[:]) throws -> CatalogCategoryEvidence {
+        var row:[String:Any]=[
+            "itemId":item.id,"sourceType":item.sourceType,"itemType":item.type,"status":item.status,
+            "visibility":item.visibility,"activityId":item.activityId,"exposed":false,"hasRelations":false,
+            "expectedVersion":item.version,"attributes":2,"required":3,"missing":1,"ambiguous":0,
+            "path":[["id":"root","name":"General","status":"ACTIVE","version":1]],
+            "templateVersionKnown":false,"templateMatches":false,"adoptionLinked":false,"importLinks":0,
+            "categoryChanges":0,"linkedRevisions":0,"matchesLastCategory":false
+        ]
+        row["unitCode"]=item.unitCode; row["branchId"]=item.branchId
+        row.merge(changes) { _,new in new }
+        return try JSONDecoder().decode(CatalogCategoryEvidence.self,from:JSONSerialization.data(withJSONObject:row))
+    }
+
+    func testCategoryEvidenceChecksOriginVisibilityBranchAndAttributeCounts() throws {
+        let item=try classificationTestItem()
+        try evidence(item).validate(item,at:Date())
+        for patch:[String:Any] in [["itemId":"other"],["sourceType":"ADOPTED"],["branchId":"elsewhere"],
+            ["unitCode":"OTHER"],["expectedVersion":99],["visibility":"PUBLIC"],["missing":0],
+            ["required":0],["ambiguous":-1],["path":[]],["adoptionLinked":true],["csvLine":2,"importLinks":1]] {
+            XCTAssertThrowsError(try evidence(item,patch).validate(item,at:Date()))
+        }
+    }
+
+    func testCategoryEvidenceRejectsDuplicateLevelsAndUnlinkedOrFutureRevisionClaims() throws {
+        let item=try classificationTestItem()
+        let level:[String:Any]=["id":"parent","name":"General","status":"ACTIVE","version":2]
+        for patch:[String:Any] in [["path":[level,level]],["categoryChanges":0,"linkedRevisions":1],
+            ["lastLinkedVersion":2],["lastLinkedAt":classificationTestTime()],["matchesLastCategory":true],
+            ["linkedRevisions":1,"categoryChanges":1,"lastLinkedVersion":2,"lastLinkedAt":classificationTestTime(30)]] {
+            XCTAssertThrowsError(try evidence(item,patch).validate(item,at:Date()))
+        }
+    }
+
+    func testCategoryEvidenceNeedsOneSourceRecordBeforeShowingTheCSVLine() throws {
+        let item=try classificationTestItem(source:"IMPORTED")
+        try evidence(item).validate(item,at:Date())
+        try evidence(item,["importLinks":1,"csvLine":3]).validate(item,at:Date())
+        for links in [0,2] {
+            XCTAssertThrowsError(try evidence(item,["importLinks":links,"csvLine":3]).validate(item,at:Date()))
+        }
+    }
+
+    func testCategoryConflictRecognisesOnlyBoundedUncachedJSONFromARefusedReview() throws {
+        func response(_ status:Int=409,_ cache:String="no-store",_ type:String="application/json") throws -> HTTPURLResponse {
+            try XCTUnwrap(HTTPURLResponse(url:URL(string:"https://nexo.example.invalid")!,statusCode:status,
+                httpVersion:nil,headerFields:["Cache-Control":cache,"Content-Type":type]))
+        }
+        for problem in CatalogCategoryConflict.allCases {
+            let data=try JSONEncoder().encode(["error":problem.rawValue])
+            XCTAssertEqual(CatalogCategoryConflict.parse(try response(),data),problem)
+            XCTAssertNil(CatalogCategoryConflict.parse(try response(403),data))
+            XCTAssertNil(CatalogCategoryConflict.parse(try response(409,"x-no-store"),data))
+            XCTAssertNil(CatalogCategoryConflict.parse(try response(409,"no-store","text/plain"),data))
+            XCTAssertTrue(AdminCatalogClassificationError.conflict(problem).knownRejection)
+            XCTAssertFalse(problem.title.contains(problem.rawValue))
+        }
+        XCTAssertNil(CatalogCategoryConflict.parse(try response(),try JSONEncoder().encode(["error":"untrusted"])))
+        XCTAssertNil(CatalogCategoryConflict.parse(try response(),try JSONEncoder().encode([
+            "error":CatalogCategoryConflict.missing.rawValue,"detail":"diagnostic"])))
+    }
+
+    func testCategoryConflictAtConfirmationStopsRetryButALostResponseKeepsTheOriginalKey() async throws {
+        let r=ClassificationTestRepository()
+        r.value=try preview()
+        let item=try classificationTestItem()
+        let model=AdminCatalogClassificationViewModel(repository:r,attempts:AdminCatalogClassificationAttempts())
+        r.failure = .conflict(.missing)
+        await model.prepare(organization:"org",item:item,category:classificationTestCategory(),reason:"Reviewed classification",preservingSource:true)
+        XCTAssertEqual(model.phase,.editing); XCTAssertEqual(model.message,CatalogCategoryConflict.missing.title)
+        r.failure=nil
+        await model.prepare(organization:"org",item:item,category:classificationTestCategory(),reason:"Reviewed classification",preservingSource:true)
+        XCTAssertEqual(model.phase,.review)
+        r.failure = .unavailable
+        await model.confirm(organization:"org",item:item)
+        XCTAssertEqual(model.phase,.uncertain)
+        r.failure = .conflict(.stale)
+        await model.confirm(organization:"org",item:item)
+        XCTAssertEqual(model.phase,.blocked); XCTAssertEqual(model.message,CatalogCategoryConflict.stale.title)
+        XCTAssertEqual(r.keys.count,2); XCTAssertEqual(r.keys.first,r.keys.last)
+    }
+}

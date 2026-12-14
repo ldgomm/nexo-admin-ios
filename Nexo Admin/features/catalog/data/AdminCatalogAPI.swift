@@ -565,7 +565,10 @@ import Foundation
         catch { guard try context(organizationId:organization)==frozen else { throw AdminCatalogClassificationError.contextChanged };throw AdminCatalogClassificationError.unavailable }
         guard try context(organizationId:organization)==frozen,!Task.isCancelled else { throw AdminCatalogClassificationError.contextChanged }
         guard let http=response as? HTTPURLResponse else { throw AdminCatalogClassificationError.invalidResponse }
-        guard http.statusCode==200 else { throw AdminCatalogClassificationError.rejected(http.statusCode) }
+        guard http.statusCode==200 else {
+            if let problem=CatalogCategoryConflict.parse(http,data) { throw AdminCatalogClassificationError.conflict(problem) }
+            throw AdminCatalogClassificationError.rejected(http.statusCode)
+        }
         guard data.count<=262144,http.mimeType=="application/json",http.value(forHTTPHeaderField:"Cache-Control")?.lowercased().contains("no-store")==true else { throw AdminCatalogClassificationError.invalidResponse }
         return data
     }
