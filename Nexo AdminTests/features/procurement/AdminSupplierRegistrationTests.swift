@@ -990,3 +990,50 @@ extension AdminSupplierRegistrationTests {
         } catch SupplierLinkFailure.identifiers {}
     }
 }
+
+extension AdminSupplierRegistrationTests {
+    private func commercialProfile(_ original: AdminSupplier, version: Int64, currency: String = "EUR",
+                                   days: Int = 30, categories: [String] = ["insumos"]) -> AdminSupplier {
+        .init(id: original.id, legalName: original.legalName, tradeName: original.tradeName,
+              identificationType: original.identificationType, identificationNumber: original.identificationNumber,
+              email: original.email, phone: original.phone, address: original.address, categories: categories, contacts: original.contacts,
+              paymentTerms: .init(mode: .netDays, netDays: days, label: nil, notes: nil), defaultCurrency: currency,
+              status: original.status, notes: original.notes, createdAt: original.createdAt, createdBy: original.createdBy,
+              updatedAt: original.updatedAt, updatedBy: original.updatedBy, version: version)
+    }
+
+    func testSupplierEditRecoveryAfterBusinessChangesPreservesCurrencyAndReferences() throws {
+        let row = commercialProfile(.fixture(), version: 4)
+        let draft = try AdminSupplierProfileDraft(row, profileInput(row), reason: "Change")
+        let request = UUID().uuidString
+        let later = commercialProfile(row, version: 6, days: 45)
+        try draft.verify(.init(supplier: later, requestId: request, idempotencyReplayed: true))
+        for different in [commercialProfile(row, version: 6, currency: "USD"), commercialProfile(row, version: 6, categories: []),
+                          commercialProfile(.fixture(contacts: []), version: 6)] {
+            XCTAssertThrowsError(try draft.verify(.init(supplier: different, requestId: request, idempotencyReplayed: true)))
+        }
+        let invalid = commercialProfile(row, version: 4, currency: "eur")
+        XCTAssertThrowsError(try AdminSupplierProfileDraft(invalid, profileInput(invalid), reason: "Edit"))
+    }
+
+    func testSupplierEditReloadsTermsFromBusinessBeforeAnotherAttempt() async throws {
+        let repo = SupplierProfileTestRepository()
+        let row = commercialProfile(repo.current, version: 4)
+        repo.current = row
+        let vm = AdminSupplierViewModel(repository: repo, permissions: ["business.full_access"])
+        await vm.loadDetail(id: row.id)
+        vm.beginProfileChange()
+        let input = profileInput(row)
+        await vm.reviewProfile(row, input: input, reason: "Fix")
+        repo.current = commercialProfile(row, version: 5, days: 60)
+        repo.confirm = { _ in throw SupplierEditError.stale }
+        let saved = await vm.confirmProfile(row, input: input, reason: "Fix")
+        XCTAssertFalse(saved)
+        XCTAssertEqual(vm.detail?.paymentTerms.netDays, 60)
+        XCTAssertEqual(vm.detail?.defaultCurrency, "EUR")
+        XCTAssertNil(vm.profileReview)
+        let repeated = await vm.confirmProfile(row, input: input, reason: "Fix")
+        XCTAssertFalse(repeated)
+        XCTAssertEqual(repo.keys.count, 1)
+    }
+}

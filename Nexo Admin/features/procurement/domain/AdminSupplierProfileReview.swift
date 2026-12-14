@@ -36,6 +36,7 @@ struct AdminSupplierProfileDraft: Encodable, Sendable, Equatable {
     init(_ row: AdminSupplier, _ input: AdminSupplierWriteInput, reason: String, reviewToken: String? = nil) throws {
         guard row.sensitiveFieldsAvailable, input.expectedVersion == row.version,
               row.version > 0, row.version < Int64.max, input.importSource == nil,
+              row.defaultCurrency.range(of: #"^[A-Z]{3}\z"#, options: .regularExpression) != nil,
               row.identificationType == input.identificationType, row.identificationNumber == input.identificationNumber.trimmedOrNil,
               row.paymentTerms.mode == input.paymentTermsMode,
               (input.paymentTermsMode != .netDays || input.netDays == row.paymentTerms.netDays),
@@ -129,10 +130,14 @@ struct AdminSupplierProfileDraft: Encodable, Sendable, Equatable {
     func verify(_ result: AdminSupplierMutationResult) throws {
         let row = result.supplier
         guard result.requestId.flatMap(UUID.init(uuidString:)) != nil, let replay = result.idempotencyReplayed,
-              row.id == id, row.version > version, row.sensitiveFieldsAvailable else { throw SupplierEditError.receipt }
+              row.id == id, row.version > version, row.sensitiveFieldsAvailable,
+              row.defaultCurrency == original.defaultCurrency, row.identificationType == original.identificationType,
+              row.identificationNumber == original.identificationNumber,
+              Set(original.categories).isSubset(of: Set(row.categories)),
+              Set((original.contacts ?? []).map(\.id)).isSubset(of: Set((row.contacts ?? []).map(\.id)))
+        else { throw SupplierEditError.receipt }
         if row.version > version + 1, replay { return }
-        guard row.version == version + 1, row.status == original.status, row.defaultCurrency == original.defaultCurrency,
-              row.identificationType == original.identificationType, row.identificationNumber == original.identificationNumber,
+        guard row.version == version + 1, row.status == original.status,
               row.paymentTerms.mode == original.paymentTerms.mode, row.paymentTerms.netDays == original.paymentTerms.netDays,
               row.paymentTerms.label == original.paymentTerms.label, changes(from: row, allowNewIDs: true).isEmpty
         else { throw SupplierEditError.receipt }

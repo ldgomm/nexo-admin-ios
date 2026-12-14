@@ -500,6 +500,12 @@ struct AdminSupplierEditorView: View {
                 if let review = viewModel.profileReview {
                     Section("Revisión de la ficha") {
                         LabeledContent("Versión revisada", value: String(review.expectedVersion))
+                        if let supplier {
+                            LabeledContent("Moneda conservada", value: supplier.defaultCurrency)
+                            LabeledContent("Condición conservada", value: supplier.paymentTerms.title)
+                            Text("Si la ficha cambia en Business, vuelve a revisar los datos antes de guardar.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
                         LabeledContent("Razón social anterior", value: review.previousLegalName)
                         LabeledContent("Razón social propuesta", value: review.legalName)
                         Text(review.labels.joined(separator: " · "))
