@@ -296,3 +296,138 @@ private final class PhysicalHTTP: APIClient, APIInventoryContextProviding, @unch
     }
     #endif
 }
+
+extension AdminAssignedWarehouseLocationTests {
+    private func assignment(_ http: PhysicalHTTP, until: String = "2026-02-01T09:00:20.245678Z") -> [String:Any] {
+        let rows: [[String:Any]] = [
+            ["operation":"RECEIVE","validUntil":NSNull()],
+            ["operation":"PACK","validUntil":until]
+        ]
+        return ["organizationId":"org","readOnly":true,"asOf":"2026-02-01T09:00:00.123456Z",
+                "location":http.snapshot,"operations":rows]
+    }
+
+    func testPersonalHandlingUsesOnlyTheAssignedRouteAndSubtractsElapsedTime() async throws {
+        let http = PhysicalHTTP(), reader = WarehousePhysicalReader(apiClient:http,access:.assignment)
+        http.overrides = assignment(http)
+        let report = try await reader.assignedOperations(http.choice, origin:http.origin)
+        XCTAssertEqual(report.operations.map(\.operation),[.receive,.pack])
+        XCTAssertNil(report.operations[0].validUntil)
+        XCTAssertEqual(try report.refreshAfter(http.choice, origin:http.origin, elapsed:3),17.122222,accuracy:0.000001)
+        XCTAssertThrowsError(try report.refreshAfter(http.choice, origin:http.origin, elapsed:21))
+        let request = try XCTUnwrap(http.sent.first?.0)
+        XCTAssertEqual(request.path,"/api/v1/business/inventory/warehouses/assigned/operations")
+        XCTAssertTrue(AdminWarehouseAccessClient.accepts(request,hasBody:false,matching:WarehousePhysicalReader.operationsPath))
+        XCTAssertEqual(request.queryItems.map(\.value),[http.choice.branchId,http.choice.warehouseId])
+        XCTAssertEqual(request.readContext,http.origin)
+        XCTAssertEqual(http.sent.count,1)
+        XCTAssertEqual(http.updates,0)
+    }
+
+    func testPersonalHandlingRejectsInvalidDatesLocationsOperationsAndOrganisations() async throws {
+        let http = PhysicalHTTP(), reader = WarehousePhysicalReader(apiClient:http,access:.assignment)
+        let one: [String:Any] = ["operation":"PICK","validUntil":NSNull()]
+        for delta: [String:Any] in [
+            ["organizationId":"other"], ["readOnly":false], ["asOf":"2026-02-29T09:00:00.123456Z"],
+            ["location":http.snapshot.merging(["warehouseId":"other"]) { _,value in value }],
+            ["location":http.snapshot.merging(["branchId":"other"]) { _,value in value }],
+            ["operations":[]], ["operations":[one,one]],
+            ["operations":[["operation":"RETURN"]]],
+            ["operations":[["operation":"TRANSPORT_COST","validUntil":NSNull()]]],
+            ["operations":[["operation":"UNKNOWN","validUntil":NSNull()]]],
+            ["operations":[one,["operation":"RECEIVE","validUntil":NSNull()]]],
+            ["operations":[["operation":"PICK","validUntil":"2026-02-01T09:00:00.123456Z"]]],
+            ["operations":[["operation":"PICK","validUntil":"2026-02-01T08:59:59.123456Z"]]],
+            ["operations":[["operation":"PICK","validUntil":"2026-02-01T10:00:00+01:00"]]]
+        ] {
+            http.overrides = assignment(http).merging(delta) { _,rhs in rhs }
+            do {
+                _ = try await reader.assignedOperations(http.choice, origin:http.origin)
+                XCTFail("Se aceptó una asignación inválida")
+            } catch {}
+        }
+        XCTAssertEqual(http.updates,0)
+    }
+
+    func testPersonalHandlingPinsContextAndRejectsAdministrativeReaders() async throws {
+        let http = PhysicalHTTP(), reader = WarehousePhysicalReader(apiClient:http,access:.assignment)
+        http.overrides = assignment(http)
+        let administrative = WarehousePhysicalReader(apiClient:http,access:.administration)
+        do {
+            _ = try await administrative.assignedOperations(http.choice,origin:http.origin)
+            XCTFail("Ruta de administración")
+        } catch {}
+        XCTAssertTrue(http.sent.isEmpty)
+        http.switchAfter = true
+        do {
+            _ = try await reader.assignedOperations(http.choice,origin:http.origin)
+            XCTFail("Cambio de sesión")
+        } catch APICommandError.contextChanged {}
+        XCTAssertEqual(http.sent.count,1)
+    }
+
+    func testPersonalHandlingClearsResponsibilitiesOnRevocationAndInterruptedRefresh() async throws {
+        let http = PhysicalHTTP(), reader = WarehousePhysicalReader(apiClient:http,access:.assignment)
+        let model = AdminAssignedWarehouseLocationModel()
+        http.overrides = assignment(http,until:"2027-01-01T00:00:00.000000Z")
+        let report = try await reader.assignedOperations(http.choice,origin:http.origin)
+        XCTAssertEqual(try report.refreshAfter(http.choice,origin:http.origin,elapsed:1.5),58.5)
+        await model.load(http.choice,reader:reader,origin:http.origin,includeOperations:true)
+        XCTAssertEqual(model.operations.map(\.operation),[.receive,.pack])
+        http.deny = true
+        await model.load(http.choice,reader:reader,origin:http.origin,includeOperations:true)
+        guard case .denied = model.state else { return XCTFail("Revocación") }
+        XCTAssertTrue(model.operations.isEmpty)
+        http.deny = false
+        http.afterRead = { await model.clear() }
+        await model.load(http.choice,reader:reader,origin:http.origin,includeOperations:true)
+        guard case .loading = model.state else { return XCTFail("Solicitud anterior") }
+        XCTAssertTrue(model.operations.isEmpty)
+    }
+
+    func testPersonalHandlingAutomaticallyRefreshesAtTheFirstExpiry() async throws {
+        let http = PhysicalHTTP(), reader = WarehousePhysicalReader(apiClient:http,access:.assignment)
+        let model = AdminAssignedWarehouseLocationModel()
+        http.overrides = assignment(http,until:"2026-02-01T09:00:00.523456Z")
+        await model.load(http.choice,reader:reader,origin:http.origin,includeOperations:true)
+        XCTAssertEqual(model.operations.count,2)
+        http.deny = true
+        let timeout = ContinuousClock.now.advanced(by:.seconds(4))
+        while !model.operations.isEmpty && ContinuousClock.now < timeout {
+            try await Task.sleep(for:.milliseconds(20))
+        }
+        guard case .denied = model.state else { return XCTFail("No se volvió a validar la asignación") }
+        XCTAssertTrue(model.operations.isEmpty)
+        XCTAssertEqual(http.sent.count,2)
+        XCTAssertEqual(http.updates,0)
+    }
+
+    #if DEBUG
+    func testPersonalHandlingUsesAuthenticatedUncachedTransportWithoutImpersonation() async throws {
+        let host=UUID().uuidString.lowercased()+".invalid", config=URLSessionConfiguration.ephemeral
+        config.protocolClasses=[RegistrationURLProtocol.self]
+        let session=URLSession(configuration:config)
+        defer { RegistrationURLProtocol.install(host,nil); session.invalidateAndCancel() }
+        let tokens=SessionTokens(accessToken:"fixture",accessTokenExpiresAt:"2099-01-01T00:00:00Z",refreshToken:"r",
+            refreshTokenExpiresAt:"2099-01-01T00:00:00Z",sessionId:"s",userId:"u",mustChangePassword:false)
+        let net=DefaultAPIClient(environment:.init(baseURL:try XCTUnwrap(URL(string:"https://"+host)),appName:"Admin",apiVersion:"v1",buildConfiguration:.debug),
+            session:session,tokenStore:InMemoryAuthTokenStore(tokens:tokens),organizationSelectionStore:InMemoryOrganizationSelectionStore(selectedOrganizationId:"org"),
+            tokenRefreshCoordinator:TokenRefreshCoordinator())
+        let fixture=PhysicalHTTP(), reader=WarehousePhysicalReader(apiClient:net,access:.assignment)
+        let data=try JSONSerialization.data(withJSONObject:assignment(fixture))
+        RegistrationURLProtocol.install(host) { request in
+            XCTAssertEqual(request.httpMethod,"GET"); XCTAssertNil(request.httpBody)
+            XCTAssertEqual(request.value(forHTTPHeaderField:"Authorization"),"Bearer fixture")
+            XCTAssertEqual(request.value(forHTTPHeaderField:"X-Organization-Id"),"org")
+            for header in ["X-Branch-Id","X-Actor-Id","Idempotency-Key"] { XCTAssertNil(request.value(forHTTPHeaderField:header)) }
+            XCTAssertEqual(request.url?.path,WarehousePhysicalReader.operationsPath)
+            XCTAssertEqual(request.cachePolicy,.reloadIgnoringLocalCacheData)
+            XCTAssertTrue(request.url?.absoluteString.contains("br%2Bmatriz") == true)
+            XCTAssertTrue(request.url?.absoluteString.contains("wh%2Bcocina") == true)
+            return (200,data)
+        }
+        let row=try await reader.assignedOperations(fixture.choice,origin:try net.currentReadContext())
+        XCTAssertEqual(row.location.selection,fixture.choice)
+    }
+    #endif
+}
